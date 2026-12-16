@@ -1,0 +1,19 @@
+plugins {
+    id 'com.android.application' version '9.5.1'
+}
+
+android {
+    namespace 'dev.sshdeck.probe'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'dev.sshdeck.probe'
+        minSdk 24
+        targetSdk 36
+        versionCode 1
+        versionName '1'
+    }
+}
+
+if (!android.signingConfigs.debug.storeFile?.isFile()) {
+    throw new GradleException('An existing Android debug signing key is required.')
+}

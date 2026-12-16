@@ -1,0 +1,65 @@
+[
+  {
+    "wait": 1800
+  },
+  {
+    "js": "const base = { port: 3389, username: 'leo' };\nawait window.deck.invoke('dev:save', { ...base, name: '办公室电脑', host: '192.0.2.10', group: '', notes: '主力机', apps: [{ name: '记事本', program: 'C:\\\\Windows\\\\notepad.exe' }, { name: 'VS Code', program: '||vscode' }] });\nawait window.deck.invoke('dev:save', { ...base, name: '经跳板的主机', host: '127.0.0.1', route: { kind: 'ssh', hostId: 'fake' }, display: { mode: 'fullscreen' } });\nawait window.deck.invoke('dev:save', { ...base, name: 'Lab Server', host: '127.0.0.1', port: 1, group: '实验室' });\nconst r = await window.deck.invoke('dev:list');\nif (r.devices.length !== 3) console.error('REGRESSION SOLEIL devices ' + r.devices.length);\nreturn 'DEVICES ' + r.devices.map((d) => d.name + ':' + d.route.kind).join(',');",
+    "wait": 300
+  },
+  {
+    "nav": "desktops",
+    "wait": 1200,
+    "js": "const { toast } = await import('./js/ui.js'); toast('已导入 SSH Deck 的配置', 'ok');",
+    "shot": "g1-desktops-dark"
+  },
+  {
+    "js": "document.querySelector('.page-desktops .dev-card .icon-btn[title=\"更多\"], .page-desktops .dev-card .menu-btn, .page-desktops .dev-card [aria-haspopup]')?.click();",
+    "wait": 400,
+    "shot": "g2-menu-dark"
+  },
+  {
+    "js": "document.body.dispatchEvent(new MouseEvent('mousedown', {bubbles:true})); document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true})); document.querySelector('.page-desktops .dev-card .icon-btn[title=\"编辑\"]').click();",
+    "wait": 300
+  },
+  {
+    "js": "document.querySelectorAll('.modal .host-form-tabs button')[1].click();",
+    "wait": 500,
+    "shot": "g3-editor-display-dark"
+  },
+  {
+    "js": "document.querySelector('.modal-foot .btn').click();",
+    "wait": 300
+  },
+  {
+    "wait": 1200,
+    "shot": "g4-settings-dark",
+    "settings": "general"
+  },
+  {
+    "js": "document.documentElement.dataset.theme = 'light'; window.__go('desktops');",
+    "wait": 900,
+    "shot": "g5-desktops-light"
+  },
+  {
+    "js": "document.querySelector('.page-desktops .dev-card .icon-btn[title=\"编辑\"]').click();",
+    "wait": 300
+  },
+  {
+    "js": "document.querySelectorAll('.modal .host-form-tabs button')[1].click();",
+    "wait": 500,
+    "shot": "g6-editor-light"
+  },
+  {
+    "js": "document.querySelector('.modal-foot .btn').click();",
+    "wait": 300
+  },
+  {
+    "wait": 1200,
+    "shot": "g7-settings-light",
+    "settings": "general",
+    "js": "document.documentElement.dataset.theme = 'light';"
+  },
+  {
+    "quit": true
+  }
+]

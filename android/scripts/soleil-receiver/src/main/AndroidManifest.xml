@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application
+        android:allowBackup="false"
+        android:label="Soleil Test Receiver"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".ReceiverActivity"
+            android:exported="true"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:host="dev.sshdeck.android.rdp"
+                    android:pathPrefix="/connection/" android:mimeType="application/x-rdp" />
+                <data android:mimeType="application/rdp" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

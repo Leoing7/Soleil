@@ -1,0 +1,7 @@
+.build/
+DerivedData/
+smoke-out/
+xcuserdata/
+*.xcresult/
+
+/SSHDeckApp/Resources/web/

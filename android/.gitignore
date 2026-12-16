@@ -1,0 +1,10 @@
+/.gradle/
+/local.properties
+/nodejs-mobile/
+/app/build/
+/app/.cxx/
+/build/
+/_rubbish/
+/smoke-out/
+
+/app/src/main/assets/web/

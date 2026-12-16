@@ -1,0 +1,54 @@
+[
+  {
+    "filesWin": {
+      "target": "local",
+      "hostId": "fake",
+      "path": "/home/tester"
+    },
+    "auxWait": 1200,
+    "nav": "settings",
+    "js": "const q = (selector, root = document) => root.querySelector(selector);\nconst assert = (ok, label) => { if (!ok) throw new Error('REGRESSION V5 A ' + label); };\nconst pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst until = async (read, label) => {\n  for (let i = 0; i < 100; i++) { const value = await read(); if (value) return value; await pause(70); }\n  assert(false, label);\n};\nconst button = (root, name) => [...root.querySelectorAll('button')].find((b) => b.textContent.trim() === name);\nconst secret = 'synthetic lock smoke only';\nwindow.__v5lock = {q, assert, pause, until, button, secret};\nconst app = await deck.invoke('app:info');\nassert(app.home.replace(/\\\\/g, '/') === app.userData.replace(/\\\\/g, '/') + '/fixture-home', 'HOME 必须隔离');\nawait deck.invoke('cfg:setSettings', {ui:{theme:'dark'}});\nawait until(() => q('#set-security') && document.documentElement.dataset.theme === 'dark', '安全设置未显示');\nbutton(q('#set-security'), '启用…').click();\nconst form = await until(() => q('.modal-back .security-form'), '启用表单未显示');\nconst [first, second] = form.querySelectorAll('input[type=password]');\nfirst.value = secret;\nsecond.value = 'different fixture string';\nconst box = form.closest('.modal-back');\nbutton(box, '保存').click();\nawait until(() => q('.toast.error')?.textContent.includes('密码不一致'), '密码两次输入校验缺失');\nsecond.value = secret;\nbutton(box, '保存').click();\nawait until(async () => (await deck.invoke('security:status')).enabled, '安全设置未持久化');\nawait until(() => button(q('#set-security'), '立即锁定'), '缺少立即锁定入口');\nreturn 'V5 A 设置、双输验证、启用通过';"
+  },
+  {
+    "visibleWindows": [
+      "main",
+      "files"
+    ],
+    "js": "const a = window.__v5lock;\nawait window.deck.invoke('cfg:setSettings', {security:{enabled:false}});\na.assert((await deck.invoke('security:status')).enabled, '普通设置可关闭应用锁');\na.button(a.q('#set-security'), '立即锁定').click();\nawait a.pause(400);\nfor (const op of [\n  () => deck.invoke('cfg:get'), () => deck.invoke('clip:read'),\n  () => deck.invoke('app:openWindow', 'monitor', {hostId:'fake'}),\n  () => deck.core('tunnel.stopAll', {}),\n  () => deck.invoke('app:lightMode'),\n]) {\n  let denied = false;\n  try { await op(); } catch (e) { denied = String(e.message).includes('已锁定'); }\n  a.assert(denied, '常规 IPC 未被锁屏拦截');\n}\nreturn 'V5 A 存活窗口的常用 IPC 均被阻止';"
+  },
+  {
+    "in": "lock",
+    "visibleWindows": [
+      "lock"
+    ],
+    "js": "const state = await window.lockScreen.status();\nif (!state.locked || state.touchAvailable || window.deck) throw new Error('REGRESSION V5 A 锁屏暴露应用接口或真实 Touch ID');\ndocument.getElementById('lock-password').value = 'wrong test unlock';\ndocument.getElementById('unlock').requestSubmit();\nfor (let i=0; i<25 && !document.getElementById('lock-message').textContent; i++) await new Promise((r)=>setTimeout(r,40));\nif (!document.getElementById('lock-message').textContent.includes('密码不正确')) throw new Error('REGRESSION V5 A 密码失败反馈');\nconst problem = document.getElementById('lock-message');\nconst danger = document.createElement('span');\ndanger.style.color = 'var(--red)';\ndocument.body.append(danger);\nif (getComputedStyle(problem).color !== getComputedStyle(danger).color) throw new Error('REGRESSION V5 A 错误应使用危险色');\ndanger.remove();\nreturn 'V5 A 独立锁屏仅提供专用接口';",
+    "shot": "v5a-01-dark-lock"
+  },
+  {
+    "in": "lock",
+    "js": "document.getElementById('lock-password').value = 'synthetic lock smoke only';\nsetTimeout(() => document.getElementById('unlock').requestSubmit(), 75);",
+    "wait": 300
+  },
+  {
+    "visibleWindows": [
+      "main",
+      "files"
+    ],
+    "js": "const a = window.__v5lock;\na.assert(!(await deck.invoke('security:status')).locked, '未恢复应用界面');\nconst ready = await deck.invoke('app:ready');\na.assert(ready.state?.tunnels?.some((t) => t.id === 't1' && t.status === 'running'), '锁定影响了后台隧道');\nawait deck.invoke('cfg:setSettings', {ui:{theme:'light'}});\nawait a.until(() => document.documentElement.dataset.theme === 'light', '浅色主题未应用');\na.button(a.q('#set-security'), '修改…').click();\nconst form = await a.until(() => a.q('.modal-back .security-form'), '修改锁设置未显示');\na.assert(form.querySelectorAll('input[type=password]').length === 3, '缺少当前密码校验');\na.button(form.closest('.modal-back'), '取消').click();\nconst safety = a.q('a[href=\"#set-security\"]');\nsafety.click();\nawait a.until(() => {\n  const section = a.q('#set-security');\n  const bounds = section.getBoundingClientRect();\n  const view = section.closest('.page-scroll').getBoundingClientRect();\n  return safety.getAttribute('aria-current') === 'location' && bounds.bottom <= view.bottom + 2;\n}, '安全区域未完整滚动到可视范围');\nreturn 'V5 A 解锁恢复主窗、附窗，隧道保持运行';",
+    "shot": "v5a-02-light-security"
+  },
+  {
+    "js": "const a = window.__v5lock;\na.button(a.q('#set-security'), '立即锁定').click();\nawait a.pause(275);"
+  },
+  {
+    "in": "lock",
+    "visibleWindows": [
+      "lock"
+    ],
+    "shot": "v5a-03-light-unlock-countdown",
+    "js": "const pass = document.getElementById('lock-password');\nconst form = document.getElementById('unlock');\nconst submit = form.querySelector('button[type=submit]');\nconst message = document.getElementById('lock-message');\nconst delay = (ms) => new Promise((r)=>setTimeout(r,ms));\nfor (let i=0;i<5;i++) {\n  for (let poll=0;poll<30 && submit.disabled;poll++) await delay(45);\n  if (submit.disabled) throw new Error('REGRESSION V5 A 限速过早启动');\n  pass.value = 'incorrect countdown fixture';\n  form.requestSubmit();\n}\nfor (let i=0;i<30 && !message.textContent.includes('秒后重试');i++) await delay(45);\nconst before = Number(message.textContent.match(/\\d+/)?.[0]);\nif (!submit.disabled || before < 28 || before > 30 || !before) throw new Error('REGRESSION V5 A 缺少禁用按钮或等待倒计时');\nawait delay(1120);\nconst after = Number(message.textContent.match(/\\d+/)?.[0]);\nif (!submit.disabled || !after || after >= before) throw new Error('REGRESSION V5 A 等待秒数没有更新');\nif (document.documentElement.dataset.theme !== 'light') throw new Error('REGRESSION V5 A 应保存浅色锁屏');\nreturn 'V5 A 五次错误后按钮禁用，倒计时从 ' + before + ' 秒更新为 ' + after + ' 秒';"
+  },
+  {
+    "quit": true
+  }
+]

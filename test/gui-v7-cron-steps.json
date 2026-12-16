@@ -1,0 +1,98 @@
+[
+  {
+    "requiresExecReal": true,
+    "wave7Fixture": true,
+    "auxWin": {
+      "kind": "monitor",
+      "hostId": "fake",
+      "target": "local",
+      "tab": "cron"
+    },
+    "in": "monitor",
+    "js": "const q = (selector, root = document) => root?.querySelector(selector);\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst check = (condition, message) => { if (!condition) throw new Error('V7 定时任务 ' + message); };\nconst until = async (read, message) => {\n  for (let i = 0; i < 175; i++) {\n    const value = read();\n    if (value) return value;\n    await sleep(40);\n  }\n  throw new Error('V7 定时任务 ' + message);\n};\nconst button = (root, label) => {\n  const node = [...(root?.querySelectorAll('button') || [])].find((item) => item.textContent.trim() === label);\n  check(node && !node.disabled, '缺少可用按钮 ' + label);\n  return node;\n};\nconst normalize = (value) => String(value).replaceAll(String.fromCharCode(92), '/').replace(/\\/$/, '');\nconst info = await window.deck.invoke('app:info');\ncheck(normalize(info.home) === normalize(info.userData) + '/fixture-home', '需要隔离的冒烟 HOME');\nconst cfg = await window.deck.invoke('cfg:get');\nconst host = cfg.hosts.find((item) => item.id === 'fake');\ncheck(host?.host === '127.0.0.1' && host.port > 1024, '需要回环主机');\nconst card = () => [...document.querySelectorAll('.mon-card')].find((node) => q('.mon-name', node)?.textContent === host.name);\nconst panel = () => q('.mon-cron-panel', card());\nconst row = (command) => [...(panel()?.querySelectorAll('[data-cron-line]') || [])].find((node) => node.textContent.includes(command));\nconst top = () => [...document.querySelectorAll('.modal')].at(-1);\nconst dialog = (pattern) => until(() => pattern.test(q('.modal-title', top())?.textContent || '') && top(), '未打开弹窗 ' + pattern);\nconst close = async (box, label) => {\n  button(box, label).click();\n  await until(() => !box.isConnected, '弹窗未关闭');\n};\nconst theme = async (value) => {\n  await window.deck.invoke('cfg:setSettings', { ui: { theme: value } });\n  await until(() => document.documentElement.dataset.theme === value, '未应用主题 ' + value);\n};\nconst env = () => q('.cron-env', panel())?.textContent || '';\nconst unsupported = () => until(() => /不支持/.test(panel()?.textContent || '') && !q('[data-cron-line]', panel()), '未显示不支持');\nconst edit = (box, label, value) => {\n  const node = q('[aria-label=\"' + label + '\"]', box);\n  check(node, '缺少输入框 ' + label);\n  node.value = value;\n  node.dispatchEvent(new Event('input', { bubbles: true }));\n};\nconst openAdd = () => {\n  button(panel(), '新增任务').click();\n  return dialog(/新增/);\n};\nconst addPreview = (form, command) => until(() => {\n  const preview = top();\n  return preview && preview !== form && q('.modal-body pre', preview)?.textContent === command ? preview : null;\n}, '未显示新增预览确认');\nconst refresh = async (command) => {\n  const before = row(command);\n  button(panel(), '刷新').click();\n  return until(() => row(command) && row(command) !== before, '刷新未完成 ' + command);\n};\nconst taskAction = async (command, label) => {\n  const anchor = q('button[title=\"任务操作\"]', row(command));\n  check(anchor && !anchor.disabled, '缺少任务操作菜单');\n  anchor.click();\n  const menu = await until(() => q('.menu[role=\"menu\"]'), '任务操作菜单未打开');\n  button(menu, label).click();\n  const box = await dialog(new RegExp(label));\n  check(box.textContent.includes(command), '确认未指出所选任务');\n  return box;\n};\nconst elevate = async () => {\n  button(panel(), 'root').click();\n  return dialog(/查看 root 定时任务/);\n};\nawait until(panel, '监控窗口没有定时任务页');\ncheck(q('.mon-tabs button.on', card())?.textContent === '定时任务', '未选中定时任务页签');\nawait theme('dark');\nwindow.__v7Cron = {q, check, until, button, panel, row, top, dialog, close, theme, env, unsupported, edit, openAdd, addPreview, refresh, taskAction, elevate};\nif (window.deck.platform === 'win32') {\n  await unsupported();\n  return 'V7 定时任务 Windows 显示不支持';\n}\nawait until(() => row('echo nightly fixture') && env().includes('MAILTO'), '未读取原有任务和环境变量');\nreturn 'V7 定时任务已加载回环用户表';"
+  },
+  {
+    "platform": "win32",
+    "in": "monitor",
+    "shot": "v7c-win-01-dark-unsupported",
+    "js": "await window.__v7Cron.unsupported();"
+  },
+  {
+    "platform": "win32",
+    "in": "monitor",
+    "shot": "v7c-win-02-light-unsupported",
+    "js": "const a = window.__v7Cron;\nawait a.theme('light');\nawait a.unsupported();"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-01-dark-user",
+    "js": "const a = window.__v7Cron;\nconst task = a.row('echo nightly fixture');\na.check(/每天\\s*3:00/.test(task.textContent), '现有任务缺少易读时间');\na.check(a.env().includes('MAILTO') && a.env().includes('fixture@example.invalid'), '环境变量未单独列出');\na.check(/下次/.test(a.panel().textContent), '没有下次运行时间列');\nconst command = document.createRange();\ncommand.selectNodeContents(task.cells[1]);\na.check(command.getClientRects().length === 1, '短任务命令应完整显示于一行');\nreturn 'V7 定时任务显示易读时间、下次运行和环境变量';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-02-dark-invalid",
+    "js": "const a = window.__v7Cron;\nconst box = await a.openAdd();\na.edit(box, '任务命令', 'echo cron smoke fixture');\na.edit(box, '时间表达式', '60 3 * * *');\na.button(box, '预览').click();\nawait a.until(() => [...document.querySelectorAll('.toast.error, .modal .mon-bad[role=\"status\"]')].find((node) => /分钟|时间|范围/.test(node.textContent)), '非法分钟未显示校验错误');\na.check(!a.row('echo cron smoke fixture'), '非法输入不得写入');\nreturn 'V7 定时任务拒绝超范围分钟';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-02b-dark-percent-warning",
+    "js": "const a = window.__v7Cron;\nconst box = a.top();\nconst hint = a.q('.cron-percent', box);\nconst command = a.q('[aria-label=\"任务命令\"]', box);\na.edit(box, '任务命令', 'date +\\\\%Y');\na.check(hint.classList.contains('hidden') && command.value === 'date +\\\\%Y', '转义的百分号不应出现提醒');\na.edit(box, '任务命令', 'date +%Y');\na.check(!hint.classList.contains('hidden') && hint.textContent === 'cron 会把 % 当作换行，命令中需写成 \\\\%', '应说明 crontab 如何解释百分号');\na.check(command.value === 'date +%Y', '只提示，输入应保持原样');\nreturn 'V7 定时任务按输入提示百分号且保留原命令';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-03-dark-preview",
+    "js": "const a = window.__v7Cron;\nconst form = a.top();\na.edit(form, '任务命令', 'echo cron smoke fixture');\nconst expression = () => a.q('[aria-label=\"时间表达式\"]', form)?.value;\nconst preset = [...form.querySelectorAll('button, option')].find((node) => /每\\s*5\\s*分钟/.test(node.textContent));\na.check(preset, '缺少每 5 分钟预设');\nif (preset.tagName === 'OPTION') {\n  const select = preset.closest('select');\n  select.value = preset.value;\n  select.dispatchEvent(new Event('change', { bubbles: true }));\n} else preset.click();\na.check(expression() === '*/5 * * * *', '预设未填入时间表达式');\na.button(form, '预览').click();\nconst preview = await a.addPreview(form, 'echo cron smoke fixture');\na.check(/每\\s*5\\s*分钟/.test(preview.textContent), '预览缺少预设时间');\na.check(!a.row('echo cron smoke fixture'), '预览前不得写入');\nreturn 'V7 定时任务使用预设并预览';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-04-light-added",
+    "js": "const a = window.__v7Cron;\nconst cancelled = a.top();\nawait a.close(cancelled, '取消');\nif (a.top()) await a.close(a.top(), '取消');\nawait a.refresh('echo nightly fixture');\na.check(!a.row('echo cron smoke fixture'), '取消新增后夹具不应变化');\nawait a.theme('light');\nconst form = await a.openAdd();\na.edit(form, '时间表达式', '*/5 * * * *');\na.edit(form, '任务命令', 'echo cron smoke fixture');\na.button(form, '预览').click();\nconst preview = await a.addPreview(form, 'echo cron smoke fixture');\nawait a.close(preview, '新增');\nawait a.until(() => a.row('echo cron smoke fixture'), '新增结果未出现');\na.check(a.row('echo nightly fixture') && a.env().includes('MAILTO'), '新增后丢失已有任务或环境变量');\nreturn 'V7 定时任务取消不写入，确认后新增并保留原表内容';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-05-light-disabled",
+    "js": "const a = window.__v7Cron;\nconst command = 'echo cron smoke fixture';\nconst first = await a.taskAction(command, '停用');\nawait a.close(first, '取消');\na.check(a.row(command)?.cells[2].textContent.trim() === '启用', '取消停用后仍应启用');\nconst second = await a.taskAction(command, '停用');\nawait a.close(second, '停用');\nawait a.until(() => a.row(command)?.cells[2].textContent.trim() === '停用', '没有显示已停用任务');\nreturn 'V7 定时任务取消停用不写入，确认后显示启用入口';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "js": "const a = window.__v7Cron;\nconst command = 'echo cron smoke fixture';\nconst enable = await a.taskAction(command, '启用');\nawait a.close(enable, '启用');\nawait a.until(() => a.row(command)?.cells[2].textContent.trim() === '启用', '没有恢复任务');\nconst first = await a.taskAction(command, '删除');\nawait a.close(first, '取消');\na.check(a.row(command), '取消删除后任务不应消失');\nconst second = await a.taskAction(command, '删除');\nawait a.close(second, '删除');\nawait a.until(() => !a.row(command) && a.row('echo nightly fixture') && a.env().includes('MAILTO'), '删除确认后应只保留原有任务和环境变量');\nreturn 'V7 定时任务重新启用，取消删除，再确认删除';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-06-light-root-confirm",
+    "js": "const a = window.__v7Cron;\nconst box = await a.elevate();\na.check(!a.row('echo root fixture'), '确认前不得显示 root 表');\nreturn 'V7 定时任务查看 root 表要求确认';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-07-dark-root",
+    "js": "const a = window.__v7Cron;\nawait a.close(await a.dialog(/查看 root 定时任务/), '取消');\na.check(a.row('echo nightly fixture') && !a.row('echo root fixture'), '取消 sudo 后应停留在当前用户表');\nawait a.close(await a.elevate(), '使用 sudo');\nawait a.until(() => a.row('echo root fixture'), '确认后没有读取 root 表');\na.check(!a.row('echo nightly fixture'), 'root 表不得混入当前用户任务');\nawait a.theme('dark');\nreturn 'V7 定时任务确认 sudo 后只显示 root 表';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7c-08-dark-stale-root",
+    "js": "const a = window.__v7Cron;\nconst root = { hostId: 'fake', scope: 'root', confirmed: true };\nconst latest = await window.deck.core('cron.list', root);\nconst external = 'echo externally added fixture';\nawait window.deck.core('cron.change', { ...root, action: 'add', expression: '0 8 * * *', command: external, version: latest.version });\nawait a.close(await a.taskAction('echo root fixture', '停用'), '停用');\nawait a.until(()=>a.row(external),'旧快照冲突后应重读已确认的 root 表');\na.check(a.row('echo root fixture')?.cells[2].textContent.trim()==='启用','旧版本不能停用 root 任务');\nreturn 'V7 定时任务拒绝旧版本写入并载入外部改动';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "js": "const a=window.__v7Cron;\na.button(a.panel(),'刷新').click();\nawait a.until(()=>a.row('echo externally added fixture'),'已确认范围内刷新后未保留外部修改');\na.check(a.row('echo root fixture')?.cells[2].textContent.trim()==='启用','刷新不能修改任务状态');\nreturn 'V7 已确认的 root 视图可以刷新';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "js": "const a = window.__v7Cron;\na.button(a.panel(), '当前用户').click();\nawait a.until(() => a.row('echo nightly fixture') && a.env().includes('MAILTO'), '没有返回用户表');\na.check(!a.row('echo root fixture'), '用户表不得混入 root 任务');\nconst next=await a.elevate();await a.close(next,'取消');a.check(!a.row('echo root fixture'),'退出后重入 root 须再次确认');\nreturn 'V7 返回用户范围，再次进入 root 需要确认';"
+  },
+  {
+    "quit": true
+  }
+]

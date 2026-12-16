@@ -1,0 +1,29 @@
+/* ---------- log viewer ---------- */
+.logview { height: 100%; display: flex; flex-direction: column; padding: 0 16px 14px; gap: 8px; }
+.lv-head { display: flex; align-items: center; gap: 10px; flex: none; min-width: 0; }
+.lv-head > svg.i { color: var(--accent); flex: none; }
+.lv-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.lv-title b { font-weight: 500; max-width: 60vw; }
+.lv-title .muted { font-size: 12px; white-space: nowrap; }
+.lv-status { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+.lv-status.live { color: var(--green); }
+.lv-status.bad { color: var(--red); }
+.lv-tools { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
+.lv-find { display: flex; align-items: center; gap: 2px; height: 30px; padding: 0 4px 0 9px; border-radius: var(--radius-sm); background: var(--bg-input); border: 1px solid var(--line-2); width: 340px; }
+.lv-find > svg.i { width: 14px; height: 14px; color: var(--text-4); flex: none; }
+.lv-find .input { border: 0; background: none; height: 100%; flex: 1; min-width: 0; padding: 0 6px; box-shadow: none; }
+.lv-find .input.bad { color: var(--red); }
+.lv-tools .btn.on { background: var(--accent-soft); color: var(--accent-hover); border-color: transparent; }
+.lv-count { font-size: 12px; font-variant-numeric: tabular-nums; }
+.lv-list { flex: 1; min-height: 0; overflow: auto; background: var(--bg-term); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 8px 12px; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.5; color: var(--text); user-select: text; }
+.lv-line { white-space: pre; min-height: 1.5em; }
+.lv-list.wrap .lv-line { white-space: pre-wrap; word-break: break-all; }
+.aux-monitor .topbar, .aux-logview .topbar { height: 38px; }
+.aux-monitor.platform-win32 .topbar, .aux-logview.platform-win32 .topbar { height: 44px; }
+
+.lv-path { display: flex; align-items: baseline; min-width: 0; }
+.lv-path .lv-filename { flex: none; max-width: none; font-weight: 700; white-space: nowrap; }
+.lv-dir { min-width: 0; direction: rtl; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+.lv-dir bdi { direction: ltr; }
+.lv-toggles { display: flex; align-items: center; gap: 6px; padding-right: 8px; border-right: 1px solid var(--line-2); }
+.lv-find .toggle-btn { height: 24px; padding: 0 5px; font: 11.5px var(--font-mono); flex: none; }

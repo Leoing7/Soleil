@@ -1,0 +1,127 @@
+/* ---------- Glass ----------
+   A layer over the base styles: floating surfaces (menus, toasts) are frosted glass with a
+   lit rim, controls are capsules, and the selection of a segmented control or the sidebar is a lens
+   that swells while it travels. Colours stay the theme's; this file only sets material, shape and
+   motion. Loaded last. */
+
+:root {
+  --font-display: "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --radius-card: 18px;
+  --radius-float: 20px;
+}
+
+/* A faint light in the canvas, so glass has something to bend. */
+#app > main {
+  background:
+    radial-gradient(1100px 620px at 88% -12%, var(--ambient-a), transparent 62%),
+    radial-gradient(820px 520px at -8% 112%, var(--ambient-b), transparent 60%),
+    var(--bg);
+}
+
+/* ---------- titles ---------- */
+.page-title { font-family: var(--font-display); font-size: 30px; font-weight: 650; letter-spacing: -0.02em; }
+.modal-title { font-family: var(--font-display); font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+
+/* ---------- floating glass ---------- */
+.modal, .menu, .toast {
+  background: var(--glass-sheen), var(--glass-fill-strong);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-rim), var(--glass-drop);
+}
+/* Full-window backdrop sampling is expensive when the terminal behind the scrim scrolls. */
+.modal {
+  border-radius: 24px; background: var(--glass-sheen) top / 100% 96px no-repeat, var(--bg-modal);
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+}
+.menu { border-radius: 14px; padding: 6px; }
+.menu button { border-radius: 9px; }
+.toast { border-radius: 16px; padding: 11px 15px; }
+
+/* ---------- capsules ---------- */
+.btn, .light-btn { border-radius: 999px; }
+.btn:not(.primary, .ghost, .solid-danger, [aria-pressed="true"]) {
+  background: var(--glass-control);
+  box-shadow: var(--glass-control-rim);
+}
+.btn:not(.primary, .ghost, .solid-danger, .danger, [aria-pressed="true"]):hover { background: var(--glass-control-hover); }
+.btn.primary {
+  background: var(--glass-accent-sheen), var(--accent);
+  box-shadow: var(--shadow-btn-primary), var(--glass-accent-glow);
+}
+.btn.primary:hover { background: var(--glass-accent-sheen), var(--accent-hover); }
+.btn.primary:active { background: var(--glass-accent-sheen), var(--accent-press); }
+.btn.solid-danger { background: var(--glass-accent-sheen), var(--solid-danger); }
+.icon-btn { border-radius: 50%; }
+.badge { border-radius: 999px; padding-inline: 8px; }
+.input, select.input { border-radius: 11px; }
+.host-filter .input { border-radius: 999px; padding-inline: 14px; }
+
+/* ---------- cards ---------- */
+.card { border-radius: var(--radius-card); box-shadow: var(--glass-control-rim), var(--shadow-card); }
+.card.item:hover { box-shadow: var(--glass-control-rim), var(--shadow-card-hover); }
+
+/* ---------- segmented controls: a capsule track and a glass lens ---------- */
+.seg { border-radius: 999px; padding: 3px; background: var(--glass-track); border-color: transparent; box-shadow: var(--track-rim); }
+:is(.tunnel-pac, .tunnel-group-edit, .snip-card) .seg { border-radius: 16px; }
+.seg button { border-radius: 999px; }
+.seg button.on { background: var(--glass-lens); box-shadow: var(--glass-lens-rim); }
+
+/* ---------- switch: a glass bead on a capsule ---------- */
+.switch span { box-shadow: var(--track-rim); }
+.switch span::after { background: var(--bead); box-shadow: var(--bead-shadow); }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* The lens over the selected item; in the sidebar the item's icon carries the accent. */
+  .motion-pill-ready::before {
+    border-radius: 999px;
+    transition: translate var(--motion-spring) var(--ease-spring), width var(--motion-spring) var(--ease-spring),
+      height var(--motion-spring) var(--ease-spring), scale 260ms var(--ease-overshoot);
+  }
+  .seg.motion-pill-ready::before, .mon-tabs.motion-pill-ready::before {
+    background: var(--glass-sheen), var(--glass-lens);
+    box-shadow: var(--glass-lens-rim);
+  }
+  .sidebar .nav.motion-pill-ready::before {
+    border-radius: 11px;
+    background: var(--glass-sheen), var(--glass-lens);
+    box-shadow: var(--glass-lens-rim);
+  }
+  .seg.motion-pill-moving::before, .mon-tabs.motion-pill-moving::before { scale: 1.06 1.16; }
+  .sidebar .nav.motion-pill-moving::before { scale: 1.02 1.12; }
+
+  /* Buttons swell under the pointer and give on press. */
+  :is(.btn, .light-btn):not(:disabled, [aria-disabled="true"]):hover { scale: 1.02; }
+  .icon-btn:not(:disabled, [aria-disabled="true"]):hover { scale: 1.08; }
+  .light-btn { transition: background-color var(--motion) ease, border-color var(--motion) ease, scale var(--motion-spring) var(--ease-overshoot); }
+
+  /* The bead widens while it crosses and when pressed. */
+  .switch:active span::after { scale: 1.12 1; }
+  .switch span::after, .switch input:checked + span::after { transition: --switch-progress var(--motion-spring) var(--ease-overshoot), scale 180ms var(--ease-overshoot); }
+
+  /* A dialog rises out of the dimmed page; a toast comes up from its corner. */
+  .modal.motion-enter:not(.motion-shake) { animation: glass-rise 340ms var(--ease-overshoot); }
+  .toast.motion-enter:not(.leaving) { animation: glass-rise 300ms var(--ease-overshoot); }
+  .menu { animation: glass-unfold 200ms var(--ease-spring); }
+}
+
+@keyframes glass-rise { from { opacity: 0; transform: translateY(14px) scale(0.95); } }
+@keyframes glass-unfold { from { opacity: 0; transform: scale(0.94); } }
+
+/* ---------- Lite UI (设置 › 外观 › 精简界面) ----------
+   Solid surfaces instead of blurred glass, no canvas light, nothing that moves on its own. The
+   motion scripts treat it as reduced motion, so the sliding lens and the card spotlight stop too.
+   The loading spinner keeps turning: it tells that something is still happening. */
+.ui-lite #app > main { background: var(--bg); }
+.ui-lite :is(.modal, .modal-back, .menu, .toast) { -webkit-backdrop-filter: none; backdrop-filter: none; }
+.ui-lite .modal { background: var(--bg-modal); box-shadow: var(--glass-rim), var(--shadow-modal); }
+.ui-lite :is(.menu, .toast) { background: var(--bg-popover); box-shadow: var(--glass-rim), var(--shadow); }
+.ui-lite *:not(.spin), .ui-lite *::before, .ui-lite *::after { animation: none !important; transition: none !important; }
+.ui-lite :is(.btn, .light-btn, .icon-btn, .card.item), .ui-lite .switch span::after { scale: none !important; }
+
+.ui-lite .tunnel-network-edge.is-flowing .tunnel-network-signal { opacity: 0; }
+.ui-lite .circuit-traveler::before { left: 50%; }
+.ui-lite .transfer-progress .bar::after, .ui-lite .transfer-progress .bar i::after,
+.ui-lite .approval-edge::before, .ui-lite .reconnect-banner[data-reconnect="restored"] { display: none; }
+.ui-lite .reconnect-fill { transform: none !important; }

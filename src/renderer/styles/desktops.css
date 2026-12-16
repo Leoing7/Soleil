@@ -1,0 +1,42 @@
+/* ---------- 远程桌面 ---------- */
+.dev-avatar { position: relative; color: var(--avatar-ink); }
+.dev-avatar[data-color="coral"], .dev-color-coral { background: linear-gradient(180deg, var(--avatar-coral-top), var(--avatar-coral-bottom)); }
+.dev-avatar[data-color="jade"], .dev-color-jade { background: linear-gradient(180deg, var(--avatar-jade-top), var(--avatar-jade-bottom)); }
+.dev-avatar[data-color="lilac"], .dev-color-lilac { background: linear-gradient(180deg, var(--avatar-lilac-top), var(--avatar-lilac-bottom)); }
+.dev-avatar[data-color="sky"], .dev-color-sky { background: linear-gradient(180deg, var(--avatar-sky-top), var(--avatar-sky-bottom)); }
+.dev-avatar[data-color="amber"], .dev-color-amber { background: linear-gradient(180deg, var(--avatar-amber-top), var(--avatar-amber-bottom)); }
+.dev-avatar[data-color="emerald"], .dev-color-emerald { background: linear-gradient(180deg, var(--avatar-emerald-top), var(--avatar-emerald-bottom)); }
+.dev-avatar[data-color="vermilion"], .dev-color-vermilion { background: linear-gradient(180deg, var(--avatar-vermilion-top), var(--avatar-vermilion-bottom)); }
+.dev-reach {
+  width: 10px; height: 10px; position: absolute; bottom: -2px; right: -2px; border: 2px solid var(--bg-card);
+  border-radius: 50%; background: var(--text-4);
+}
+.dev-reach.on { background: var(--green); }
+.page-desktops .item { flex-wrap: wrap; gap: 10px 14px; }
+.page-desktops .item-main { flex-basis: 200px; user-select: text; overflow-wrap: anywhere; }
+.page-desktops .item-actions { margin-left: auto; max-width: 100%; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.badge.green { color: var(--green); background: var(--green-soft); }
+.dev-notes { font-size: 12.5px; }
+.dev-app-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.dev-app-chip {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 12px;
+  border: 1px solid var(--line-2); background: var(--bg-input); color: var(--text-2); font-size: 12px; cursor: pointer;
+  transition: border-color var(--motion), color var(--motion), background var(--motion);
+}
+.dev-app-chip svg.i { width: 13px; height: 13px; }
+.dev-app-chip:hover { border-color: var(--accent-edge); color: var(--text); background: var(--accent-soft); }
+.dev-sessions { padding: 4px 0; margin-bottom: 16px; }
+.dev-session { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
+.dev-session + .dev-session { border-top: 1px solid var(--line-row); }
+.dev-session > svg.i { color: var(--accent); }
+.dev-session .mono { font-size: 12px; min-width: 56px; text-align: right; }
+.dev-form { display: flex; flex-direction: column; gap: 10px; height: 100%; }
+.dev-apps { display: flex; flex-direction: column; gap: 6px; }
+.dev-app-row { display: grid; grid-template-columns: 1fr 2fr 1fr auto; gap: 6px; align-items: center; }
+.dev-apps-empty { font-size: 12.5px; }
+.dev-pick { max-height: 50vh; overflow: auto; }
+.dev-swatches { display: flex; gap: 8px; }
+.dev-swatch { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
+.dev-swatch.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--bg-modal) inset; }
+.nav-section { font-size: 11px; color: var(--text-4); padding: 10px 14px 4px; letter-spacing: 0.4px; white-space: nowrap; overflow: hidden; }
+.sidebar.collapsed .nav-section { visibility: hidden; height: 8px; padding: 0; }

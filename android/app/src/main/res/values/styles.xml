@@ -1,0 +1,7 @@
+<resources>
+    <style name="DeckTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#1c1c1f</item>
+        <item name="android:colorAccent">#2d72de</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

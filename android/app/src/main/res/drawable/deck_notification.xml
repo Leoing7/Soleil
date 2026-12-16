@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from RDP/brand/soleil-icon/soleil-template.svg: window, title bar, half sun rising from the bottom edge. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <group android:name="inner">
+        <clip-path android:pathData="M248,176H776A120,120 0 0 1 896,296V728A120,120 0 0 1 776,848H248A120,120 0 0 1 128,728V296A120,120 0 0 1 248,176Z"/>
+        <path android:fillColor="#FFFFFFFF" android:pathData="M128,176H896V372H128Z"/>
+        <path android:fillColor="#FFFFFFFF" android:pathData="M276,804a236,236 0 1,0 472,0a236,236 0 1,0 -472,0"/>
+    </group>
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="88" android:pathData="M248,176H776A120,120 0 0 1 896,296V728A120,120 0 0 1 776,848H248A120,120 0 0 1 128,728V296A120,120 0 0 1 248,176Z"/>
+</vector>

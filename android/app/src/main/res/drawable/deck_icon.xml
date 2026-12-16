@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from RDP/brand/soleil-icon/soleil-icon.svg (A2 master, 1024 grid). Keep in step with the SVG. -->
+<!-- Android 7 (API 24-25) launcher icon: the full squircle icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <path android:pathData="M320,100L704,100C868,100 924,156 924,320L924,704C924,868 868,924 704,924L320,924C156,924 100,868 100,704L100,320C100,156 156,100 320,100Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="223.6" android:startY="100" android:endX="800.4" android:endY="924">
+                    <item android:offset="0" android:color="#FF2D72DE"/>
+                    <item android:offset="0.55" android:color="#FF1449A8"/>
+                    <item android:offset="1" android:color="#FF123A8A"/>
+                </gradient>
+            </aapt:attr>
+    </path>
+        <group android:name="window">
+            <clip-path android:pathData="M292,260H732A68,68 0 0 1 800,328V680A68,68 0 0 1 732,748H292A68,68 0 0 1 224,680V328A68,68 0 0 1 292,260Z"/>
+            <path android:fillColor="#2E2D72DE" android:pathData="M224,260H800V620H224Z"/>
+            <path android:pathData="M358,574a154,154 0 1,0 308,0a154,154 0 1,0 -308,0">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="512" android:startY="420" android:endX="512" android:endY="728">
+                    <item android:offset="0" android:color="#FFFFC857"/>
+                    <item android:offset="1" android:color="#FFFF9F1C"/>
+                </gradient>
+            </aapt:attr>
+            </path>
+            <path android:pathData="M224,620H800V748H224Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="512" android:startY="620" android:endX="512" android:endY="748">
+                    <item android:offset="0" android:color="#FF0F2C5C"/>
+                    <item android:offset="1" android:color="#FF0B224A"/>
+                </gradient>
+            </aapt:attr>
+            </path>
+            <path android:fillColor="#52F4F7FB" android:pathData="M224,617H800V623H224Z"/>
+            <path android:fillColor="#FFF4F7FB" android:pathData="M224,260H800V352H224Z"/>
+            <path android:fillColor="#D11C54B5" android:pathData="M293,316a11,11 0 1,0 22,0a11,11 0 1,0 -22,0M333,316a11,11 0 1,0 22,0a11,11 0 1,0 -22,0M373,316a11,11 0 1,0 22,0a11,11 0 1,0 -22,0"/>
+        </group>
+        <path android:strokeColor="#FFF4F7FB" android:strokeWidth="44" android:pathData="M292,260H732A68,68 0 0 1 800,328V680A68,68 0 0 1 732,748H292A68,68 0 0 1 224,680V328A68,68 0 0 1 292,260Z"/>
+</vector>

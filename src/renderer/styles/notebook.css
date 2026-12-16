@@ -1,0 +1,34 @@
+/* ---------- notebook ---------- */
+.nb-filter { gap: 10px; margin: -8px 0 4px; flex-wrap: wrap; }
+.nb-filter select.input { width: 200px; }
+.nb-search { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 180px; height: 32px; padding: 0 10px; border-radius: var(--radius-sm); background: var(--bg-input); border: 1px solid var(--line-2); }
+.nb-search svg.i { color: var(--text-4); width: 14px; height: 14px; flex: none; }
+.nb-search input { flex: 1; border: 0; background: none; outline: none; height: 100%; min-width: 0; padding: 0; }
+.nb-item { align-items: center; padding: 11px 14px; }
+.nb-icon { width: 30px; height: 30px; border-radius: 8px; background: var(--bg-input); display: grid; place-items: center; color: var(--accent); flex: none; }
+.nb-icon svg.i { width: 15px; height: 15px; }
+.nb-cmd { margin: 0; font-size: 12.5px; color: var(--text-2); white-space: pre-wrap; word-break: break-all; max-height: 120px; overflow: auto; user-select: text; }
+.nb-note { color: var(--text-2); font-size: 13px; white-space: pre-wrap; line-height: 1.55; max-height: 160px; overflow: auto; overflow-wrap: anywhere; user-select: text; }
+.nb-secret { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2); }
+.nb-pw { letter-spacing: 0.5px; user-select: text; }
+
+.nb-params { font-size: 11px; color: var(--accent-hover); background: var(--accent-soft); padding: 0 6px; border-radius: 4px; }
+
+.nb-note-item { align-items: flex-start; }
+.nb-md { white-space: normal; }
+.nb-md > * { margin: 0 0 8px; }
+.nb-md > :last-child { margin-bottom: 0; }
+.nb-md h1, .nb-md h2, .nb-md h3, .nb-md strong { color: var(--text-1); }
+.nb-md h1 { font-size: 1.23em; }
+.nb-md h2 { font-size: 1.15em; }
+.nb-md h3 { font-size: 1.08em; }
+.nb-md p, .nb-md blockquote { white-space: pre-wrap; }
+.nb-md ul, .nb-md ol { padding-inline-start: 20px; }
+.nb-md blockquote { border-inline-start: 2px solid var(--md-quote-bar); padding-inline-start: 9px; }
+.nb-md hr { border: 0; border-top: 1px solid var(--line-2); }
+.nb-md a { color: var(--accent-hover); text-decoration: underline; }
+.nb-md code { font-family: var(--font-mono); background: var(--md-code-bg); padding: 1px 3px; border-radius: 4px; }
+.nb-md-code { position: relative; background: var(--md-code-bg); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.nb-md-code pre { margin: 0; padding: 9px 65px 9px 9px; min-height: 35px; overflow: auto; }
+.nb-md-code code { padding: 0; }
+.nb-md-copy { position: absolute; inset: 4px 4px auto auto; }

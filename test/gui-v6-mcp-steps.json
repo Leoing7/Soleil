@@ -1,0 +1,112 @@
+[
+  {
+    "wave6McpLockFixture": true,
+    "nav": "hosts",
+    "js": "const check = (condition, message) => { if (!condition) throw new Error('V6 MCP ' + message); };\nconst pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst until = async (read, message) => {\n  for (let i = 0; i < 125; i++) {\n    const result = await read();\n    if (result) return result;\n    await pause(40);\n  }\n  check(false, message);\n};\nconst q = (selector, root = document) => root.querySelector(selector);\nconst button = (root, text) => {\n  const node = [...root.querySelectorAll('button')].find((entry) => entry.textContent.trim() === text);\n  check(node && !node.disabled, '确认按钮不可用 ' + text);\n  return node;\n};\nconst fixtureNames = { deny: 'v6 lock denied fixture', allow: 'v6 lock allowed fixture' };\nconst prompt = async (decision) => {\n  const box = await until(() => q('.modal .mcp-ask')?.closest('.modal'), '解锁后没有智能体确认');\n  check(q('.modal-title', box)?.textContent === '智能体请求：添加主机', '确认标题应为添加主机');\n  for (const text of [fixtureNames[decision], 'V6 lock smoke', 'smoke@127.0.0.1:1']) {\n    check(box.textContent.includes(text), '确认内容缺少 ' + text);\n  }\n  const trust = q('input[type=checkbox]', box);\n  const expected = decision === 'deny' ? '10 分钟内不再询问' : '2 小时内不再询问';\n  check(trust && !trust.checked && trust.closest('label').textContent.startsWith(expected), '免确认文字须使用当前时长且默认不勾选');\n  return box;\n};\nconst theme = async (value) => {\n  await deck.invoke('cfg:setSettings', { ui: { theme: value } });\n  await until(() => document.documentElement.dataset.theme === value, '主题未切换 ' + value);\n};\nconst app = await deck.invoke('app:info');\nconst normalize = (value) => String(value).replaceAll(String.fromCharCode(92), '/');\ncheck(normalize(app.home) === normalize(app.userData) + '/fixture-home', '需要隔离的 HOME');\nconst settings = await deck.invoke('cfg:get');\ncheck(settings.hosts.length === 0 && settings.tunnels.length === 0 && settings.remotes.length === 0, '夹具配置应没有连接、主机和隧道');\nconst mcp = settings.settings.mcp;\ncheck(mcp.enabled && mcp.confirm && mcp.requireKey && !mcp.lan && mcp.port >= 1024, 'MCP 必须只在回环开启并强制确认');\nawait theme('dark');\nconst password = 'synthetic lock smoke only';\nconst state = await deck.invoke('security:save', {\n  enabled: true, password, repeat: password, idleMinutes: 20, lockOnSystem: false, touchId: false,\n});\ncheck(state.enabled && !state.locked && !state.touchAvailable, '应开启密码应用锁');\nwindow.__v6McpLock = { check, q, button, prompt, until, theme, fixtureNames };\nreturn 'V6 MCP 合成配置与应用锁已就绪';"
+  },
+  {
+    "wait": 400,
+    "js": "const a = window.__v6McpLock;\na.check(!a.q('.mcp-ask') && await deck.invoke('security:lock'), '应用未锁定');"
+  },
+  {
+    "mcpLock": {
+      "phase": "begin",
+      "decision": "deny"
+    },
+    "in": "lock",
+    "visibleWindows": [
+      "lock"
+    ],
+    "shot": "v6m-01-dark-locked",
+    "js": "const state = await window.lockScreen.status();\nif (!state.locked || state.touchAvailable || window.deck) throw new Error('锁屏状态或权限不正确');\nif (document.querySelector('.mcp-ask')) throw new Error('锁屏渲染了智能体确认');\nreturn 'V6 MCP 锁屏界面未显示请求';"
+  },
+  {
+    "in": "lock",
+    "wait": 650,
+    "js": "const state = await window.lockScreen.status();\nif (!state.locked || state.touchAvailable) throw new Error('未处于测试锁屏');\nconst form = document.getElementById('unlock');\nconst password = document.getElementById('lock-password');\nif (form.querySelector('button[type=submit]').disabled) throw new Error('锁屏密码按钮尚不可用');\npassword.value = 'synthetic lock smoke only';\nsetTimeout(() => form.requestSubmit(), 75);\nreturn 'V6 MCP 已提交合成解锁密码';"
+  },
+  {
+    "visibleWindows": [
+      "main"
+    ],
+    "shot": "v6m-02-dark-confirm-deny",
+    "js": "const a = window.__v6McpLock;\na.check(!(await deck.invoke('security:status')).locked, '解锁后应恢复应用');\nawait a.prompt('deny');\nreturn 'V6 MCP 解锁后显示第一条添加主机确认';"
+  },
+  {
+    "js": "const a = window.__v6McpLock;\nconst box = await a.prompt('deny');\na.button(box, '拒绝').click();\nawait a.until(() => !box.isConnected, '拒绝后确认没有关闭');"
+  },
+  {
+    "mcpLock": {
+      "phase": "finish",
+      "decision": "deny"
+    },
+    "wait": 400,
+    "js": "const a = window.__v6McpLock;\nconst cfg = await deck.invoke('cfg:get');\na.check(cfg.hosts.length === 0 && !a.q('.mcp-ask'), '拒绝后不应保存主机或显示确认');"
+  },
+  {
+    "nav": "settings",
+    "shot": "v6m-06-dark-confirm-settings",
+    "js": "const a = window.__v6McpLock;\na.settingRow = (label) => {\n  const row = [...document.querySelectorAll('.page-settings .set-row')].find((r) => a.q('.label b', r)?.textContent === label);\n  a.check(row?.getClientRects().length, '未显示设置项 ' + label);\n  return row;\n};\na.confirmSetting = (label) => a.q('input[type=checkbox]', a.settingRow(label + '需确认'));\na.disableDialog = (label) => a.until(() => [...document.querySelectorAll('.modal')].find((m) =>\n  a.q('.modal-title', m)?.textContent === '关闭' + label + '确认'), '关闭确认时缺少提示 ' + label);\na.durationSetting = () => a.q('select', a.settingRow('免确认时长'));\nconst select = a.durationSetting();\nconst options = [...select.options].map((o) => o.textContent);\na.check(JSON.stringify(options) === JSON.stringify(['10 分钟', '30 分钟', '2 小时', '8 小时', '直到 Soleil 退出']), '五档免确认时长不正确');\na.check(document.documentElement.dataset.theme === 'dark' && select.value === '10' &&\n  a.confirmSetting('终端操作').checked && a.confirmSetting('文件传输').checked, '深色设置默认应为 10 分钟及两类均确认');\nfor (const label of ['终端操作', '文件传输']) {\n  a.check(a.confirmSetting(label).disabled && a.settingRow(label + '需确认').classList.contains('disabled'), '父开关关闭时子项应置灰并禁用');\n}\na.settingRow('文件传输需确认').scrollIntoView({ block: 'center', behavior: 'instant' });\nreturn 'V6 MCP 深色显示五档时长及初始禁用的两类确认';"
+  },
+  {
+    "shot": "v6m-07-dark-disable-terminal",
+    "js": "const a = window.__v6McpLock;\ndocument.activeElement?.blur();\nawait deck.invoke('cfg:setSettings', { mcp: { allowTerminal: true, allowFiles: true } });\nawait a.until(() => !a.confirmSetting('终端操作').disabled && !a.confirmSetting('文件传输').disabled, '开启夹具权限后子项应可用');\na.confirmSetting('终端操作').click();\nconst box = await a.disableDialog('终端操作');\nconst cfg = (await deck.invoke('cfg:get')).settings.mcp;\na.check(cfg.confirmTerminal && a.confirmSetting('终端操作').checked && box.textContent.includes('选定主机') &&\n  box.textContent.includes('打开终端、输入命令') && box.textContent.includes('无需弹窗'), '终端确认须先提示后果再保存');\nreturn 'V6 MCP 关闭终端确认前显示后果';"
+  },
+  {
+    "js": "const a = window.__v6McpLock;\nlet box = await a.disableDialog('终端操作');\na.button(box, '取消').click();\nawait a.until(() => !box.isConnected && a.confirmSetting('终端操作').checked, '取消后未恢复终端确认');\na.check((await deck.invoke('cfg:get')).settings.mcp.confirmTerminal, '取消后不应保存关闭');\na.confirmSetting('终端操作').click();\nbox = await a.disableDialog('终端操作');\na.button(box, '关闭确认').click();\nawait a.until(async () => {\n  const cfg = (await deck.invoke('cfg:get')).settings.mcp;\n  return !cfg.confirmTerminal && cfg.confirmFiles && !a.confirmSetting('终端操作').disabled;\n}, '关闭终端确认后应保存且文件确认仍开启');\n\na.confirmSetting('文件传输').click();\nbox = await a.disableDialog('文件传输');\na.check(box.textContent.includes('选定主机') && box.textContent.includes('上传或下载'), '文件传输确认未说明后果');\na.button(box, '关闭确认').click();\nawait a.until(async () => {\n  const cfg = (await deck.invoke('cfg:get')).settings.mcp;\n  return !cfg.confirmFiles && !cfg.confirmTerminal && !a.confirmSetting('文件传输').disabled;\n}, '文件传输确认未独立保存');\na.confirmSetting('文件传输').click();\nawait a.until(async () => (await deck.invoke('cfg:get')).settings.mcp.confirmFiles, '重新开启文件确认未保存');\n\nconst select = a.durationSetting();\nselect.value = '120';\nselect.dispatchEvent(new Event('change', { bubbles: true }));\nawait a.until(async () => (await deck.invoke('cfg:get')).settings.mcp.trustMinutes === 120, '免确认时长未保存为 2 小时');\nawait a.theme('light');\nreturn 'V6 MCP 关闭确认可取消，两类开关独立，时长已由设置页改成 2 小时';"
+  },
+  {
+    "shot": "v6m-08-light-confirm-settings",
+    "js": "const a = window.__v6McpLock;\na.check(document.documentElement.dataset.theme === 'light' && a.durationSetting().value === '120' &&\n  !a.confirmSetting('终端操作').checked && a.confirmSetting('文件传输').checked, '浅色设置未显示已保存的三项值');\na.settingRow('文件传输需确认').scrollIntoView({ block: 'center', behavior: 'instant' });\nreturn 'V6 MCP 浅色显示 2 小时和独立的两类开关状态';"
+  },
+  {
+    "js": "const a = window.__v6McpLock;\ndocument.activeElement?.blur();\nconst { mcp } = await deck.invoke('cfg:setSettings', { mcp: { allowTerminal: false, allowFiles: false } });\na.check(!mcp.confirmTerminal && mcp.confirmFiles, '关闭夹具权限须保留各自确认设置');\nawait a.until(() => a.confirmSetting('终端操作').disabled && a.confirmSetting('文件传输').disabled, '关闭夹具权限后子项应再次禁用');"
+  },
+  {
+    "nav": "hosts",
+    "wait": 400,
+    "js": "const a = window.__v6McpLock;\na.check(await deck.invoke('security:lock'), '无法再次锁定应用');"
+  },
+  {
+    "mcpLock": {
+      "phase": "begin",
+      "decision": "allow"
+    },
+    "in": "lock",
+    "visibleWindows": [
+      "lock"
+    ],
+    "js": "const state = await window.lockScreen.status();\nif (!state.locked || state.touchAvailable || window.deck) throw new Error('锁屏状态或权限不正确');\nif (document.querySelector('.mcp-ask')) throw new Error('锁屏渲染了智能体确认');\nreturn 'V6 MCP 锁屏界面未显示请求';"
+  },
+  {
+    "in": "lock",
+    "wait": 650,
+    "js": "const state = await window.lockScreen.status();\nif (!state.locked || state.touchAvailable) throw new Error('未处于测试锁屏');\nconst form = document.getElementById('unlock');\nconst password = document.getElementById('lock-password');\nif (form.querySelector('button[type=submit]').disabled) throw new Error('锁屏密码按钮尚不可用');\npassword.value = 'synthetic lock smoke only';\nsetTimeout(() => form.requestSubmit(), 75);\nreturn 'V6 MCP 已提交合成解锁密码';"
+  },
+  {
+    "visibleWindows": [
+      "main"
+    ],
+    "shot": "v6m-03-light-confirm-allow",
+    "js": "const a = window.__v6McpLock;\nawait a.prompt('allow');\nconst cfg = await deck.invoke('cfg:get');\na.check(cfg.hosts.length === 0, '必须在允许后才保存主机');\nreturn 'V6 MCP 解锁后显示第二条确认，允许前仍未写入';"
+  },
+  {
+    "js": "const a = window.__v6McpLock;\nconst box = await a.prompt('allow');\na.button(box, '允许').click();\nawait a.until(() => !box.isConnected, '允许后确认没有关闭');"
+  },
+  {
+    "mcpLock": {
+      "phase": "finish",
+      "decision": "allow"
+    },
+    "shot": "v6m-04-light-created",
+    "js": "const a = window.__v6McpLock;\nconst host = await a.until(async () => {\n  const { hosts } = await deck.invoke('cfg:get');\n  return hosts.length === 1 && hosts[0].name === a.fixtureNames.allow && hosts[0];\n}, '主机列表未更新到唯一允许的夹具');\nconst card = await a.until(() => a.q('[data-host-id=\"' + CSS.escape(host.id) + '\"]'), '批准的主机卡片未渲染');\nconst state = await deck.core('state.get');\na.check(host.host === '127.0.0.1' && host.port === 1 && !state.conns.length &&\n  card.textContent.includes(a.fixtureNames.allow), '保存后应显示回环主机且无 SSH 连接');\nreturn 'V6 MCP 只显示已允许的回环主机，SSH 连接数为 0';"
+  },
+  {
+    "nav": "settings",
+    "shot": "v6m-05-light-host-scope",
+    "js": "const a = window.__v6McpLock;\nconst page = a.q('.page-settings');\nconst card = await a.until(() => [...page.querySelectorAll('.set-card')].find((box) => [...box.querySelectorAll('b')].some((b) => b.textContent === '智能体可操作的主机')), '未显示主机范围');\nconst box = a.q('input[type=checkbox]', card);\nconst cfg = await deck.invoke('cfg:get');\nconst { allowTerminal, allowFiles, allowContainers } = cfg.settings.mcp;\na.check(!allowTerminal && !allowFiles && !allowContainers && box && !box.checked, '默认开关关闭时仍应可选择监控主机');\na.check(card.textContent.includes('资源监控') && card.textContent.includes(a.fixtureNames.allow), '主机范围应说明资源监控并显示夹具主机');\nbox.click();\nawait a.until(async () => (await deck.invoke('cfg:get')).settings.mcp.terminalHosts.local?.includes(cfg.hosts[0].id), '主机范围选择未保存');\ncard.scrollIntoView({ block: 'center', behavior: 'instant' });\nreturn 'V6 MCP 终端、文件和容器开关关闭时可独立选定资源监控主机';"
+  },
+  {
+    "quit": true
+  }
+]

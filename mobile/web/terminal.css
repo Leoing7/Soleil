@@ -1,0 +1,70 @@
+#terminal-page { height: 100%; display: flex; flex-direction: column; }
+#sessions { flex: 0 0 40px; border-bottom: 1px solid var(--line); }
+.session-pill {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 30px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--bg-side);
+}
+.session-pill[data-selected] { border-color: var(--accent-edge-soft); background: var(--accent-soft); }
+.session-pill .btn { padding-inline: 8px; min-height: 28px; border: 0; border-radius: 14px; background: transparent; }
+.session-pill .btn:not(.icon-btn) { max-width: 170px; }
+.session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-pill .icon-btn { width: 30px; height: 28px; margin-inline-start: -2px; }
+.session-pill .icon-btn::after { inset: -7px 0; }
+.session-pill .icon-btn .icon { width: 14px; height: 14px; }
+#terminal-empty { overflow: auto; }
+#terminal-head { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 11px; background: var(--bg-side); }
+#terminal-head > div:first-child { min-width: 0; display: flex; align-items: center; gap: 6px; }
+#terminal-state { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#terminal-head .actions { flex-wrap: nowrap; }
+#terminal-page[data-prod] #terminal-head { border-top: 2px solid var(--red); }
+html[data-keyboard] #terminal-page[data-prod] #terminal { border-top: 2px solid var(--red); }
+/* IME focus must not scroll the outer terminal past xterm's own visible rows. */
+#terminal { flex: 1; min-height: 0; padding: 6px 8px; overflow: hidden; overflow: clip; background: var(--bg-term); touch-action: pan-y; }
+#terminal-content { height: 100%; }
+#terminal .xterm-viewport { overscroll-behavior: contain; }
+#terminal-keys {
+  flex: 0 0 49px;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-inline: 6px 9px;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-side);
+}
+#terminal-keys .keycap {
+  height: 34px;
+  min-height: 34px;
+  min-width: 29px;
+  padding-inline: 6px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  box-shadow: var(--key-shadow);
+  font: 12px var(--font-mono);
+}
+#terminal-keys .keycap:is(:active, [aria-pressed="true"]) {
+  transform: translateY(1px);
+  box-shadow: var(--key-press-shadow);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.keycap.quick-book { color: var(--accent-text); }
+.key-scroll { flex: 1; min-width: 0; height: 100%; padding-inline: 2px; gap: 6px; }
+#terminal .xterm-helper-textarea { font-size: 16px; }
+.quick-book .icon { width: 18px; height: 18px; }
+.quick-row { min-width: 0; min-height: 44px; }
+.quick-row .kind-icon { flex: 0 0 30px; }
+.quick-row .quick-label { flex: 1; min-width: 0; }
+.quick-row strong, .quick-row .muted { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-keyboard] body:has(#terminal-page:not([hidden]) #terminal:not([hidden])) :is(.app-header, .bottom-nav, #sessions),
+html[data-keyboard] #terminal-head[data-status="open"] { display: none; }
+
+html[data-keyboard] body:has(#terminal-page:not([hidden]) #terminal:not([hidden])) { height: var(--visible-height, 100%); }
+@media (min-width: 721px) and (orientation: landscape) {
+  html[data-keyboard] body:has(#terminal-page:not([hidden]) #terminal:not([hidden])) { display: flex; }
+}

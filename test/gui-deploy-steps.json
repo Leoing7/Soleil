@@ -1,0 +1,18 @@
+[
+  { "wait": 1500 },
+  { "js": "window.__setTarget('r1'); return true;", "wait": 5000, "shot": "d1-options" },
+  { "js": "const t = [...document.querySelectorAll('.modal .radio')].map((r) => (r.classList.contains('on') ? '*' : '') + (r.classList.contains('disabled') ? '(off)' : '') + r.querySelector('b').textContent); return 'OPTIONS ' + JSON.stringify(t) + ' KV ' + JSON.stringify([...document.querySelectorAll('.modal .kv > div')].map((d) => d.textContent));" },
+  { "js": "document.querySelector('.modal input[value=upload]').click(); return true;", "wait": 600, "shot": "d2-upload" },
+  { "js": "document.querySelector('.modal-foot .btn.primary').click(); return true;", "wait": 1500, "shot": "d3-progress" },
+  { "wait": 15000 },
+  { "js": "return 'AFTER ' + JSON.stringify({ bar: (document.querySelector('.target-bar') || {}).textContent || '', modal: !!document.querySelector('.modal'), steps: [...document.querySelectorAll('.deploy-step')].map((d) => d.textContent), err: (document.querySelector('.modal .err') || {}).textContent || '' });", "shot": "d4-after" },
+  { "js": "const c = await window.deck.core('remote.call', { id: 'r1', method: 'cfg.get', params: [] }); const d = (await window.deck.invoke('cfg:get')).remotes.find((r) => r.id === 'r1'); return 'REMOTE ' + JSON.stringify({ node: c.machine.node, def: d });" },
+  { "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const at = (p) => import(new URL(p, location.href).href); const { quickUpdate } = await at('js/remotes.js'); const { S, remoteDef } = await at('js/store.js'); await window.__setTarget('r1'); const before = S.target; const p = quickUpdate({ ...remoteDef('r1'), hostId: 'no-such-host' }); await sl(500); [...document.querySelectorAll('.modal button')].find((b) => b.textContent.trim() === '更新').click(); const ok = await p; await sl(500); document.querySelectorAll('.toast').forEach((t) => t.remove()); if (ok !== false || S.target !== 'r1') console.error('REGRESSION a failed quick update left the window on ' + S.target); return 'QUICKUPDATE-FAIL ' + JSON.stringify({ before, ok, after: S.target });", "wait": 500 },
+  { "js": "await window.__setTarget('local'); window.__go('settings'); return true;", "wait": 1200 },
+  { "js": "document.getElementById('remotes').scrollIntoView(); return 'DIALOG ' + window.__deploy('r1');", "wait": 6000, "shot": "d5-redeploy" },
+  { "js": "const t = [...document.querySelectorAll('.modal .radio')].map((r) => (r.classList.contains('on') ? '*' : '') + (r.classList.contains('disabled') ? '(off)' : '') + r.querySelector('b').textContent + ' | ' + ((r.querySelector('span') || {}).textContent || '')); return 'OPTIONS2 ' + JSON.stringify(t);" },
+  { "js": "document.querySelector('.modal input[value=download]').click(); return true;", "wait": 600, "shot": "d6-download" },
+  { "js": "document.querySelector('.modal-foot .btn.primary').click(); return true;", "wait": 15000 },
+  { "js": "return 'AFTER2 ' + JSON.stringify({ bar: (document.querySelector('.target-bar') || {}).textContent || '', modal: !!document.querySelector('.modal'), err: (document.querySelector('.modal .err') || {}).textContent || '' });", "shot": "d7-after-download" },
+  { "quit": true }
+]

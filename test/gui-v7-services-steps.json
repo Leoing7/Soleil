@@ -1,0 +1,82 @@
+[
+  {
+    "requiresExecReal": true,
+    "wave7Fixture": true,
+    "auxWin": {
+      "kind": "monitor",
+      "hostId": "fake",
+      "target": "local",
+      "tab": "services"
+    },
+    "in": "monitor",
+    "js": "const q = (selector, root = document) => root?.querySelector(selector);\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst check = (condition, message) => { if (!condition) throw new Error('V7 服务 ' + message); };\nconst until = async (read, message) => {\n  for (let i = 0; i < 175; i++) {\n    const result = await read();\n    if (result) return result;\n    await sleep(40);\n  }\n  throw new Error('V7 服务 ' + message);\n};\nconst button = (root, label) => {\n  const node = [...(root?.querySelectorAll('button') || [])].find((entry) => entry.textContent.trim() === label);\n  check(node && !node.disabled, '缺少可用按钮 ' + label);\n  return node;\n};\nconst normalize = (value) => String(value).replaceAll(String.fromCharCode(92), '/').replace(/\\/$/, '');\nconst info = await window.deck.invoke('app:info');\ncheck(normalize(info.home) === normalize(info.userData) + '/fixture-home', '需要独立的冒烟 HOME');\nconst cfg = await window.deck.invoke('cfg:get');\nconst hosts = new Map(cfg.hosts.filter((host) => ['fake', 'fake2'].includes(host.id)).map((host) => [host.id, host]));\ncheck(hosts.size === 2 && [...hosts.values()].every((host) => host.host === '127.0.0.1' && host.port > 1024), '两个服务夹具必须只连接回环');\nconst card = (id = 'fake') => [...document.querySelectorAll('.mon-card')].find((node) => q('.mon-name', node)?.textContent === hosts.get(id)?.name);\nconst panel = (id = 'fake') => card(id)?.querySelector('.mon-service-panel');\nconst row = (unit) => panel()?.querySelector('[data-service=\"' + CSS.escape(unit) + '\"]');\nconst names = () => [...panel().querySelectorAll('[data-service]')].map((node) => node.dataset.service).sort();\nconst expectNames = (...expected) => check(JSON.stringify(names()) === JSON.stringify(expected.sort()), '显示的服务不符 ' + names().join(', '));\nconst statusOf = (unit) => row(unit)?.cells[1].textContent.trim();\nconst scope = (label) => button(q('[aria-label=\"服务范围\"]', panel()), label);\nconst filter = (label) => button(q('[aria-label=\"筛选服务状态\"]', panel()), label);\nconst search = (value) => {\n  const field = q('input[aria-label=\"搜索服务\"]', panel());\n  check(field, '缺少服务搜索框');\n  field.value = value;\n  field.dispatchEvent(new Event('input', { bubbles: true }));\n};\nconst top = () => [...document.querySelectorAll('.modal')].at(-1);\nconst dialog = (title) => until(() => q('.modal-title', top())?.textContent === title && top(), '未打开确认框 ' + title);\nconst close = async (box, label) => {\n  button(box, label).click();\n  await until(() => !box.isConnected, '确认框未关闭');\n};\nconst theme = async (value) => {\n  await window.deck.invoke('cfg:setSettings', { ui: { theme: value } });\n  await until(() => document.documentElement.dataset.theme === value, '未应用主题 ' + value);\n};\nconst unsupported = async (id) => {\n  const box = await until(() => panel(id), '不支持服务的主机未显示');\n  await until(() => q('.mon-msg:not(.hidden)', box)?.textContent.includes('此主机不使用 systemd，不支持服务管理'), '缺少不支持 systemd 的说明');\n  check(!q('[data-service]', box) && !q('button[title=\"服务操作\"]', box), '不支持时不可显示服务操作');\n  return box;\n};\nconst openStart = async () => {\n  const anchor = q('button[title=\"服务操作\"]', row('queue.service'));\n  check(anchor && !anchor.disabled, '队列服务的操作按钮不可用');\n  anchor.click();\n  const menu = await until(() => q('.menu[role=\"menu\"]'), '服务操作菜单未打开');\n  for (const label of ['启动', '停止', '重启', '设为开机启动']) button(menu, label);\n  button(menu, '启动').click();\n  const box = await dialog('启动');\n  check(box.textContent.includes('queue.service') && box.textContent.includes('通过 sudo 执行'), '系统服务确认须说明服务名和 sudo');\n  return box;\n};\nawait until(() => panel(), '监控窗口的服务页未打开');\ncheck(q('.mon-tabs button.on', card())?.textContent === '服务', '监控没有选中服务页签');\nawait theme('dark');\nwindow.__v7Services = { q, check, until, button, card, panel, row, expectNames, statusOf, scope, filter, search, top, dialog, close, theme, unsupported, openStart };\nif (window.deck.platform === 'win32') {\n  await unsupported('fake');\n  return 'V7 服务 Windows 的服务页显示不支持 systemd';\n}\nawait until(() => row('ssh.service') && row('queue.service') && row('backup.service'), '系统服务列表未读到夹具行');\nreturn 'V7 服务回环系统服务页已加载';"
+  },
+  {
+    "platform": "win32",
+    "in": "monitor",
+    "shot": "v7s-win-01-dark-unsupported",
+    "js": "await window.__v7Services.unsupported('fake');"
+  },
+  {
+    "platform": "win32",
+    "in": "monitor",
+    "shot": "v7s-win-02-light-unsupported",
+    "js": "const a = window.__v7Services;\nawait a.theme('light');\nawait a.unsupported('fake');\nreturn 'V7 服务 Windows 两种主题均保持不支持提示';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7s-01-dark-system",
+    "js": "const a = window.__v7Services;\na.check(a.scope('系统').classList.contains('on'), '默认范围应为系统');\na.expectNames('ssh.service', 'queue.service', 'backup.service');\nconst ssh = a.row('ssh.service');\nconst queue = a.row('queue.service');\na.check(ssh.cells[0].textContent.includes('SSH fixture') && a.statusOf('ssh.service') === 'active / running', 'SSH 服务描述或运行状态不正确');\na.check(ssh.cells[2].textContent.trim() === '已启用' && ssh.cells[3].textContent.trim() === '15 分钟', '开机启动或运行时长未显示');\na.check(a.statusOf('queue.service') === 'failed / failed' && a.q('.mon-bad', queue) && queue.cells[3].textContent.trim() === '—', '失败服务应标明状态并省略运行时长');\na.check(ssh.cells[1].scrollWidth <= ssh.cells[1].clientWidth && queue.cells[1].scrollWidth <= queue.cells[1].clientWidth, '运行和失败的完整状态应可见');\nreturn 'V7 服务系统列表显示描述、状态、开机启动与运行时长';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "js": "const a = window.__v7Services;\na.scope('用户').click();\nawait a.until(() => a.row('sync.service') && a.row('watch.service'), '用户服务没有加载');\na.expectNames('sync.service', 'watch.service');\na.check(a.scope('用户').classList.contains('on') && a.statusOf('sync.service') === 'active / running', '用户范围或服务运行状态不正确');\na.scope('系统').click();\nawait a.until(() => a.row('queue.service'), '没有切回系统服务');\na.filter('运行中').click();\na.expectNames('ssh.service');\na.filter('失败').click();\na.expectNames('queue.service');\na.search('ssh');\na.expectNames();\na.check(a.q('.mon-msg:not(.hidden)', a.panel())?.textContent === '没有匹配的服务', '搜索和状态筛选应同时生效');\na.filter('全部').click();\na.expectNames('ssh.service');\na.search('qUeUe FiXtUrE');\na.expectNames('queue.service');\na.search('');\na.expectNames('ssh.service', 'queue.service', 'backup.service');\nreturn 'V7 服务系统与用户切换、运行中与失败筛选及描述搜索通过';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7s-02-dark-start-confirm",
+    "js": "const a = window.__v7Services;\nawait a.openStart();\na.check(a.statusOf('queue.service') === 'failed / failed', '确认前不得改变服务状态');\nreturn 'V7 服务系统操作显示启动确认';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "shot": "v7s-03-light-start-result",
+    "js": "const a = window.__v7Services;\nconst first = await a.dialog('启动');\nawait a.close(first, '取消');\nconst beforeRefresh = a.row('queue.service');\na.button(a.panel(), '刷新').click();\nawait a.until(() => a.row('queue.service') && a.row('queue.service') !== beforeRefresh, '取消后没有重新读取服务');\na.check(a.statusOf('queue.service') === 'failed / failed', '取消启动并重新读取后，服务应仍处于失败状态');\nawait a.theme('light');\nconst second = await a.openStart();\nawait a.close(second, '启动');\nawait a.until(() => a.statusOf('queue.service') === 'active / running', '确认启动后列表没有更新');\nawait a.until(() => [...document.querySelectorAll('.toast.ok')].some((node) => node.textContent.includes('已启动 · queue.service')), '缺少启动成功提示');\nreturn 'V7 服务取消保留失败状态，确认后启动并刷新到运行中';"
+  },
+  {
+    "platform": "posix",
+    "in": "monitor",
+    "wait": 800,
+    "js": "const a = window.__v7Services;\na.button(a.row('ssh.service'), '日志').click();\nreturn 'V7 服务从系统 SSH 服务行打开日志';"
+  },
+  {
+    "platform": "posix",
+    "in": "logview",
+    "shot": "v7s-04-light-journal-denied",
+    "js": "const q = (selector, root = document) => root?.querySelector(selector);\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst check = (condition, message) => { if (!condition) throw new Error('V7 服务日志 ' + message); };\nconst until = async (read, message) => {\n  for (let i = 0; i < 175; i++) {\n    const result = read();\n    if (result) return result;\n    await sleep(40);\n  }\n  throw new Error('V7 服务日志 ' + message);\n};\nconst button = (root, label) => {\n  const node = [...(root?.querySelectorAll('button') || [])].find((entry) => entry.textContent.trim() === label);\n  check(node && !node.disabled, '缺少可用按钮 ' + label);\n  return node;\n};\nconst denied = () => /权限.*sudo/.test(q('.lv-status.bad')?.textContent || '');\nconst lines = () => [...document.querySelectorAll('.lv-list .lv-line')].map((line) => line.textContent);\nconst top = () => [...document.querySelectorAll('.modal')].at(-1);\nconst elevate = async () => {\n  button(q('.lv-head'), '以 sudo 查看').click();\n  const box = await until(() => q('.modal-title', top())?.textContent === '以 root 身份查看日志' && top(), '缺少 sudo 确认框');\n  check(box.textContent.includes('ssh.service') && box.textContent.includes('系统日志'), '确认框未指出要读取的系统日志');\n  return box;\n};\nconst close = async (box, label) => {\n  button(box, label).click();\n  await until(() => !box.isConnected, 'sudo 确认框未关闭');\n};\nconst theme = async (value) => {\n  await window.deck.invoke('cfg:setSettings', { ui: { theme: value } });\n  await until(() => document.documentElement.dataset.theme === value, '未应用主题 ' + value);\n};\nawait theme('light');\nawait until(denied, '未显示系统日志权限不足提示');\ncheck(q('.lv-title')?.textContent.includes('ssh.service（系统）'), '日志窗口缺少服务和系统范围');\ncheck(lines().length === 0 && !q('.lv-title .root-tag'), '权限不足时不应显示日志或 root 状态');\nbutton(q('.lv-head'), '以 sudo 查看');\nwindow.__v7Journal = { q, check, until, denied, lines, elevate, close, theme };\nreturn 'V7 服务系统日志权限不足，提供 sudo 入口';"
+  },
+  {
+    "platform": "posix",
+    "in": "logview",
+    "shot": "v7s-05-dark-journal-follow",
+    "js": "const a = window.__v7Journal;\nconst first = await a.elevate();\nawait a.close(first, '取消');\nawait a.until(a.denied, '取消 sudo 后应维持权限提示');\na.check(a.lines().length === 0 && !a.q('.lv-title .root-tag'), '取消 sudo 后不可提升权限或收到日志');\nconst second = await a.elevate();\nawait a.close(second, '使用 sudo');\nconst initial = 'journal fixture initial ssh.service';\nconst continued = 'journal fixture continued ssh.service';\nawait a.until(() => a.q('.lv-status.live')?.textContent === '实时跟踪中' && a.lines().includes(initial), '确认 sudo 后未收到初始日志');\nawait a.until(() => a.lines().includes(continued), '未收到后续日志');\nconst lines = a.lines();\na.check(lines.indexOf(initial) < lines.indexOf(continued) && a.q('.lv-title .root-tag')?.textContent === 'root', '日志顺序或 sudo 标记不正确');\nawait a.theme('dark');\na.check(a.lines().includes(initial) && a.lines().includes(continued), '切换主题不应丢失日志');\nreturn 'V7 服务日志取消 sudo 后仍无权限，确认后按顺序收到两段输出';"
+  },
+  {
+    "platform": "posix",
+    "auxWin": {
+      "kind": "monitor",
+      "hostId": "fake2",
+      "target": "local",
+      "tab": "services"
+    },
+    "in": "monitor",
+    "shot": "v7s-06-light-darwin-unsupported",
+    "js": "const a = window.__v7Services;\nconst panel = await a.unsupported('fake2');\nawait a.theme('light');\npanel.scrollIntoView({ block: 'nearest' });\nreturn 'V7 服务第二台非 systemd 回环主机无服务操作';"
+  },
+  {
+    "quit": true
+  }
+]

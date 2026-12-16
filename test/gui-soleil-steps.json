@@ -1,0 +1,65 @@
+[
+  {
+    "wait": 1800
+  },
+  {
+    "js": "const base = { port: 3389, username: 'leo' };\nawait window.deck.invoke('dev:save', { ...base, name: '办公室电脑', host: '192.0.2.10', group: '', notes: '主力机', apps: [{ name: '记事本', program: 'C:\\\\Windows\\\\notepad.exe' }, { name: 'VS Code', program: '||vscode' }] });\nawait window.deck.invoke('dev:save', { ...base, name: '经跳板的主机', host: '127.0.0.1', route: { kind: 'ssh', hostId: 'fake' }, display: { mode: 'fullscreen' } });\nawait window.deck.invoke('dev:save', { ...base, name: 'Lab Server', host: '127.0.0.1', port: 1, group: '实验室' });\nconst r = await window.deck.invoke('dev:list');\nif (r.devices.length !== 3) console.error('REGRESSION SOLEIL devices ' + r.devices.length);\nreturn 'DEVICES ' + r.devices.map((d) => d.name + ':' + d.route.kind).join(',');",
+    "wait": 300
+  },
+  {
+    "nav": "desktops",
+    "wait": 1500,
+    "shot": "s1-desktops"
+  },
+  {
+    "js": "const cards = document.querySelectorAll('.page-desktops .dev-card');\nconst chips = document.querySelectorAll('.page-desktops .dev-app-chip').length;\nconst desk = [...document.querySelectorAll('.nav-section')].map((x) => x.textContent).join('|');\nif (cards.length !== 3 || chips !== 2 || desk !== '远程桌面|SSH') console.error('REGRESSION SOLEIL page ' + cards.length + ' ' + chips + ' ' + desk);\nreturn 'PAGE ' + cards.length + ' cards, ' + chips + ' chips, sections ' + desk;"
+  },
+  {
+    "js": "document.querySelector('.page-desktops .dev-card .icon-btn[title=\"编辑\"]').click();",
+    "wait": 500,
+    "shot": "s2-editor"
+  },
+  {
+    "js": "document.querySelectorAll('.modal .host-form-tabs button')[1].click();",
+    "wait": 200,
+    "shot": "s3-editor-display"
+  },
+  {
+    "js": "document.querySelectorAll('.modal .host-form-tabs button')[4].click();",
+    "wait": 200,
+    "shot": "s4-editor-apps"
+  },
+  {
+    "js": "document.querySelector('.modal-foot .btn').click();",
+    "wait": 300
+  },
+  {
+    "nav": "hosts",
+    "wait": 600,
+    "shot": "s5-hosts"
+  },
+  {
+    "js": "const b = [...document.querySelectorAll('.page-hosts .btn')].filter((x) => x.textContent.trim() === '桌面' && !x.classList.contains('hidden'));\nif (b.length !== 1) console.error('REGRESSION SOLEIL host desk button ' + b.length);\nreturn 'HOSTDESK ' + b.length;"
+  },
+  {
+    "js": "document.documentElement.dataset.theme = 'light'; window.__go('desktops');",
+    "wait": 600,
+    "shot": "s6-light"
+  },
+  {
+    "js": "document.documentElement.dataset.theme = 'dark'; window.__go('files', { hostId: 'fake' });",
+    "wait": 2000
+  },
+  {
+    "js": "const { openDisks } = await import('./js/pages/files-disks.js');\nopenDisks({ at: { target: 'local', hostId: 'fake' }, load: (p) => { window.__diskOpened = p; } });\nfor (let i = 0; !document.querySelector('.disk-row') && i < 100; i++) await new Promise((r) => setTimeout(r, 100));\nconst rows = [...document.querySelectorAll('.disk-row .disk-name')].map((x) => x.textContent);\nif (!rows.includes('系统盘')) console.error('REGRESSION SOLEIL disks ' + JSON.stringify(rows) + ' ' + document.querySelector('.disk-status')?.textContent);\nreturn 'DISKS ' + rows.length + ' ' + rows[0];",
+    "wait": 400,
+    "shot": "s7-disks"
+  },
+  {
+    "js": "document.querySelector('.disk-row .btn').click(); return 'OPENED ' + window.__diskOpened;",
+    "wait": 300
+  },
+  {
+    "quit": true
+  }
+]

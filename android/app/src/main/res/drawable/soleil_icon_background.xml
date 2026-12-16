@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from RDP/brand/soleil-icon/soleil-icon.svg (A2 master, 1024 grid). Keep in step with the SVG. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <path android:pathData="M0,0H1024V1024H0Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="150" android:startY="0" android:endX="874" android:endY="1024">
+                    <item android:offset="0" android:color="#FF2D72DE"/>
+                    <item android:offset="0.55" android:color="#FF1449A8"/>
+                    <item android:offset="1" android:color="#FF123A8A"/>
+                </gradient>
+            </aapt:attr>
+    </path>
+</vector>

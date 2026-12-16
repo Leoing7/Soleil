@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' sshdeck-app:; style-src 'self' sshdeck-app: 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>Soleil</title>
+  <link rel="stylesheet" href="base.css">
+  <link rel="stylesheet" href="xterm.css">
+  <link rel="stylesheet" href="mobile.css">
+  <link rel="stylesheet" href="cards.css">
+  <link rel="stylesheet" href="terminal.css">
+  <link rel="stylesheet" href="sheet.css">
+  <link rel="stylesheet" href="live.css">
+  <script defer src="xterm.js"></script>
+  <script defer src="addon-fit.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <button class="btn icon-btn ghost" id="go-back" aria-label="返回" hidden></button>
+    <div id="page-title"><h1>Soleil</h1><p class="muted" role="status">正在启动本地核心</p></div>
+    <div class="header-actions" id="header-actions"></div>
+  </header>
+  <p class="notice" id="notice" role="status" hidden></p>
+  <main id="viewport">
+    <section id="hosts-page" class="page" hidden></section>
+    <section id="devices-page" class="page" hidden></section>
+    <section id="patrol-page" class="page" hidden></section>
+    <section id="detail-page" hidden>
+      <nav id="host-tabs" class="strip" aria-label="主机功能"></nav>
+      <div class="page" id="detail-content"></div>
+    </section>
+    <section id="terminal-page" hidden>
+      <nav id="sessions" class="strip" aria-label="终端会话"></nav>
+      <div id="terminal-empty" class="page"></div>
+      <div id="terminal-head" hidden></div>
+      <div id="terminal" aria-label="SSH 终端" hidden><div id="terminal-content"></div></div>
+      <div class="keybar" id="terminal-keys" aria-label="终端辅助键" hidden></div>
+    </section>
+    <section id="tunnels-page" class="page" hidden></section>
+    <section id="notebook-page" class="page" hidden></section>
+    <section id="settings-page" class="page" hidden></section>
+  </main>
+  <nav class="bottom-nav" id="bottom-nav" aria-label="应用功能">
+    <button data-page="hosts" aria-current="page">主机</button>
+    <button data-page="terminal">终端</button>
+    <button data-page="notebook">笔记本</button>
+    <button data-page="tunnels">隧道</button>
+    <button data-page="settings">设置</button>
+  </nav>
+</body>
+</html>

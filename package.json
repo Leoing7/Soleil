@@ -1,0 +1,99 @@
+{
+  "name": "soleil",
+  "productName": "Soleil",
+  "version": "1.0.2",
+  "description": "远程桌面、SSH 连接、端口转发与文件管理工具",
+  "main": "src/main/main.js",
+  "author": "Leoing7",
+  "license": "Apache-2.0",
+  "private": true,
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "ssh2": "1.17.0",
+    "tar": "7.5.22"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.1",
+    "electron": "45.3.2",
+    "electron-builder": "26.18.0",
+    "eslint": "9.39.1",
+    "globals": "16.5.0",
+    "typescript": "5.9.3"
+  },
+  "allowScripts": {
+    "cpu-features": false,
+    "ssh2": false,
+    "electron-winstaller": false
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "npm run lint && node --test test/glass-core-test.js test/glass-ui-test.js test/glass-target-test.js test/soleil-migrate-test.js test/soleil-devices-test.js test/soleil-disks-test.js test/ssh-config-primary-test.js test/android-icu-test.js test/tunnel-lifecycle-test.js test/monitor-lifecycle-test.js && node --test test/ui-helpers-test.js test/css-tokens-test.js test/v050-host-test.js test/v050-safety-test.js test/stage2-setup-test.js && node --test test/stage2-services-test.js test/stage2-cron-test.js && node --test test/stage3-mcp-events-test.js test/mcp-confirmation-test.js test/stage3-observation-test.js test/stage3-sync-test.js test/stage3-transfer-test.js test/stage3-transfer-integrity-test.js && node --test test/v060-guard-drawer-test.js test/v060-tunnels-route-test.js test/v060-ports-edit-share-test.js && node --test test/v061-tunnel-ux-test.js test/v061-security-hardening-test.js test/v061-host-ui-test.js test/v061-pages-bugfix-test.js && node --test test/v070-monitor-activity-mcp-test.js test/v070-topology-pac-test.js test/v070-terminal-image-ux-test.js test/v070-notebook-portable-test.js test/v070-files-keys-test.js test/remoteapp-rdp-test.js test/routes-test.js test/gateway-ports-test.js test/traffic-live-test.js && node test/run.js && node test/portable-test.js && node test/runtime-test.js && node test/remote-test.js && node test/files-test.js && node test/mcp-test.js && node test/keys-test.js && node test/v4-test.js && node test/docker-test.js",
+    "icons": "electron build/make-icons.js",
+    "dist:win": "electron-builder --win nsis --x64",
+    "test:mem": "node test/mem.js",
+    "smoke": "node test/gui-smoke.js gui-smoke-out",
+    "lint": "eslint . && tsc -p jsconfig.json"
+  },
+  "build": {
+    "appId": "io.github.leoing7.soleil",
+    "productName": "Soleil",
+    "copyright": "Copyright © 2026 Leoing7",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**",
+      "package.json",
+      "!**/*.map",
+      "!node_modules/cpu-features/**",
+      "!node_modules/nan/**",
+      "!node_modules/**/*.md",
+      "!node_modules/@xterm/**/src/**",
+      "!node_modules/@xterm/**/typings/**"
+    ],
+    "npmRebuild": false,
+    "asar": true,
+    "afterPack": "build/afterPack.js",
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "Soleil 需要连接局域网 / ZeroTier 里的服务器，用来建立 SSH 连接、隧道和代理。"
+      }
+    },
+    "dmg": {
+      "artifactName": "Soleil-${version}-mac-${arch}.${ext}",
+      "title": "Soleil ${version}"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "artifactName": "Soleil-Setup-${version}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Soleil",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

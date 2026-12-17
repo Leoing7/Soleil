@@ -1,0 +1,225 @@
+From ddeba8218891c9fc9fcc8f89f4c5d136577eb115 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 02:09:27 +0800
+Subject: [PATCH 017/100] Measure actual RDP connection and first presented
+ frame phases
+
+---
+ client/SDL/SDL3/sdl_window.cpp   |  4 +++-
+ client/SDL/SDL3/soleil_stats.cpp | 32 +++++++++++++++++++++++++++++---
+ client/SDL/SDL3/soleil_stats.hpp |  2 +-
+ include/freerdp/metrics.h        | 11 +++++++++++
+ libfreerdp/core/connection.c     |  3 +++
+ libfreerdp/core/rdp.c            |  4 ++++
+ libfreerdp/core/tcp.c            |  9 +++++++++
+ libfreerdp/core/transport.c      |  5 ++++-
+ 8 files changed, 64 insertions(+), 6 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 437d763772bc..bdce9c3b1a13 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -725,7 +725,9 @@ void SdlWindow::updateSurface()
+ 		return;
+ 	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
+ 		return;
+-	soleil::statsPresented(SDL_RenderPresent(_renderer));
++	const auto flags = SDL_GetWindowFlags(window());
++	const bool visible = (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) == 0;
++	soleil::statsPresented(SDL_RenderPresent(_renderer), visible);
+ }
+ 
+ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool contentChanged,
+diff --git a/client/SDL/SDL3/soleil_stats.cpp b/client/SDL/SDL3/soleil_stats.cpp
+index a88b764a42a5..432d96b0627f 100644
+--- a/client/SDL/SDL3/soleil_stats.cpp
++++ b/client/SDL/SDL3/soleil_stats.cpp
+@@ -49,6 +49,7 @@ namespace
+ 	using Counter = std::atomic<uint64_t>;
+ 
+ 	std::atomic<uint32_t> interval{ 0 };
++	std::atomic<unsigned> connectionStages{ 0 };
+ 	thread_local uint64_t paintTime = 0;
+ 	thread_local uint64_t frameDecodeTime = 0;
+ 	thread_local bool measureFrame = false;
+@@ -223,6 +224,11 @@ namespace
+ 		{
+ 		}
+ 
++		[[nodiscard]] uint64_t elapsedMs() const
++		{
++			return (winpr_GetTickCount64NS() - _start) / 1000000;
++		}
++
+ 		~SessionStats()
+ 		{
+ 			stop();
+@@ -586,8 +592,23 @@ namespace
+ 			stats().input.fetch_add(1, std::memory_order_relaxed);
+ 	}
+ 
++	void connectionPhase(rdpConnectionPhase phase)
++	{
++		constexpr std::array phases{ "resolving-address", "tcp-connected", "tls-completed",
++		                             "nla-completed", "capabilities-completed", "first-frame" };
++		const auto index = static_cast<unsigned>(phase);
++		if (index >= phases.size() || !eventsEnabled())
++			return;
++		const unsigned bit = 1u << index;
++		if (connectionStages.fetch_or(bit, std::memory_order_relaxed) & bit)
++			return;
++		emit(std::string("\"type\":\"connection-phase\",\"phase\":\"") + phases[index] +
++		     "\",\"elapsedMs\":" + std::to_string(stats().elapsedMs()));
++	}
++
+ 	constexpr rdpMetricsObserver observer = { statsActive, tcpSocket, tcpBytes, channelBytes,
+-		                                     surface, frame, hardwareDecode, autoDetect, input };
++		                                     surface, frame, hardwareDecode, autoDetect, input,
++		                                     connectionPhase };
+ } // namespace
+ 
+ void startStats(rdpContext* context)
+@@ -636,7 +657,9 @@ void statsWindow(WindowMetrics window)
+ 
+ uint64_t statsPaintTime()
+ {
+-	return statsActive() ? winpr_GetTickCount64NS() : 0;
++	const bool awaitingFirstFrame = eventsEnabled() &&
++	                                !(connectionStages.load(std::memory_order_relaxed) & (1u << RDP_PHASE_FIRST_FRAME));
++	return (statsActive() || awaitingFirstFrame) ? winpr_GetTickCount64NS() : 0;
+ }
+ 
+ void statsUsePaintTime(uint64_t time)
+@@ -644,8 +667,11 @@ void statsUsePaintTime(uint64_t time)
+ 	paintTime = time;
+ }
+ 
+-void statsPresented(bool success)
++void statsPresented(bool success, bool visible)
+ {
++	if (success && visible && paintTime &&
++	    !(connectionStages.load(std::memory_order_relaxed) & (1u << RDP_PHASE_FIRST_FRAME)))
++		connectionPhase(RDP_PHASE_FIRST_FRAME);
+ 	if (!statsActive())
+ 		return;
+ 	stats().sawPresented.store(true, std::memory_order_relaxed);
+diff --git a/client/SDL/SDL3/soleil_stats.hpp b/client/SDL/SDL3/soleil_stats.hpp
+index 266c5edc1ae7..a613e3667b3b 100644
+--- a/client/SDL/SDL3/soleil_stats.hpp
++++ b/client/SDL/SDL3/soleil_stats.hpp
+@@ -23,5 +23,5 @@ namespace soleil
+ 	void statsWindow(WindowMetrics window);
+ 	[[nodiscard]] uint64_t statsPaintTime();
+ 	void statsUsePaintTime(uint64_t time);
+-	void statsPresented(bool success);
++	void statsPresented(bool success, bool visible = false);
+ } // namespace soleil
+diff --git a/include/freerdp/metrics.h b/include/freerdp/metrics.h
+index fce86dbc848f..f65325c1ee59 100644
+--- a/include/freerdp/metrics.h
++++ b/include/freerdp/metrics.h
+@@ -40,6 +40,16 @@ extern "C"
+ 	};
+ 	typedef struct rdp_metrics rdpMetrics;
+ 
++	typedef enum
++	{
++		RDP_PHASE_RESOLVING_ADDRESS,
++		RDP_PHASE_TCP_CONNECTED,
++		RDP_PHASE_TLS_COMPLETED,
++		RDP_PHASE_NLA_COMPLETED,
++		RDP_PHASE_CAPABILITIES_COMPLETED,
++		RDP_PHASE_FIRST_FRAME
++	} rdpConnectionPhase;
++
+ 	/* Optional client observer. Register before starting a connection and keep the observer
+ 	 * alive through context teardown. Callbacks may run concurrently and receive no payloads. */
+ 	typedef struct
+@@ -53,6 +63,7 @@ extern "C"
+ 		void (*hardwareDecode)(BOOL hardware);
+ 		void (*autoDetect)(UINT32 bandwidthKbps, UINT32 rttMs);
+ 		void (*input)(void);
++		void (*connectionPhase)(rdpConnectionPhase phase);
+ 	} rdpMetricsObserver;
+ 
+ 	WINPR_ATTR_NODISCARD
+diff --git a/libfreerdp/core/connection.c b/libfreerdp/core/connection.c
+index 6b11fadd1b11..0d639471fea4 100644
+--- a/libfreerdp/core/connection.c
++++ b/libfreerdp/core/connection.c
+@@ -2358,6 +2358,9 @@ state_run_t rdp_client_connect_confirm_active(rdpRdp* rdp, WINPR_ATTR_UNUSED wSt
+ 		return STATE_RUN_FAILED;
+ 	}
+ 
++	if (rdp->context->metricsObserver)
++		IFCALL(rdp->context->metricsObserver->connectionPhase, RDP_PHASE_CAPABILITIES_COMPLETED);
++
+ 	/**
+ 	 * The server may request a different desktop size during Deactivation-Reactivation sequence.
+ 	 * In this case, the UI should be informed and do actual window resizing at this point.
+diff --git a/libfreerdp/core/rdp.c b/libfreerdp/core/rdp.c
+index 4b45cdb19afc..b7361479ef9d 100644
+--- a/libfreerdp/core/rdp.c
++++ b/libfreerdp/core/rdp.c
+@@ -2075,7 +2075,11 @@ static state_run_t rdp_recv_callback_int(WINPR_ATTR_UNUSED rdpTransport* transpo
+ 					if (!rdp_client_transition_to_state(rdp, CONNECTION_STATE_MCS_CREATE_REQUEST))
+ 						status = STATE_RUN_FAILED;
+ 					else
++					{
++						if (rdp->context->metricsObserver)
++							IFCALL(rdp->context->metricsObserver->connectionPhase, RDP_PHASE_NLA_COMPLETED);
+ 						status = STATE_RUN_CONTINUE;
++					}
+ 				}
+ 			}
+ 			break;
+diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
+index 60cb84ad8344..b2dc120a5716 100644
+--- a/libfreerdp/core/tcp.c
++++ b/libfreerdp/core/tcp.c
+@@ -923,6 +923,9 @@ static void peer_free(t_peer* peer)
+ static int freerdp_tcp_connect_multi(rdpContext* context, char** hostnames, const UINT32* ports,
+                                      UINT32 count, UINT16 port, WINPR_ATTR_UNUSED UINT32 timeout)
+ {
++	if (context->metricsObserver)
++		IFCALL(context->metricsObserver->connectionPhase, RDP_PHASE_RESOLVING_ADDRESS);
++
+ 	UINT32 sindex = count;
+ 	SOCKET sockfd = INVALID_SOCKET;
+ 	struct addrinfo* addr = nullptr;
+@@ -1256,6 +1259,9 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
+ {
+ 	int sockfd = -1;
+ 	struct addrinfo* addr = nullptr;
++	if (context->metricsObserver)
++		IFCALL(context->metricsObserver->connectionPhase, RDP_PHASE_RESOLVING_ADDRESS);
++
+ 	struct addrinfo* result = freerdp_tcp_resolve_host(hostname, port, 0);
+ 
+ 	if (!result)
+@@ -1420,6 +1426,9 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
+ 		return -1;
+ 	}
+ 
++	if (!ipcSocket && !useExternalDefinedSocket && !vsock && context->metricsObserver)
++		IFCALL(context->metricsObserver->connectionPhase, RDP_PHASE_TCP_CONNECTED);
++
+ #if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+ 	const char* interactive = getenv("SOLEIL_RDP_INTERACTIVE_QOS");
+ 	if (interactive && strcmp(interactive, "1") == 0)
+diff --git a/libfreerdp/core/transport.c b/libfreerdp/core/transport.c
+index 0a938f11eb67..a8e0ccb4b79f 100644
+--- a/libfreerdp/core/transport.c
++++ b/libfreerdp/core/transport.c
+@@ -317,7 +317,10 @@ BOOL transport_connect_tls(rdpTransport* transport)
+ 		}
+ 	}
+ 
+-	return IFCALLRESULT(FALSE, transport->io.TLSConnect, transport);
++	const BOOL connected = IFCALLRESULT(FALSE, transport->io.TLSConnect, transport);
++	if (connected && context->metricsObserver)
++		IFCALL(context->metricsObserver->connectionPhase, RDP_PHASE_TLS_COMPLETED);
++	return connected;
+ }
+ 
+ static BOOL transport_default_connect_tls(rdpTransport* transport)

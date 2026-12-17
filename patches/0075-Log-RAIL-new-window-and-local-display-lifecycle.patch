@@ -1,0 +1,162 @@
+From 2613bedef79fcfb149fcfcb9a1db55e306da8e79 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:46:57 +0800
+Subject: [PATCH 075/100] Log RAIL new window and local display lifecycle
+
+---
+ client/SDL/SDL3/sdl_rail.cpp        |  8 ++++++
+ client/SDL/SDL3/sdl_rail_window.cpp | 39 +++++++++++++++++++++++++----
+ client/SDL/SDL3/sdl_rail_window.hpp |  6 +++++
+ 3 files changed, 48 insertions(+), 5 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 349e299aa6bc..143f4697e4af 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -3126,6 +3126,14 @@ BOOL SdlRail::window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 			                    static_cast<int>(windowState->windowWidth),
+ 			                    static_cast<int>(windowState->windowHeight) };
+ 		appWindow = rail->addWindow(orderInfo->windowId, rect);
++		const bool popup = (windowState->style & WS_POPUP) != 0;
++		const bool tool = (windowState->extendedStyle & WS_EX_TOOLWINDOW) != 0;
++		WLog_INFO(TAG,
++		          "RAIL window new id=0x%08" PRIx32 " popup=%d tool=%d owner=0x%08" PRIx32
++		          " size=%" PRIu32 "x%" PRIu32 " local_created=%d local_shown=%d",
++		          orderInfo->windowId, popup, tool, windowState->ownerWindowId,
++		          windowState->windowWidth, windowState->windowHeight,
++		          appWindow && appWindow->window(), appWindow && appWindow->localShown());
+ 		if (!appWindow)
+ 			return FALSE;
+ 
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index bad158a5977f..8a63c94d3718 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -565,6 +565,8 @@ void SdlRailWindow::releaseWindow()
+ 	WLog_DBG(TAG, "release id=0x%08" PRIx32 " %s%s", static_cast<uint32_t>(_id), role(),
+ 	         _deleted ? "" : " (SDL parent gone, re-created on next pass)");
+ 	_win.reset();
++	_localShown = false;
++	_localPresentLogged = false;
+ 	_appIdDirty = !_appId.empty();
+ 	/* Back to the "never created" state: create() + first frame + map run again. */
+ 	_mapped = false;
+@@ -1105,6 +1107,22 @@ static bool showRailWindow(SDL_Window* window)
+ 	return SDL_ShowWindow(window);
+ }
+ 
++void SdlRailWindow::showLocalWindow()
++{
++	auto* window = _win->window();
++	const bool wasHidden = (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) != 0;
++	(void)showRailWindow(window);
++	_localShown = (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) == 0;
++	if (wasHidden && _localShown)
++		logWindowLifecycle("shown");
++}
++
++void SdlRailWindow::logWindowLifecycle(const char* phase) const
++{
++	WLog_INFO(TAG, "RAIL window %s id=0x%08" PRIx64 " local_created=1 local_shown=%d",
++	          phase, _id, _localShown);
++}
++
+ void SdlRailWindow::setAppId(const std::string& appId)
+ {
+ 	std::unique_lock lock(_gfxLock);
+@@ -1234,6 +1252,8 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
+ 	         static_cast<uint32_t>(_id), static_cast<uint32_t>(_win->id()), role(), vis.w, vis.h,
+ 	         vis.x, vis.y, _resizeMargins.x, _resizeMargins.y, _resizeMargins.w, _resizeMargins.h,
+ 	         caps.supportsTransparentWindows ? 1 : 0);
++	_localShown = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_HIDDEN) == 0;
++	logWindowLifecycle("created");
+ 	return true;
+ }
+ 
+@@ -1270,10 +1290,12 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect, bo
+ 		}
+ 		if (_win)
+ 		{
+-			if ((SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_HIDDEN) == 0)
++			_localShown = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_HIDDEN) == 0;
++			if (_localShown)
+ 			{
+ 				WLog_DBG(TAG, "hide id=0x%08" PRIx32 " %s", static_cast<uint32_t>(_id), role());
+-				SDL_HideWindow(_win->window());
++				if (SDL_HideWindow(_win->window()))
++					_localShown = false;
+ 				_appIdDirty = !_appId.empty(); /* SDL destroys the Wayland toplevel on hide */
+ 			}
+ 			_mapped = false;
+@@ -1507,7 +1529,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect, bo
+ 				WLog_WARN(TAG, "detaching dialog id=0x%08" PRIx32 " failed: %s",
+ 				          static_cast<uint32_t>(_id), SDL_GetError());
+ 		}
+-		(void)showRailWindow(_win->window());
++		showLocalWindow();
+ 	}
+ 	return true;
+ }
+@@ -1801,7 +1823,7 @@ bool SdlRailWindow::paint(SDL_PixelFormat fallbackFormat, SDL_Window* parent,
+ 	{
+ 		_mapped = true;
+ 		WLog_DBG(TAG, "map id=0x%08" PRIx32 " %s", static_cast<uint32_t>(_id), role());
+-		(void)showRailWindow(_win->window());
++		showLocalWindow();
+ 		/* Reassert target position after show to override stale events. */
+ 		if (_isPopup && parent)
+ 		{
+@@ -2203,6 +2225,12 @@ void SdlRailWindow::logPresent(bool presented, uint64_t scheduledAt)
+ 	const uint64_t end = std::exchange(_gfxEndFrameNs, 0);
+ 	const auto now = SDL_GetTicksNS();
+ 	_presentCadence.submitted(scheduledAt);
++	if (!_localPresentLogged)
++	{
++		_localPresentLogged = true;
++		_localShown = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_HIDDEN) == 0;
++		logWindowLifecycle("first_present");
++	}
+ 	auto* log = WLog_Get(soleil::railPerformanceTag);
+ 	if (!WLog_IsLevelActive(log, WLOG_DEBUG))
+ 		return;
+@@ -2271,7 +2299,8 @@ void SdlRailWindow::hideLegacyFrame()
+ 		_legacyDrawn.clear();
+ 		_gfxPresented = false;
+ 		_mapped = false;
+-		SDL_HideWindow(_win->window());
++		if (SDL_HideWindow(_win->window()))
++			_localShown = false;
+ 		WLog_DBG(TAG, "RAIL legacy hide id=0x%08" PRIx64 " visible=%zu", _id,
+ 		         _legacyLayout.visible.size());
+ 	}
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 1ade96749632..626c8b0eb1af 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -185,6 +185,8 @@ class SdlRailWindow
+ 	[[nodiscard]] std::string appId() const; /* empty until the server answers */
+ 	void setVisible(bool visible);
+ 	[[nodiscard]] bool visible() const; /* server show state is not SW_HIDE */
++	/* Last observed local SDL visibility, guarded by the owning SdlRail's window lock. */
++	[[nodiscard]] bool localShown() const { return _localShown; }
+ 	/* Main thread. The window has shown a frame of its own. A window the server never
+ 	 * gives content to stays unmapped; showing it from the Dock would only show black. */
+ 	[[nodiscard]] bool presented() const
+@@ -279,6 +281,8 @@ class SdlRailWindow
+ 
+   private:
+ 	bool _reusedStartWindow = false;
++	void showLocalWindow();
++	void logWindowLifecycle(const char* phase) const;
+ 	void logPresent(bool presented, uint64_t scheduledAt);
+ 	void prepareGfxOpacity(int width, int height, bool localResize);
+ 	bool preparePaintVisibility();
+@@ -329,6 +333,8 @@ class SdlRailWindow
+ 
+ 	uint64_t _id;
+ 	std::unique_ptr<SdlWindow> _win; /* local window+renderer (lazy, main thread) */
++	bool _localShown = false;
++	bool _localPresentLogged = false;
+ 	SDL_Rect _windowRect;            /* server offset/size */
+ 	SDL_Rect _legacyServerRect;      /* authoritative geometry of the composited primary */
+ 	std::optional<SDL_Point> _legacyVisibleOrigin; /* server's VISOFFSET; never moved by SDL */

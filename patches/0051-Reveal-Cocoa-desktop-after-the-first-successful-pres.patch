@@ -1,0 +1,278 @@
+From 35e7d32a92bfa4a1cbebba8581961443aadf1023 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:08:18 +0800
+Subject: [PATCH 051/100] Reveal Cocoa desktop after the first successful
+ present
+
+(cherry picked from commit d6880cf88350a0f96f6c06209f44389a53912c80)
+---
+ client/SDL/SDL3/sdl_context.cpp | 35 ++++++++++++++++------
+ client/SDL/SDL3/sdl_context.hpp | 11 +++++--
+ client/SDL/SDL3/sdl_freerdp.cpp |  8 ++---
+ client/SDL/SDL3/sdl_window.cpp  | 52 ++++++++++++++++++++++++++-------
+ client/SDL/SDL3/sdl_window.hpp  |  9 +++++-
+ 5 files changed, 88 insertions(+), 27 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index e228449b4e71..4e33a18048c4 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1311,7 +1311,8 @@ void SdlContext::updateMonitorDataFromOffsets()
+ 	}
+ }
+ 
+-bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects, bool present)
++bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects,
++                              uint64_t stagedGeneration)
+ {
+ 	if (!isConnected())
+ 		return true;
+@@ -1322,6 +1323,8 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	auto size = window.rect();
+ 
+ 	std::unique_lock lock(_critical);
++	if (stagedGeneration != 0 && _primaryGeneration.load() != stagedGeneration)
++		return true;
+ 	auto surface = _primary.get();
+ 
+ 	if (useLocalScale())
+@@ -1351,7 +1354,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 			return false;
+ 	}
+ 
+-	if (present)
++	if (stagedGeneration == 0)
+ 		window.updateSurface();
+ 	return true;
+ }
+@@ -2472,8 +2475,9 @@ bool SdlContext::useLocalScale() const
+ 	return !dynResize && !fs && !multimon;
+ }
+ 
+-bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
++bool SdlContext::drawToWindows(const PaintDamage& damage)
+ {
++	const auto& rects = damage.rectangles;
+ #if defined(WITH_SOLEIL_MAC_SCHEDULING)
+ 	if (soleil_scheduling_enabled() && isConnected())
+ 		soleil_make_interactive_thread();
+@@ -2510,7 +2514,8 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 	 * may have no damage of its own, and an initialized black GDI primary is not a frame. */
+ 	const bool cocoa = sdl::utils::isCocoaDriver();
+ 	const auto generation = _primaryGeneration.load();
+-	if (cocoa && !rects.empty())
++	const bool currentDamage = damage.generation == generation && !rects.empty();
++	if (cocoa && currentDamage)
+ 	{
+ 		const bool multimon = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon);
+ 		for (auto& [id, window] : _windows)
+@@ -2538,11 +2543,23 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 			{
+ 				if (!isConnected() || !window.desktopFrameReady(generation))
+ 					continue;
+-				if (!drawToWindow(window, {}, false) || !window.showDesktopFrame())
++				if (!drawToWindow(window, {}, generation))
+ 					return false;
+-				WLog_Print(getWLog(), WLOG_DEBUG, "Desktop first frame shown: window %" PRIu32, id);
++				if (_primaryGeneration.load() != generation)
++					continue;
++				switch (window.showDesktopFrame())
++				{
++					case SdlWindow::DesktopFramePresentation::Failed:
++						return false;
++					case SdlWindow::DesktopFramePresentation::Shown:
++						WLog_Print(getWLog(), WLOG_DEBUG,
++						           "Desktop first frame shown: window %" PRIu32, id);
++						break;
++					case SdlWindow::DesktopFramePresentation::Pending:
++						break;
++				}
+ 			}
+-			else if (!rects.empty() && !drawToWindow(window, rects))
++			else if (currentDamage && !drawToWindow(window, rects))
+ 				return false;
+ 		}
+ 		return true;
+@@ -2783,7 +2800,7 @@ void SdlContext::push(std::vector<SDL_Rect>&& rects)
+ 	_queue.emplace(std::move(rects), soleil::statsPaintTime(), _primaryGeneration.load());
+ }
+ 
+-std::vector<SDL_Rect> SdlContext::pop()
++SdlContext::PaintDamage SdlContext::pop()
+ {
+ 	std::unique_lock lock(_queue_mux);
+ 	while (!_queue.empty())
+@@ -2793,7 +2810,7 @@ std::vector<SDL_Rect> SdlContext::pop()
+ 		if (generation == _primaryGeneration.load())
+ 		{
+ 			soleil::statsUsePaintTime(paintTime);
+-			return rects;
++			return { std::move(rects), generation };
+ 		}
+ 	}
+ 	return {};
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index c8c2aeb106f2..cf0370afd3b9 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -115,7 +115,12 @@ class SdlContext
+ 	[[nodiscard]] int64_t monitorId(uint32_t index) const;
+ 
+ 	void push(std::vector<SDL_Rect>&& rects);
+-	[[nodiscard]] std::vector<SDL_Rect> pop();
++	struct PaintDamage
++	{
++		std::vector<SDL_Rect> rectangles;
++		uint64_t generation = 0;
++	};
++	[[nodiscard]] PaintDamage pop();
+ 
+ 	void setHasCursor(bool val);
+ 	[[nodiscard]] std::optional<bool> allowScreenSaver() const;
+@@ -131,9 +136,9 @@ class SdlContext
+ 	[[nodiscard]] bool updateWindowList();
+ 	[[nodiscard]] bool updateWindow(SDL_WindowID id);
+ 
+-	[[nodiscard]] bool drawToWindows(const std::vector<SDL_Rect>& rects = {});
++	[[nodiscard]] bool drawToWindows(const PaintDamage& damage);
+ 	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {},
+-	                                bool present = true);
++	                                uint64_t stagedGeneration = 0);
+ 	[[nodiscard]] bool minimizeAllWindows();
+ 	[[nodiscard]] int exitCode() const;
+ 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index f506f4f75f0e..d327d822a8d8 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -256,13 +256,13 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 					break;
+ 					case SDL_EVENT_USER_UPDATE:
+ 					{
+-						std::vector<SDL_Rect> rectangles;
++						SdlContext::PaintDamage damage;
+ 						do
+ 						{
+-							rectangles = sdl->pop();
+-							if (!sdl->drawToWindows(rectangles))
++							damage = sdl->pop();
++							if (!sdl->drawToWindows(damage))
+ 								throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+-						} while (!rectangles.empty());
++						} while (!damage.rectangles.empty());
+ 					}
+ 					break;
+ 					case SDL_EVENT_USER_CREATE_WINDOWS:
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 069490cdb374..272e9021e029 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -81,6 +81,7 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
+       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+       _monitor(other._monitor), _desktopFrame(other._desktopFrame),
+       _stagedDesktop(other._stagedDesktop), _desktopFrameShown(other._desktopFrameShown),
++      _desktopPresentRetryAt(other._desktopPresentRetryAt),
+       _pendingFullscreen(other._pendingFullscreen),
+       _pendingFullscreenOnOriginalDisplay(other._pendingFullscreenOnOriginalDisplay)
+ {
+@@ -272,7 +273,7 @@ void SdlWindow::noteDesktopFrame(uint64_t generation)
+ 
+ bool SdlWindow::desktopFrameReady(uint64_t generation) const
+ {
+-	return _desktopFrame.ready(generation);
++	return _desktopFrame.ready(generation) && SDL_GetTicks() >= _desktopPresentRetryAt;
+ }
+ 
+ bool SdlWindow::waitingForDesktopFrame() const
+@@ -280,24 +281,55 @@ bool SdlWindow::waitingForDesktopFrame() const
+ 	return _stagedDesktop && !_desktopFrameShown;
+ }
+ 
+-bool SdlWindow::showDesktopFrame()
++SdlWindow::DesktopFramePresentation SdlWindow::showDesktopFrame()
+ {
+-	/* The decoded frame has been drawn into the persistent render target. Put it in
+-	 * the back buffer before mapping, and present again in case Cocoa did not have a
+-	 * drawable while hidden. Only request a native Space after it has real content. */
++	const auto retry = [this]()
++	{
++		constexpr Uint32 delay = 100;
++		_desktopPresentRetryAt = SDL_GetTicks() + delay;
++		return sdl_push_update_after(delay + 1) ? DesktopFramePresentation::Pending
++		                                       : DesktopFramePresentation::Failed;
++	};
++
++	/* The hidden window may not have a Metal drawable. Map it with zero opacity
++	 * until the decoded frame is submitted, preserving its original opacity. */
+ 	if (!copyToBackBuffer())
+-		return false;
+-	std::ignore = SDL_RenderPresent(_renderer);
++		return DesktopFramePresentation::Failed;
++	const bool submittedWhileHidden = SDL_RenderPresent(_renderer);
++	const float opacity = SDL_GetWindowOpacity(_window);
++	const bool covered = opacity >= 0.0f && SDL_SetWindowOpacity(_window, 0.0f);
++	if (!covered && !submittedWhileHidden)
++		return retry();
+ 	if (!SDL_ShowWindow(_window))
+-		return false;
+-	updateSurface();
++	{
++		if (covered)
++			std::ignore = SDL_SetWindowOpacity(_window, opacity);
++		return DesktopFramePresentation::Failed;
++	}
++
++	const bool submitted = copyToBackBuffer() && SDL_RenderPresent(_renderer);
++	if (covered && !submitted)
++	{
++		/* Restore the original opacity while hidden. Failed presentation must not
++		 * leave a transparent mapped window intercepting local input. */
++		const bool hidden = SDL_HideWindow(_window);
++		const bool restored = SDL_SetWindowOpacity(_window, opacity);
++		return hidden && restored ? retry() : DesktopFramePresentation::Failed;
++	}
++	if (covered && !SDL_SetWindowOpacity(_window, opacity))
++	{
++		std::ignore = SDL_HideWindow(_window);
++		return DesktopFramePresentation::Failed;
++	}
++	soleil::statsPresented(submitted || submittedWhileHidden, opacity != 0.0f);
++	_desktopPresentRetryAt = 0;
+ 	_desktopFrameShown = true;
+ 	if (_pendingFullscreen)
+ 	{
+ 		_pendingFullscreen = false;
+ 		fullscreen(true, _pendingFullscreenOnOriginalDisplay);
+ 	}
+-	return true;
++	return DesktopFramePresentation::Shown;
+ }
+ 
+ void SdlWindow::minimize()
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index db14dd03ad96..a36d3dd78fe6 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -80,7 +80,13 @@ class SdlWindow
+ 	void noteDesktopFrame(uint64_t generation);
+ 	[[nodiscard]] bool desktopFrameReady(uint64_t generation) const;
+ 	[[nodiscard]] bool waitingForDesktopFrame() const;
+-	[[nodiscard]] bool showDesktopFrame();
++	enum class DesktopFramePresentation
++	{
++		Pending,
++		Shown,
++		Failed
++	};
++	[[nodiscard]] DesktopFramePresentation showDesktopFrame();
+ 	void minimize();
+ 
+ 	[[nodiscard]] bool resizeToScale();
+@@ -152,6 +158,7 @@ class SdlWindow
+ 	soleil::DesktopFrameGate _desktopFrame;
+ 	bool _stagedDesktop = false;
+ 	bool _desktopFrameShown = false;
++	Uint64 _desktopPresentRetryAt = 0;
+ 	bool _pendingFullscreen = false;
+ 	bool _pendingFullscreenOnOriginalDisplay = false;
+ };

@@ -1,0 +1,174 @@
+From 07387e5d1c80e5e0b898cf28196811721e3b50b5 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:55:06 +0800
+Subject: [PATCH 013/100] SDL3: prioritize active macOS session rendering
+
+---
+ client/SDL/SDL3/CMakeLists.txt      |  8 ++++++
+ client/SDL/SDL3/sdl_context.cpp     | 32 +++++++++++++++++++++++
+ client/SDL/SDL3/sdl_context.hpp     |  1 +
+ client/SDL/SDL3/soleil_scheduling.h | 13 ++++++++++
+ client/SDL/SDL3/soleil_scheduling.m | 39 +++++++++++++++++++++++++++++
+ 5 files changed, 93 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_scheduling.h
+ create mode 100644 client/SDL/SDL3/soleil_scheduling.m
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 21c0970d8c27..e0870afc5c7f 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -163,6 +163,14 @@ endif()
+ 
+ target_link_libraries(${MODULE_NAME} PRIVATE ${LIBS})
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
++  find_library(SOLEIL_SCHEDULING_FOUNDATION Foundation REQUIRED)
++  target_sources(${MODULE_NAME} PRIVATE soleil_scheduling.m soleil_scheduling.h)
++  set_source_files_properties(soleil_scheduling.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_SCHEDULING)
++  target_link_libraries(${MODULE_NAME} PRIVATE ${SOLEIL_SCHEDULING_FOUNDATION})
++endif()
++
+ if(APPLE AND TARGET jansson::jansson)
+   target_sources(${MODULE_NAME} PRIVATE soleil_control.cpp soleil_control.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_CONTROL)
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 396a7ca48c13..9bc35fb69cdf 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -36,6 +36,9 @@
+ #include "sdl_pointer.hpp"
+ #include "sdl_touch.hpp"
+ #include "sdl_prefs.hpp"
++#if defined(WITH_SOLEIL_MAC_SCHEDULING)
++#include "soleil_scheduling.h"
++#endif
+ 
+ #include <sdl_common_utils.hpp>
+ #include <scoped_guard.hpp>
+@@ -139,6 +142,18 @@ namespace soleil
+ 	}
+ } // namespace soleil
+ 
++#if defined(WITH_SOLEIL_MAC_SCHEDULING)
++[[nodiscard]] static bool soleil_scheduling_enabled()
++{
++	static const bool enabled = []
++	{
++		const char* override = std::getenv("SOLEIL_SCHEDULING");
++		return soleil::eventsEnabled() && (!override || std::strcmp(override, "0") != 0);
++	}();
++	return enabled;
++}
++#endif
++
+ SdlContext::SdlContext(rdpContext* context)
+     : _context(context), _log(WLog_Get(CLIENT_TAG("SDL"))), _cursor(nullptr, sdl_Pointer_FreeCopy),
+       _rdpThreadRunning(false), _primary(nullptr, SDL_DestroySurface), _disp(this), _input(this),
+@@ -2237,6 +2252,10 @@ bool SdlContext::useLocalScale() const
+ 
+ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ {
++#if defined(WITH_SOLEIL_MAC_SCHEDULING)
++	if (soleil_scheduling_enabled() && isConnected())
++		soleil_make_interactive_thread();
++#endif
+ 	ScopeGuard clearStatsPaintTime([]() { soleil::statsUsePaintTime(0); });
+ 	/* RAIL damage is per-window (_gfxDamage), not in the rects queue: repaint every tick. */
+ 	if (_rail.enabled())
+@@ -2353,6 +2372,19 @@ bool SdlContext::redraw(bool suppress) const
+ 
+ void SdlContext::setConnected(bool val)
+ {
++#if defined(WITH_SOLEIL_MAC_SCHEDULING)
++	if (!val)
++	{
++		soleil_end_session_activity(_sessionActivity);
++		_sessionActivity = nullptr;
++	}
++	else if (!_sessionActivity && soleil_scheduling_enabled())
++	{
++		_sessionActivity = soleil_begin_session_activity();
++		// This SDL client decodes on its RDP worker.
++		soleil_make_interactive_thread();
++	}
++#endif
+ 	_connected = val;
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 6ebe2cc39d54..2c98fc899109 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -242,6 +242,7 @@ class SdlContext
+ 	wLog* _log = nullptr;
+ 
+ 	std::atomic<bool> _connected = false;
++	void* _sessionActivity = nullptr; /* RDP worker only */
+ 	bool _cursor_visible = true;
+ 	std::unique_ptr<rdpPointer, void (*)(rdpPointer*)> _cursor;
+ 	CursorType _cursorType = CURSOR_NULL;
+diff --git a/client/SDL/SDL3/soleil_scheduling.h b/client/SDL/SDL3/soleil_scheduling.h
+new file mode 100644
+index 000000000000..1ece3f6221d0
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_scheduling.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++	void* soleil_begin_session_activity(void);
++	void soleil_end_session_activity(void* activity);
++	void soleil_make_interactive_thread(void);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/client/SDL/SDL3/soleil_scheduling.m b/client/SDL/SDL3/soleil_scheduling.m
+new file mode 100644
+index 000000000000..5057ef2b4f06
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_scheduling.m
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#import <Foundation/Foundation.h>
++#include <pthread/qos.h>
++
++#include "soleil_scheduling.h"
++
++void* soleil_begin_session_activity(void)
++{
++	@autoreleasepool
++	{
++		const NSActivityOptions options =
++		    NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
++		id token = [[NSProcessInfo processInfo] beginActivityWithOptions:options
++		                                                        reason:@"Active remote desktop session"];
++		return (__bridge_retained void*)token;
++	}
++}
++
++void soleil_end_session_activity(void* activity)
++{
++	if (!activity)
++		return;
++	@autoreleasepool
++	{
++		id token = (__bridge_transfer id)activity;
++		[[NSProcessInfo processInfo] endActivity:token];
++	}
++}
++
++void soleil_make_interactive_thread(void)
++{
++	// Called by the active RDP decode or SDL render thread, at most once each.
++	static _Thread_local BOOL attempted = NO;
++	if (!attempted)
++	{
++		attempted = YES;
++		(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++	}
++}

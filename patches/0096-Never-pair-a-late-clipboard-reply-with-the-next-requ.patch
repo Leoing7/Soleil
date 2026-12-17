@@ -1,0 +1,217 @@
+From 3ddbc1a3edf3ef1b0ab8e631c1df55d7884a66fc Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:35:46 +0800
+Subject: [PATCH 096/100] Never pair a late clipboard reply with the next
+ request
+
+Format data responses carry no request id; the server answers in order, so
+a request whose local read timed out now stays at the front of the queue
+until its reply comes or the channel is rebuilt, instead of being forgotten
+after 30 s. Meanwhile local reads of server data fail at once. A reply for an
+offer the server has replaced is dropped before anything reaches the WinPR
+clipboard or the file list. The rules live in soleil_clip_requests.hpp with
+TestSoleilClipRequests.
+---
+ client/SDL/SDL3/CMakeLists.txt                |  2 +
+ client/SDL/SDL3/sdl_clip.cpp                  | 31 +++++----
+ client/SDL/SDL3/soleil_clip_requests.hpp      | 39 +++++++++++
+ .../SDL/SDL3/test/TestSoleilClipRequests.cpp  | 68 +++++++++++++++++++
+ 4 files changed, 127 insertions(+), 13 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_clip_requests.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilClipRequests.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index eaac9ca32d2e..77034c4d441a 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -289,6 +289,8 @@ if(BUILD_TESTING)
+   add_executable(TestSoleilMacShortcuts test/TestSoleilMacShortcuts.cpp)
+   set_target_properties(TestSoleilMacShortcuts PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+   add_test(NAME TestSoleilMacShortcuts COMMAND TestSoleilMacShortcuts)
++  add_executable(TestSoleilClipRequests test/TestSoleilClipRequests.cpp)
++  add_test(NAME TestSoleilClipRequests COMMAND TestSoleilClipRequests)
+   add_executable(TestSoleilScroll test/TestSoleilScroll.cpp)
+   add_test(NAME TestSoleilScroll COMMAND TestSoleilScroll)
+   add_executable(TestSoleilTray test/TestSoleilTray.cpp soleil_rail_icon.cpp)
+diff --git a/client/SDL/SDL3/sdl_clip.cpp b/client/SDL/SDL3/sdl_clip.cpp
+index 668594b384ea..f330fc721aee 100644
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include <string_view>
+ #include "sdl_clip.hpp"
++#include "soleil_clip_requests.hpp"
+ #include "sdl_context.hpp"
+ #if defined(WITH_SOLEIL_MAC_PASTEBOARD)
+ #include "soleil_pasteboard_mac.hpp"
+@@ -365,6 +366,8 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
+ 	_ctx = nullptr;
+ 	clip->custom = nullptr;
+ 	_server_requests.clear();
++	/* a new channel starts with no reply owed */
++	_request_queue = {};
+ 	return true;
+ }
+ 
+@@ -1362,6 +1365,17 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
+ 		               !(formatDataResponse->common.msgFlags & CB_RESPONSE_FAIL);
+ 		request.setSuccess(success);
+ 
++		/* Before anything reaches the clipboard or the file list: data for an offer the server
++		 * has replaced since must not be found by a read of the new one. */
++		if (soleil::clip::replyUse(request, clipboard->_offer_gen) == soleil::clip::ReplyUse::drop)
++		{
++			WLog_Print(clipboard->_log, WLOG_INFO,
++			           "clipboard reply for %s belongs to an earlier copy, dropped",
++			           request.mime().c_str());
++			request.setSuccess(false);
++			break;
++		}
++
+ 		if (!success)
+ 		{
+ 			WLog_Print(clipboard->_log, WLOG_WARN,
+@@ -1763,19 +1777,10 @@ UINT32 sdlClip::localReadTimeout(rdpSettings* settings)
+ 
+ bool sdlClip::serverOwesReply()
+ {
+-	/* A server that never answers would otherwise block every later read: after this long,
+-	 * assume the reply is lost. If it still comes, it is taken for the next request's. */
+-	static constexpr uint64_t giveUpMs = 30000;
+-	while (!_request_queue.empty() && _request_queue.front().abandoned())
+-	{
+-		const uint64_t age = GetTickCount64() - _request_queue.front().abandonedAt();
+-		if (age < giveUpMs)
+-			return true;
+-		WLog_Print(_log, WLOG_WARN, "no reply for %s after %" PRIu64 " ms, forgetting the request",
+-		           _request_queue.front().mime().c_str(), age);
+-		_request_queue.pop();
+-	}
+-	return false;
++	/* The timed-out request stays at the front until its reply comes or the channel is rebuilt
++	 * (uninit): replies carry no request id, so forgetting it would hand its late reply to the
++	 * next request. Meanwhile reads of server data fail at once; input and the session go on. */
++	return soleil::clip::serverOwesReply(_request_queue);
+ }
+ 
+ void sdlClip::keepLateReply(const ClipRequest& request)
+diff --git a/client/SDL/SDL3/soleil_clip_requests.hpp b/client/SDL/SDL3/soleil_clip_requests.hpp
+new file mode 100644
+index 000000000000..17bd487e254e
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_clip_requests.hpp
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <cstdint>
++
++/* Matching CLIPRDR format data replies to requests. A Format Data Response carries no request
++ * id: the server answers in order, so the only link between a reply and its request is the
++ * position at the front of the queue. A request whose local read timed out therefore stays at
++ * the front until its reply comes (or the channel is rebuilt); dropping it would make its late
++ * reply look like the answer to the next request. */
++namespace soleil::clip
++{
++	/* While the request at the front was abandoned by a timed-out read and not answered yet,
++	 * no new request is sent: local reads fail at once instead of queueing behind it. */
++	template <typename Queue> [[nodiscard]] bool serverOwesReply(const Queue& queue)
++	{
++		return !queue.empty() && queue.front().abandoned();
++	}
++
++	enum class ReplyUse
++	{
++		/* a read is waiting for exactly this reply */
++		deliver,
++		/* nobody waits any more, but the server still offers the same data: keep it */
++		keepLate,
++		/* the server copied something else since: the data must not reach any cache */
++		drop
++	};
++
++	/* What to do with a reply for `request` (the queue front) while the server's current offer
++	 * is `currentOffer`. Checked before anything is written to the clipboard or the file list. */
++	template <typename Request>
++	[[nodiscard]] ReplyUse replyUse(const Request& request, std::uint64_t currentOffer)
++	{
++		if (request.offer() != currentOffer)
++			return ReplyUse::drop;
++		return request.abandoned() ? ReplyUse::keepLate : ReplyUse::deliver;
++	}
++} // namespace soleil::clip
+diff --git a/client/SDL/SDL3/test/TestSoleilClipRequests.cpp b/client/SDL/SDL3/test/TestSoleilClipRequests.cpp
+new file mode 100644
+index 000000000000..ac852cb4277e
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilClipRequests.cpp
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../soleil_clip_requests.hpp"
++
++#include <cstdint>
++#include <queue>
++
++namespace
++{
++	struct Request
++	{
++		char name;
++		std::uint64_t sentFor;
++		bool gaveUp = false;
++		[[nodiscard]] std::uint64_t offer() const
++		{
++			return sentFor;
++		}
++		[[nodiscard]] bool abandoned() const
++		{
++			return gaveUp;
++		}
++	};
++} // namespace
++
++int main()
++{
++	using soleil::clip::ReplyUse;
++	std::queue<Request> queue;
++	std::uint64_t offer = 1;
++
++	/* Windows copies A; a Mac paste asks for it and gives up after the local timeout. */
++	queue.push({ 'A', offer });
++	if (soleil::clip::serverOwesReply(queue))
++		return 1;
++	queue.back().gaveUp = true;
++
++	/* Windows copies B. 31 seconds later the Mac pastes again: no request is sent while A's
++	 * reply is owed, so B's request can never be paired with A's reply. */
++	offer++;
++	for (int second = 1; second <= 31; second++)
++		if (!soleil::clip::serverOwesReply(queue))
++			return 2;
++	if (queue.size() != 1)
++		return 3;
++
++	/* A's reply finally arrives: it is matched to A and dropped, never cached as B. */
++	if (soleil::clip::replyUse(queue.front(), offer) != ReplyUse::drop)
++		return 4;
++	queue.pop();
++	if (soleil::clip::serverOwesReply(queue))
++		return 5;
++
++	/* Now B is requested and its own reply is delivered. */
++	queue.push({ 'B', offer });
++	if (soleil::clip::replyUse(queue.front(), offer) != ReplyUse::deliver)
++		return 6;
++	queue.pop();
++
++	/* A late reply for the offer still on the server is kept for the next read. */
++	queue.push({ 'B', offer, true });
++	if (soleil::clip::replyUse(queue.front(), offer) != ReplyUse::keepLate)
++		return 7;
++
++	/* A reply to a read still waiting, for an offer replaced meanwhile, reaches no cache. */
++	if (soleil::clip::replyUse(Request{ 'B', offer }, offer + 1) != ReplyUse::drop)
++		return 8;
++	return 0;
++}

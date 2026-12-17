@@ -1,0 +1,131 @@
+From 03ea3d3105c131be520d2d72e599a537ff4911b9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:35:31 +0800
+Subject: [PATCH 074/100] Prefer real reattached windows over collapsed
+ same-app placeholders
+
+---
+ client/SDL/SDL3/sdl_rail.cpp                  | 36 ++++++++++++++-----
+ client/SDL/SDL3/sdl_rail_visibility.hpp       | 12 +++++++
+ .../SDL3/test/TestSoleilRailVisibility.cpp    |  9 +++++
+ 3 files changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 60f80ec287fa..349e299aa6bc 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -41,6 +41,7 @@
+ #include "sdl_rail_performance.hpp"
+ #include "sdl_rail_platform.hpp"
+ #include "sdl_rail_platform_geometry.hpp"
++#include "sdl_rail_visibility.hpp"
+ #include "sdl_types.hpp"
+ #if defined(WITH_SOLEIL_RAIL_CLICKTHROUGH)
+ #include "soleil_rail_clickthrough_mac.hpp"
+@@ -1483,7 +1484,9 @@ bool SdlRail::takePendingStart(bool timedOut)
+ 	const auto* settings = _context->context()->settings;
+ 	const char* program = freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationProgram);
+ 	const char* args = freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationCmdLine);
+-	bool unknown = false;
++	bool waitingForWindow = false;
++	SdlRailWindow* match = nullptr;
++	int priority = 0;
+ 	for (auto& [id, w] : _windows)
+ 	{
+ 		if (!isProgramWindow(w))
+@@ -1491,24 +1494,39 @@ bool SdlRail::takePendingStart(bool timedOut)
+ 		const std::string appId = w.appId();
+ 		if (appId.empty())
+ 		{
+-			unknown = true;
++			waitingForWindow = true;
+ 			continue;
+ 		}
+ 		if (!soleil::railAppIdMatches(appId, program, args))
+ 			continue;
+-		_startPending = false;
++
++		const auto size = railToLocal(w.windowRect());
++		const int rank = soleil::railReattachPriority(
++		    size.w, size.h, w.railMinimized() || w.serverMinimized(), w.presented());
++		if (rank > priority)
++		{
++			match = &w;
++			priority = rank;
++		}
++		if (rank < 2)
++			waitingForWindow = true;
++	}
++	/* A non-minimized window of the same program may get its geometry or AppID later. */
++	if (!timedOut && waitingForWindow && priority < 2)
++		return false;
++
++	_startPending = false;
++	if (match)
++	{
+ 		/* The session works: programs opened later need no first exec result. */
+ 		_launchConfirmed = true;
+-		w.markReusedStartWindow();
++		match->markReusedStartWindow();
+ 		const auto name = soleil::railExecLogName(program ? program : "");
+ 		WLog_INFO(TAG, "'%s' is already open in window 0x%08" PRIx64 ", not opened again",
+-		          name.empty() ? "-" : name.c_str(), id);
+-		activateReusedWindow(w);
++		          name.empty() ? "-" : name.c_str(), match->id());
++		activateReusedWindow(*match);
+ 		return false;
+ 	}
+-	if (unknown && !timedOut)
+-		return false;
+-	_startPending = false;
+ 	return true;
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_rail_visibility.hpp b/client/SDL/SDL3/sdl_rail_visibility.hpp
+index 879173df669c..e0bcb7015b03 100644
+--- a/client/SDL/SDL3/sdl_rail_visibility.hpp
++++ b/client/SDL/SDL3/sdl_rail_visibility.hpp
+@@ -7,6 +7,18 @@
+ 
+ namespace soleil
+ {
++	/* Reconnect can expose a one-point strip carrying the same AppID as a real window.
++	 * A genuine minimized window is a fallback and can be restored by the server. */
++	[[nodiscard]] inline int railReattachPriority(int width, int height, bool minimized,
++	                                              bool presented)
++	{
++		if (minimized)
++			return 1;
++		if (width <= 1 || height <= 1)
++			return 0;
++		return presented ? 3 : 2;
++	}
++
+ 	class RailPaintVisibility
+ 	{
+ 	public:
+diff --git a/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp b/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp
+index 460ffe9b8394..e6d7f7318efe 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp
+@@ -15,6 +15,7 @@ static void require(bool condition, const char* message)
+ 
+ int main()
+ {
++	using soleil::railReattachPriority;
+ 	using soleil::RailPaintVisibility;
+ 	using Action = RailPaintVisibility::Action;
+ 	RailPaintVisibility visibility;
+@@ -36,4 +37,12 @@ int main()
+ 	visibility.suspend();
+ 	require(visibility.evaluate(0, false) == Action::Redraw,
+ 	        "protocol hiding before paint also requests a full redraw");
++
++	const auto normal = railReattachPriority(477, 430, false, false);
++	require(railReattachPriority(1, 28, false, true) == 0 &&
++	            railReattachPriority(28, 1, false, true) == 0,
++	        "a one-point placeholder must not win reconnect selection");
++	require(normal > railReattachPriority(1, 28, true, false) &&
++	            railReattachPriority(477, 430, false, true) > normal,
++	        "prefer a real window, with minimized windows only as a restorable fallback");
+ }

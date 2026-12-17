@@ -1,0 +1,128 @@
+From a879eeedbb88af4ff9d6795d09ba335182436f36 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 14:54:05 +0800
+Subject: [PATCH 036/100] Keep the RemoteApp desktop layout during connection
+ setup
+
+---
+ client/SDL/SDL3/sdl_context.cpp | 35 +++++++++++++++++++++++++++------
+ client/SDL/SDL3/sdl_disp.cpp    | 11 +++++++++++
+ client/SDL/SDL3/sdl_pointer.cpp |  9 ---------
+ 3 files changed, 40 insertions(+), 15 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index be05f8a44a07..03141a6c902f 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -247,7 +247,11 @@ void SdlContext::cleanup()
+ {
+ 	_input.keyboardModeReady(-1);
+ 	std::unique_lock lock(_critical);
++	for (const auto& entry : _windows)
++		WLog_Print(getWLog(), WLOG_DEBUG, "Cleaning up desktop window %" PRIu32, entry.first);
+ 	_windows.clear();
++	WLog_Print(getWLog(), WLOG_DEBUG, "Desktop window count after cleanup: %" PRIuz,
++	           _windows.size());
+ 	_dialog.destroy();
+ 	_primary.reset();
+ }
+@@ -584,7 +588,10 @@ bool SdlContext::createWindows()
+ 
+ 	ScopeGuard guard1([&]() { _windowsCreatedEvent.set(); });
+ 
+-	UINT32 windowCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	const UINT32 windowCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	WLog_Print(getWLog(), WLOG_DEBUG,
++	           "Creating desktop windows: monitor count=%" PRIu32 ", window count=%" PRIuz,
++	           windowCount, _windows.size());
+ 
+ 	/* The monitor definitions are sorted (primary first), so they need not be in the same
+ 	 * order as the monitor IDs. Match them by display, fall back to the index. */
+@@ -673,7 +680,11 @@ bool SdlContext::createWindows()
+ 			window.setOffsetY(originY - monitor->y);
+ 		}
+ 
+-		_windows.insert({ window.id(), std::move(window) });
++		const auto windowId = window.id();
++		_windows.emplace(windowId, std::move(window));
++		WLog_Print(getWLog(), WLOG_DEBUG,
++		           "Created desktop window %" PRIu32 " for display %" PRIu32 ", window count=%" PRIuz,
++		           windowId, did, _windows.size());
+ 	}
+ 
+ 	if (soleil::eventsEnabled() && singleDesktopWindow() &&
+@@ -1348,16 +1359,28 @@ bool SdlContext::addDisplayWindow(SDL_DisplayID id)
+ 	    SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+ 	auto title = sdl::utils::windowTitle(context()->settings);
+ 	auto w = SdlWindow::create(id, title, flags);
+-	_windows.emplace(w.id(), std::move(w));
++	const auto windowId = w.id();
++	_windows.emplace(windowId, std::move(w));
++	WLog_Print(getWLog(), WLOG_DEBUG,
++	           "Added desktop window %" PRIu32 " for display %" PRIu32 ", window count=%" PRIuz,
++	           windowId, id, _windows.size());
+ 	return true;
+ }
+ 
+ bool SdlContext::removeDisplayWindow(SDL_DisplayID id)
+ {
+-	for (auto& w : _windows)
++	for (auto it = _windows.begin(); it != _windows.end();)
+ 	{
+-		if (w.second.displayIndex() == id)
+-			_windows.erase(w.first);
++		if (it->second.displayIndex() != id)
++		{
++			++it;
++			continue;
++		}
++		const auto windowId = it->first;
++		it = _windows.erase(it);
++		WLog_Print(getWLog(), WLOG_DEBUG,
++		           "Removed desktop window %" PRIu32 " for display %" PRIu32 ", window count=%" PRIuz,
++		           windowId, id, _windows.size());
+ 	}
+ 	return true;
+ }
+diff --git a/client/SDL/SDL3/sdl_disp.cpp b/client/SDL/SDL3/sdl_disp.cpp
+index bcf182abe171..86ea80b75663 100644
+--- a/client/SDL/SDL3/sdl_disp.cpp
++++ b/client/SDL/SDL3/sdl_disp.cpp
+@@ -340,6 +340,17 @@ bool sdlDispContext::updateMonitors(SDL_EventType type, SDL_DisplayID displayID)
+ 	if (!freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate))
+ 		return true;
+ 
++	/* Startup display events (including usable-bounds changes) can arrive before any
++	 * desktop window exists. Keep the monitor layout prepared by preConnect for
++	 * negotiation and createWindows. */
++	if (!_sdl->isConnected())
++	{
++		WLog_Print(_sdl->getWLog(), WLOG_DEBUG,
++		           "Deferred display event %u for display %u during connection setup",
++		           static_cast<unsigned>(type), static_cast<unsigned>(displayID));
++		return true;
++	}
++
+ 	switch (type)
+ 	{
+ 		case SDL_EVENT_DISPLAY_ADDED:
+diff --git a/client/SDL/SDL3/sdl_pointer.cpp b/client/SDL/SDL3/sdl_pointer.cpp
+index b4a57adcba2d..89d9ca3f5f87 100644
+--- a/client/SDL/SDL3/sdl_pointer.cpp
++++ b/client/SDL/SDL3/sdl_pointer.cpp
+@@ -212,15 +212,6 @@ bool sdl_Pointer_Set_Process(SdlContext* sdl)
+ 		}
+ 	}
+ 
+-	// create a cursor image in 100% display scale to trick SDL into creating the cursor with the
+-	// correct size
+-	auto fw = sdl->getFirstWindow();
+-	if (!fw)
+-	{
+-		WLog_Print(sdl->getWLog(), WLOG_ERROR, "sdl->getFirstWindow() nullptr");
+-		return false;
+-	}
+-
+ 	/* SDL cursor backends do not all interpret the surface size the same way: the Windows
+ 	 * backend multiplies it by SDL_GetDisplayContentScale() when
+ 	 * SDL_HINT_MOUSE_DPI_SCALE_CURSORS is enabled (we enable it in sdl_freerdp.cpp), while the

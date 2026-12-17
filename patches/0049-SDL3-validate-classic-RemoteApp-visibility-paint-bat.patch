@@ -1,0 +1,690 @@
+From 3f8b5ec788673a223ae4f0c2e76200296df3fb8c Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:52:23 +0800
+Subject: [PATCH 049/100] SDL3: validate classic RemoteApp visibility, paint
+ batches and releases
+
+(cherry picked from commit cd2cf89a1088aeff219a947c56fe3b6de526c981)
+---
+ client/SDL/SDL3/sdl_context.cpp               |  22 ++--
+ client/SDL/SDL3/sdl_rail.cpp                  | 124 +++++++++++++++---
+ client/SDL/SDL3/sdl_rail.hpp                  |  14 +-
+ client/SDL/SDL3/sdl_rail_legacy.hpp           | 101 +++++++++++++-
+ client/SDL/SDL3/sdl_rail_window.cpp           |  26 +++-
+ client/SDL/SDL3/sdl_rail_window.hpp           |   3 +
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  |  61 ++++++++-
+ 7 files changed, 313 insertions(+), 38 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 20be6d91855a..e1fcc223c9c2 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1801,16 +1801,21 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 	if (_rail.enabled())
+ 	{
+ 		const bool legacy = _rail.usesLegacyPrimary();
++		const auto suppressedRelease = [&]()
++		{
++			if (legacy && ev.type == SDL_EVENT_MOUSE_BUTTON_UP &&
++			    _rail.translateLegacyButton(ev, copy.button.x, copy.button.y, false))
++				return SdlTouch::handleEvent(this, copy.button);
++			return true;
++		};
+ 		if (_rail.handleTrackedMouseButton(ev))
+ 		{
+-			if (legacy && ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
+-				_rail.clearLegacyButton(ev.button);
+ 			_lastRelease = { ev.windowID, ev.timestamp };
+-			return true;
++			return suppressedRelease();
+ 		}
+ 		/* Suppress X11 raw button during WM op. */
+ 		const bool suppress = _rail.dragActive(ev.windowID);
+-		if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
++		if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && (!legacy || ev.button == SDL_BUTTON_LEFT))
+ 			_rail.completeLocalMoveIfPending();
+ 		/* Backstop for a Wayland resize whose MOUSE_ENTER completion never arrived; a fresh press
+ 		 * proves the old grab is over, so a no-op click grab is cancelled here too. */
+@@ -1820,11 +1825,7 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 		if (!legacy && ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+ 			_rail.ensureActive(ev.windowID);
+ 		if (suppress)
+-		{
+-			if (legacy && ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
+-				_rail.clearLegacyButton(ev.button);
+-			return true;
+-		}
++			return suppressedRelease();
+ 		if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
+ 		{
+ 			_lastRelease = { ev.windowID, ev.timestamp };
+@@ -2468,6 +2469,9 @@ BOOL SdlContext::beginPaint(rdpContext* context)
+ 	hwnd->invalid->null = TRUE;
+ 	hwnd->ninvalid = 0;
+ 
++	if (auto sdl = get_context(context))
++		sdl->_rail.beginLegacyPaint(
++		    gdi->primary_buffer, { static_cast<int>(gdi->width), static_cast<int>(gdi->height) });
+ 	return TRUE;
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 861db5d4746b..283fd2c880d9 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -442,6 +442,7 @@ bool SdlRail::translateToServerLocked(SDL_WindowID id, float& x, float& y)
+ 		(void)SDL_RenderCoordinatesFromWindow(renderer, x, y, &rpos.x, &rpos.y);
+ 	if (usesLegacyPrimary() && !appWindow->hasMappedGraphics())
+ 	{
++		syncLegacyLayouts({ _legacyDesktop.w, _legacyDesktop.h });
+ 		if (!appWindow->convertLegacyPointer(rpos))
+ 			return false;
+ 		x = rpos.x;
+@@ -467,7 +468,8 @@ bool SdlRail::translateToServerLocked(SDL_WindowID id, float& x, float& y)
+ 	return true;
+ }
+ 
+-bool SdlRail::translateLegacyButton(const SDL_MouseButtonEvent& event, float& x, float& y)
++bool SdlRail::translateLegacyButton(const SDL_MouseButtonEvent& event, float& x, float& y,
++                                    bool useCurrent)
+ {
+ 	std::unique_lock lock(_windowsLock);
+ 	if (event.button >= _legacyButtons.size())
+@@ -490,8 +492,8 @@ bool SdlRail::translateLegacyButton(const SDL_MouseButtonEvent& event, float& x,
+ 	}
+ 	if (!held)
+ 		return false;
+-	const bool currentHit =
+-	    held->window == event.windowID && translateToServerLocked(event.windowID, x, y);
++	const bool currentHit = useCurrent && held->window == event.windowID &&
++	                        translateToServerLocked(event.windowID, x, y);
+ 	const auto release = railLegacyRelease(
+ 	    held, event.windowID, currentHit ? std::optional(SDL_FPoint{ x, y }) : std::nullopt);
+ 	held.reset();
+@@ -505,13 +507,6 @@ bool SdlRail::translateLegacyButton(const SDL_MouseButtonEvent& event, float& x,
+ 	return true;
+ }
+ 
+-void SdlRail::clearLegacyButton(Uint8 button)
+-{
+-	std::unique_lock lock(_windowsLock);
+-	if (button < _legacyButtons.size())
+-		_legacyButtons[button].reset();
+-}
+-
+ void SdlRail::noteLeftPress(const SDL_MouseButtonEvent& event, float x, float y)
+ {
+ 	_lastPressServer = { static_cast<int>(x), static_cast<int>(y) };
+@@ -684,6 +679,16 @@ bool SdlRail::usesLegacyPrimary() const
+ void SdlRail::syncLegacyLayouts(SDL_Point size)
+ {
+ 	const SDL_Rect desktop{ _inputOrigin.x, _inputOrigin.y, size.x, size.y };
++	if (!_legacyLayoutDirty && SDL_RectsEqual(&desktop, &_legacyDesktop))
++		return;
++	_legacyDesktop = desktop;
++	_legacyLayoutDirty = false;
++
++	const auto owner = [this](uint64_t id)
++	{
++		const auto it = _windows.find(id);
++		return it == _windows.end() || it->second.isDeleted() ? uint64_t{ 0 } : it->second.owner();
++	};
+ 	std::vector<std::tuple<uint64_t, SDL_Rect, size_t>> shown;
+ 	for (const auto& [id, window] : _windows)
+ 	{
+@@ -703,13 +708,37 @@ void SdlRail::syncLegacyLayouts(SDL_Point size)
+ 		if (!visibility.empty())
+ 		{
+ 			for (const auto& [otherId, other, order] : shown)
+-				if (otherId != id && railLegacyOccludes(position, order, _zOrder.size()))
++			{
++				const auto overlap = railLegacyIntersection(rect, other);
++				if (otherId == id || SDL_RectEmpty(&overlap))
++					continue;
++				const bool ancestor = railLegacyHasAncestor(id, otherId, _windows.size(), owner);
++				const bool descendant = railLegacyHasAncestor(otherId, id, _windows.size(), owner);
++				if (railLegacyOccludes(position, order, _zOrder.size(), ancestor, descendant))
+ 					occluders.push_back(other);
++			}
+ 		}
+-		window.setLegacyLayout(railLegacyLayout(rect, desktop, visibility, occluders));
++		window.setLegacyLayout(
++		    railLegacyLayout(rect, desktop, window.legacyVisibleOrigin(), visibility, occluders));
+ 	}
+ }
+ 
++void SdlRail::legacyLayoutChanged()
++{
++	_legacyLayoutDirty = true;
++	_legacyPaintEpoch.changeLayout();
++}
++
++void SdlRail::beginLegacyPaint(const uint8_t* pixels, SDL_Point size)
++{
++	if (!usesLegacyPrimary())
++		return;
++	std::unique_lock lock(_windowsLock);
++	_legacyPaintEpoch.begin();
++	_legacyPaintBuffer = pixels;
++	_legacyPaintDesktop = { _inputOrigin.x, _inputOrigin.y, size.x, size.y };
++}
++
+ void SdlRail::captureLegacyPrimary(const uint8_t* pixels, uint32_t pitch, SDL_Point size,
+                                    const std::vector<SDL_Rect>& damage)
+ {
+@@ -717,6 +746,21 @@ void SdlRail::captureLegacyPrimary(const uint8_t* pixels, uint32_t pitch, SDL_Po
+ 	    uint64_t{ pitch } < uint64_t(size.x) * 4 || damage.empty())
+ 		return;
+ 	std::unique_lock lock(_windowsLock);
++	const SDL_Rect desktop{ _inputOrigin.x, _inputOrigin.y, size.x, size.y };
++	const bool sameFrame = _legacyPaintEpoch.finish() && pixels == _legacyPaintBuffer &&
++	                       SDL_RectsEqual(&desktop, &_legacyPaintDesktop);
++	if (!sameFrame)
++	{
++		if (!_legacyRefreshPending)
++		{
++			_legacyRefreshPending = true;
++			const auto now = SDL_GetTicks();
++			if (now < _legacyRefreshAt)
++				(void)sdl_push_update_after(static_cast<Uint32>(_legacyRefreshAt - now + 1));
++			WLog_DBG(TAG, "RAIL legacy discarded mixed primary batch damage=%zu", damage.size());
++		}
++		return;
++	}
+ 	syncLegacyLayouts(size);
+ 	size_t copied = 0;
+ 	for (auto& [id, window] : _windows)
+@@ -931,8 +975,10 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 		}
+ 	}
+ 
+-	/* Request full repaint after first window is realized (fixes reconnect blank windows). */
+-	if (!_refreshSent)
++	/* Refresh after a mixed legacy batch or when realizing the first window. */
++	const auto refreshNow = SDL_GetTicks();
++	const bool mixedRefresh = legacy && _legacyRefreshPending && refreshNow >= _legacyRefreshAt;
++	if (!_refreshSent || mixedRefresh)
+ 	{
+ 		for (auto& it : _windows)
+ 		{
+@@ -944,10 +990,18 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 			const auto dh = static_cast<UINT16>(
+ 			    freerdp_settings_get_uint32(ctx->settings, FreeRDP_DesktopHeight));
+ 			const RECTANGLE_16 all = { 0, 0, dw, dh };
+-			if (ctx->update && ctx->update->RefreshRect)
+-				(void)ctx->update->RefreshRect(ctx, 1, &all);
++			const bool requested =
++			    ctx->update && ctx->update->RefreshRect && ctx->update->RefreshRect(ctx, 1, &all);
++			if (legacy)
++			{
++				_legacyRefreshPending = false;
++				_legacyRefreshAt = refreshNow + 250;
++			}
++			if (mixedRefresh)
++				WLog_DBG(TAG, "RAIL legacy refresh after mixed batch sent=%d", requested);
++			else
++				WLog_DBG(TAG, "refresh-rect sent (first app window realized)");
+ 			_refreshSent = true;
+-			WLog_DBG(TAG, "refresh-rect sent (first app window realized)");
+ 			break;
+ 		}
+ 	}
+@@ -1404,6 +1458,8 @@ int SdlRail::hitProbe(void* userdata, SDL_WindowID id, float x, float y)
+ 		return -1;
+ 	if (!rail->_enabled)
+ 		return 1;
++	if (rail->usesLegacyPrimary())
++		rail->syncLegacyLayouts({ rail->_legacyDesktop.w, rail->_legacyDesktop.h });
+ 	const auto* appWindow = rail->getWindowBySdlId(id);
+ 	return appWindow ? appWindow->hitAt(x, y) : 1;
+ }
+@@ -1438,6 +1494,13 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	_startPending = false;
+ 	_windowSurface.clear();
+ 	_legacyButtons = {};
++	_legacyDesktop = {};
++	_legacyLayoutDirty = true;
++	_legacyPaintEpoch = {};
++	_legacyPaintBuffer = nullptr;
++	_legacyPaintDesktop = {};
++	_legacyRefreshPending = false;
++	_legacyRefreshAt = 0;
+ 	_legacyModeLogged = false;
+ 	_legacyDamageLogged = false;
+ 	_legacyCaptured = false;
+@@ -2454,8 +2517,10 @@ void SdlRail::completeLocalMoveIfPending()
+ 			else if (e.bottom)
+ 				py += (y + h) - (start.y + start.h);
+ 		}
+-		(void)freerdp_client_send_button_event(_context->common(), FALSE, PTR_FLAGS_BUTTON1, px,
+-		                                       py);
++		const bool released =
++		    freerdp_client_send_button_event(_context->common(), FALSE, PTR_FLAGS_BUTTON1, px, py);
++		if (released && usesLegacyPrimary())
++			_legacyButtons[SDL_BUTTON_LEFT].reset();
+ 		/* Server loop unwinding: wait for explicit END order to gate deferred SC_MAXIMIZE. */
+ 		appWindow->armLoopEnd();
+ 
+@@ -2529,6 +2594,8 @@ void SdlRail::releaseTrackedButton(uint32_t id, SDL_Point pointer, bool leftUpEv
+ 	if (!freerdp_client_send_button_event(_context->common(), FALSE, PTR_FLAGS_BUTTON1, pointer.x,
+ 	                                      pointer.y))
+ 		WLog_WARN(TAG, "Cocoa drag button release failed id=0x%08" PRIx32, id);
++	else if (usesLegacyPrimary())
++		_legacyButtons[SDL_BUTTON_LEFT].reset();
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+ 
+@@ -2845,13 +2912,21 @@ BOOL SdlRail::window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 		return TRUE;
+ 	}
+ 
++	const bool legacy = rail->usesLegacyPrimary();
++	constexpr auto placementFields = WINDOW_ORDER_FIELD_SHOW | WINDOW_ORDER_FIELD_WND_OFFSET |
++	                                 WINDOW_ORDER_FIELD_WND_SIZE | WINDOW_ORDER_FIELD_OWNER |
++	                                 WINDOW_ORDER_FIELD_STYLE | WINDOW_ORDER_FIELD_VIS_OFFSET |
++	                                 WINDOW_ORDER_FIELD_VISIBILITY;
++	const bool newWindow = (fieldFlags & WINDOW_ORDER_STATE_NEW) != 0;
++	const auto before = legacy && !newWindow && (fieldFlags & placementFields)
++	                        ? std::optional(appWindow->legacyMetadata())
++	                        : std::nullopt;
+ 	/* Show state first: a minimized window's rect is not a placement (updateWindowRect). */
+ 	if (fieldFlags & WINDOW_ORDER_FIELD_SHOW)
+ 		updateShowState(appWindow, orderInfo, windowState);
+ 
+ 	if (fieldFlags & (WINDOW_ORDER_FIELD_WND_OFFSET | WINDOW_ORDER_FIELD_WND_SIZE))
+ 	{
+-		const bool legacy = rail->usesLegacyPrimary();
+ 		SDL_Rect r = legacy ? appWindow->legacyServerRect() : appWindow->windowRect();
+ 		if (fieldFlags & WINDOW_ORDER_FIELD_WND_OFFSET)
+ 		{
+@@ -2906,6 +2981,9 @@ BOOL SdlRail::window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 	if (fieldFlags & WINDOW_ORDER_FIELD_VISIBILITY)
+ 		updateVisRects(appWindow, orderInfo, windowState);
+ 
++	if (legacy && (newWindow || (before && !(*before == appWindow->legacyMetadata()))))
++		rail->legacyLayoutChanged();
++
+ 	const bool hasClientOffset = (fieldFlags & WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET) != 0;
+ 	const bool hasClientSize = (fieldFlags & WINDOW_ORDER_FIELD_CLIENT_AREA_SIZE) != 0;
+ 	const bool hasWindowDelta = (fieldFlags & WINDOW_ORDER_FIELD_WND_CLIENT_DELTA) != 0;
+@@ -3031,6 +3109,8 @@ BOOL SdlRail::window_delete(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 	{
+ 		WLog_DBG(TAG, "window delete id=0x%08" PRIx32, orderInfo->windowId);
+ 		appWindow->markDeleted();
++		if (rail->usesLegacyPrimary())
++			rail->legacyLayoutChanged();
+ 		if (clientTrackedDrag() && rail->_nativeResizeId == appWindow->sdlId())
+ 			rail->_nativeResizeId = 0;
+ 	}
+@@ -3102,12 +3182,16 @@ BOOL SdlRail::monitored_desktop(rdpContext* context, const WINDOW_ORDER_INFO* or
+ 		}
+ 		if (orderInfo->fieldFlags & WINDOW_ORDER_FIELD_DESKTOP_ZORDER)
+ 		{
++			const auto previous =
++			    rail->usesLegacyPrimary() ? rail->_zOrder : std::vector<uint32_t>{};
+ 			if (monitoredDesktop->windowIds && (monitoredDesktop->numWindowIds > 0))
+ 				rail->_zOrder.assign(monitoredDesktop->windowIds,
+ 				                     monitoredDesktop->windowIds + monitoredDesktop->numWindowIds);
+ 			else
+ 				rail->_zOrder.clear();
+ 			rail->_zOrderDirty = true;
++			if (rail->usesLegacyPrimary() && previous != rail->_zOrder)
++				rail->legacyLayoutChanged();
+ 			(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE); /* wake the main thread to restack */
+ 		}
+ 	}
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index c852eb040ce8..0a8bd45531ef 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -88,6 +88,7 @@ class SdlRail
+ 	bool paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	           const std::vector<SDL_Rect>& damage);
+ 	[[nodiscard]] bool usesLegacyPrimary() const;
++	void beginLegacyPaint(const uint8_t* pixels, SDL_Point size);
+ 	void captureLegacyPrimary(const uint8_t* pixels, uint32_t pitch, SDL_Point size,
+ 	                          const std::vector<SDL_Rect>& damage);
+ 
+@@ -117,8 +118,8 @@ class SdlRail
+ 	void ensureActive(SDL_WindowID id);
+ 	/* Rewrite window-local (x,y) to server-absolute; false if id is not a RAIL window. */
+ 	bool translateToServer(SDL_WindowID id, float& x, float& y);
+-	[[nodiscard]] bool translateLegacyButton(const SDL_MouseButtonEvent& event, float& x, float& y);
+-	void clearLegacyButton(Uint8 button);
++	[[nodiscard]] bool translateLegacyButton(const SDL_MouseButtonEvent& event, float& x, float& y,
++	                                         bool useCurrent = true);
+ 	void notePopupMoved(SDL_WindowID id);
+ 	/* Record position of last left button-down. */
+ 	void noteLeftPress(const SDL_MouseButtonEvent& event, float x, float y);
+@@ -152,6 +153,7 @@ class SdlRail
+ 
+   private:
+ 	void syncLegacyLayouts(SDL_Point size); /* caller holds _windowsLock */
++	void legacyLayoutChanged();             /* caller holds _windowsLock */
+ 	bool translateToServerLocked(SDL_WindowID id, float& x, float& y);
+ 	void queueScreenSaverUpdate();
+ 	void updateScreenSaver(); /* main thread */
+@@ -299,6 +301,14 @@ class SdlRail
+ 	/* Written on the RDP thread (RemoteApp mode toggles), read lock-free on the main thread. */
+ 	std::atomic<bool> _enabled = false;
+ 	std::array<std::optional<RailLegacyPress>, 8> _legacyButtons{};
++	SDL_Rect _legacyDesktop{};
++	bool _legacyLayoutDirty = true;
++	RailLegacyPaintEpoch _legacyPaintEpoch;
++	const uint8_t* _legacyPaintBuffer =
++	    nullptr; /* identity only, never dereferenced after a frame */
++	SDL_Rect _legacyPaintDesktop{};
++	bool _legacyRefreshPending = false;
++	Uint64 _legacyRefreshAt = 0;
+ 	bool _legacyModeLogged = false;
+ 	bool _legacyDamageLogged = false;
+ 	bool _legacyCaptured = false;
+diff --git a/client/SDL/SDL3/sdl_rail_legacy.hpp b/client/SDL/SDL3/sdl_rail_legacy.hpp
+index 1d7347e1f7c7..16e62a3b4968 100644
+--- a/client/SDL/SDL3/sdl_rail_legacy.hpp
++++ b/client/SDL/SDL3/sdl_rail_legacy.hpp
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ #include <SDL3/SDL_rect.h>
+@@ -39,6 +40,7 @@ struct RailLegacyLayout
+ {
+ 	SDL_Rect window{};
+ 	SDL_Rect desktop{};
++	std::optional<SDL_Point> visibleOrigin;
+ 	SDL_Rect canvas{};             /* desktop intersection, in window coordinates */
+ 	std::vector<SDL_Rect> visible; /* safe to copy, in window coordinates */
+ };
+@@ -50,6 +52,96 @@ struct RailLegacyLayout
+ 	return window == unknown || other == unknown || other < window;
+ }
+ 
++template <class Owner>
++[[nodiscard]] bool railLegacyHasAncestor(uint64_t window, uint64_t ancestor, size_t count,
++                                         Owner owner)
++{
++	for (size_t i = 0; window != 0 && i < count; ++i)
++	{
++		window = owner(window);
++		if (window == ancestor)
++			return true;
++	}
++	return false;
++}
++
++[[nodiscard]] inline bool railLegacyOccludes(size_t window, size_t other, size_t unknown,
++                                             bool windowOwnedByOther, bool otherOwnedByWindow)
++{
++	if (windowOwnedByOther != otherOwnedByWindow)
++		return otherOwnedByWindow;
++	return railLegacyOccludes(window, other, unknown);
++}
++
++[[nodiscard]] inline bool railLegacySameOrigin(const std::optional<SDL_Point>& a,
++                                               const std::optional<SDL_Point>& b)
++{
++	if (!a || !b)
++		return a.has_value() == b.has_value();
++	return a->x == b->x && a->y == b->y;
++}
++
++struct RailLegacyMetadata
++{
++	SDL_Rect window;
++	std::optional<SDL_Point> visibleOrigin;
++	std::vector<SDL_Rect> visibility;
++	uint64_t owner;
++	bool shown;
++	bool hasShape;
++	bool popup;
++
++	[[nodiscard]] bool operator==(const RailLegacyMetadata& other) const
++	{
++		return SDL_RectsEqual(&window, &other.window) && owner == other.owner &&
++		       shown == other.shown && hasShape == other.hasShape && popup == other.popup &&
++		       railLegacySameOrigin(visibleOrigin, other.visibleOrigin) &&
++		       std::equal(visibility.begin(), visibility.end(), other.visibility.begin(),
++		                  other.visibility.end(), [](const SDL_Rect& a, const SDL_Rect& b)
++		                  { return SDL_RectsEqual(&a, &b); });
++	}
++};
++
++/* A batch can mix primary draws and window orders; only an unchanged layout grants ownership. */
++class RailLegacyPaintEpoch
++{
++  public:
++	void changeLayout()
++	{
++		++_current;
++	}
++	void begin()
++	{
++		_begin = _current;
++	}
++	[[nodiscard]] bool finish()
++	{
++		return std::exchange(_begin, std::nullopt) == _current;
++	}
++
++  private:
++	uint64_t _current = 0;
++	std::optional<uint64_t> _begin;
++};
++
++/* Translate the wire visibility rectangle from V to W before clipping. */
++[[nodiscard]] inline SDL_Rect railLegacyVisiblePart(SDL_Rect window, SDL_Point visibleOrigin,
++                                                    SDL_Rect canvas, SDL_Rect wire)
++{
++	if (SDL_RectEmpty(&wire))
++		return {};
++	const int64_t x = int64_t{ visibleOrigin.x } - window.x + wire.x;
++	const int64_t y = int64_t{ visibleOrigin.y } - window.y + wire.y;
++	const auto left = std::max(x, int64_t{ canvas.x });
++	const auto top = std::max(y, int64_t{ canvas.y });
++	const auto right = std::min(x + wire.w, int64_t{ canvas.x } + canvas.w);
++	const auto bottom = std::min(y + wire.h, int64_t{ canvas.y } + canvas.h);
++	if (right <= left || bottom <= top)
++		return {};
++	return { static_cast<int>(left), static_cast<int>(top), static_cast<int>(right - left),
++		     static_cast<int>(bottom - top) };
++}
++
+ inline void railLegacyRemoveOcclusion(std::vector<SDL_Rect>& visible, SDL_Rect occluder)
+ {
+ 	if (SDL_RectEmpty(&occluder))
+@@ -79,13 +171,18 @@ inline void railLegacyRemoveOcclusion(std::vector<SDL_Rect>& visible, SDL_Rect o
+ }
+ 
+ [[nodiscard]] inline RailLegacyLayout railLegacyLayout(SDL_Rect window, SDL_Rect desktop,
++                                                       std::optional<SDL_Point> visibleOrigin,
+                                                        const std::vector<SDL_Rect>& visibility,
+                                                        const std::vector<SDL_Rect>& occluders)
+ {
+-	RailLegacyLayout layout{ window, desktop, railLegacyWindowClip(window, desktop), {} };
++	RailLegacyLayout layout{
++		window, desktop, visibleOrigin, railLegacyWindowClip(window, desktop), {}
++	};
++	if (!visibleOrigin || SDL_RectEmpty(&layout.canvas))
++		return layout;
+ 	for (const auto& rect : visibility)
+ 	{
+-		const auto part = railLegacyIntersection(rect, layout.canvas);
++		const auto part = railLegacyVisiblePart(window, *visibleOrigin, layout.canvas, rect);
+ 		if (!SDL_RectEmpty(&part))
+ 			layout.visible.push_back(part);
+ 	}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 6feb061095c1..acabd547ef8e 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -328,6 +328,9 @@ SDL_Rect SdlRailWindow::windowRect() const
+ void SdlRailWindow::setLegacyServerRect(const SDL_Rect& rect)
+ {
+ 	std::unique_lock lock(_gfxLock);
++	/* An old absolute VISOFFSET cannot be reused at a new desktop position. */
++	if (_legacyServerRect.x != rect.x || _legacyServerRect.y != rect.y)
++		_legacyVisibleOrigin.reset();
+ 	_legacyServerRect = rect;
+ }
+ 
+@@ -337,6 +340,24 @@ SDL_Rect SdlRailWindow::legacyServerRect() const
+ 	return _legacyServerRect;
+ }
+ 
++std::optional<SDL_Point> SdlRailWindow::legacyVisibleOrigin() const
++{
++	std::unique_lock lock(_gfxLock);
++	return _legacyVisibleOrigin;
++}
++
++RailLegacyMetadata SdlRailWindow::legacyMetadata() const
++{
++	std::unique_lock lock(_gfxLock);
++	return { _legacyServerRect,
++		     _legacyVisibleOrigin,
++		     _visRects,
++		     _ownerId,
++		     !_deleted && _visible && !_minState.server,
++		     !_layered && !_frame,
++		     _isPopup };
++}
++
+ bool SdlRailWindow::legacyVisible() const
+ {
+ 	std::unique_lock lock(_gfxLock);
+@@ -382,7 +403,8 @@ void SdlRailWindow::setLegacyLayout(RailLegacyLayout layout)
+ 	if (layout.window.w > UINT16_MAX || layout.window.h > UINT16_MAX)
+ 		layout.visible.clear();
+ 	const bool sameSource = SDL_RectsEqual(&layout.window, &_legacyLayout.window) &&
+-	                        SDL_RectsEqual(&layout.desktop, &_legacyLayout.desktop);
++	                        SDL_RectsEqual(&layout.desktop, &_legacyLayout.desktop) &&
++	                        railLegacySameOrigin(layout.visibleOrigin, _legacyLayout.visibleOrigin);
+ 	if (sameSource &&
+ 	    std::equal(layout.visible.begin(), layout.visible.end(), _legacyLayout.visible.begin(),
+ 	               _legacyLayout.visible.end(),
+@@ -392,6 +414,7 @@ void SdlRailWindow::setLegacyLayout(RailLegacyLayout layout)
+ 	{
+ 		_legacyValid.clear();
+ 		_legacyPixels.clear();
++		_legacyDrawn.clear();
+ 	}
+ 	else
+ 	{
+@@ -579,6 +602,7 @@ void SdlRailWindow::setVisibilityRects(std::vector<SDL_Rect> rects)
+ void SdlRailWindow::setVisibleOffset(SDL_Point offset)
+ {
+ 	std::unique_lock lock(_gfxLock);
++	_legacyVisibleOrigin = offset;
+ 	/* Freeze visible offset during local move. */
+ 	if (_localMoveActive)
+ 		return;
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 0ec260d8b1ad..4151c7cf9339 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -64,6 +64,8 @@ class SdlRailWindow
+ 	[[nodiscard]] SDL_Rect windowRect() const;
+ 	void setLegacyServerRect(const SDL_Rect& rect);
+ 	[[nodiscard]] SDL_Rect legacyServerRect() const;
++	[[nodiscard]] std::optional<SDL_Point> legacyVisibleOrigin() const;
++	[[nodiscard]] RailLegacyMetadata legacyMetadata() const;
+ 	[[nodiscard]] bool legacyVisible() const;
+ 	[[nodiscard]] std::vector<SDL_Rect> legacyVisibility() const;
+ 	void setLegacyLayout(RailLegacyLayout layout);
+@@ -308,6 +310,7 @@ class SdlRailWindow
+ 	std::unique_ptr<SdlWindow> _win; /* local window+renderer (lazy, main thread) */
+ 	SDL_Rect _windowRect;            /* server offset/size */
+ 	SDL_Rect _legacyServerRect;      /* authoritative geometry of the composited primary */
++	std::optional<SDL_Point> _legacyVisibleOrigin; /* server's VISOFFSET; never moved by SDL */
+ 	RailLegacyLayout _legacyLayout;
+ 	std::vector<uint8_t> _legacyPixels;
+ 	std::vector<SDL_Rect> _legacyValid; /* cache pixels captured from authorized damage */
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index 4ee7e38dc8fb..05078103cb10 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -51,16 +51,19 @@ static void testLegacyPrimary()
+ 
+ 	const SDL_Rect window{ -12, -4, 8, 5 };
+ 	const SDL_Rect desktop{ -10, -5, 8, 6 };
++	const SDL_Point origin{ window.x, window.y };
+ 	const std::vector<SDL_Rect> vis{ { 1, 0, 7, 5 } };
++	expect("missing server visibility origin cannot authorize a primary copy",
++	       railLegacyLayout(window, desktop, std::nullopt, vis, {}).visible.empty());
+ 	expect("missing visibility has no usable fallback",
+-	       railLegacyLayout(window, desktop, {}, {}).visible.empty());
++	       railLegacyLayout(window, desktop, origin, {}, {}).visible.empty());
+ 	expect("reversed or invalid visibility cannot expose pixels",
+-	       railLegacyLayout(window, desktop, { { 0, 0, -1, 5 } }, {}).visible.empty());
++	       railLegacyLayout(window, desktop, origin, { { 0, 0, -1, 5 } }, {}).visible.empty());
+ 	expect("a fully obscured window has no available pixels",
+-	       railLegacyLayout(window, desktop, vis, { desktop }).visible.empty());
++	       railLegacyLayout(window, desktop, origin, vis, { desktop }).visible.empty());
+ 	expect("coordinates beyond signed endpoints cannot wrap into the primary",
+ 	       railLegacyWindowClip({ std::numeric_limits<int>::max() - 1, 0, 8, 8 }, desktop), {});
+-	const auto layout = railLegacyLayout(window, desktop, vis, { { -8, -3, 2, 2 } });
++	const auto layout = railLegacyLayout(window, desktop, origin, vis, { { -8, -3, 2, 2 } });
+ 	expect("window clipping preserves the original origin", layout.canvas, { 2, 0, 6, 5 });
+ 	const auto hit = [&layout](SDL_FPoint p)
+ 	{
+@@ -72,6 +75,56 @@ static void testLegacyPrimary()
+ 	expect("half-open right boundary belongs to the visible adjacent area", hit({ 6.0f, 1.0f }));
+ 	expect("half-open outer window boundary is excluded", !hit({ 8.0f, 1.0f }));
+ 
++	const SDL_Point shiftedOrigin{ -9, -3 };
++	const auto shifted =
++	    railLegacyLayout(window, desktop, shiftedOrigin, { { 1, 0, 4, 3 } }, { { -7, -2, 1, 2 } });
++	const auto shiftedHit = [&shifted](SDL_FPoint p)
++	{
++		return std::any_of(shifted.visible.begin(), shifted.visible.end(),
++		                   [p](SDL_Rect r) { return railLegacyHit(p, r); });
++	};
++	expect("server V-W shifts window-relative hit and rendering together",
++	       shiftedHit({ 4.5f, 1.5f }));
++	expect("negative desktop does not make the unshifted point visible",
++	       !shiftedHit({ 2.5f, 0.5f }));
++	expect("partial obstruction remains excluded when V and W differ", !shiftedHit({ 5.5f, 2.5f }));
++	expect("pixels adjacent to the obstruction remain usable", shiftedHit({ 6.0f, 2.0f }));
++	expect("shifted visibility matches primary damage in off-primary desktop coordinates",
++	       railLegacyDamage(shifted, shifted.visible.front(), { 2, 2, 4, 1 }), { 4, 1, 4, 1 });
++	expect(
++	    "an extreme visibility origin is clipped before converting to int",
++	    railLegacyLayout(window, desktop, SDL_Point{ std::numeric_limits<int>::max(), -3 }, vis, {})
++	        .visible.empty());
++
++	const auto owner = [](uint64_t id)
++	{
++		return id == 11 ? uint64_t{ 10 } : id == 10 ? uint64_t{ 9 } : 0;
++	};
++	const bool ancestor = railLegacyHasAncestor(11, 9, 3, owner);
++	expect("an owner-of-owner is recognized for an unlisted popup", ancestor);
++	expect("an owner cannot obscure its own unlisted popup",
++	       !railLegacyOccludes(unknown, 0, unknown, ancestor, false));
++	expect("an unlisted popup must still obscure its owner",
++	       railLegacyOccludes(0, unknown, unknown, false, ancestor));
++	expect("malformed cyclic ownership cannot grant visibility",
++	       railLegacyOccludes(unknown, 0, unknown, true, true));
++	expect("ancestor walk stops on malformed ownership cycles",
++	       !railLegacyHasAncestor(11, 9, 3, [](uint64_t id) { return id == 11 ? 10 : 11; }));
++
++	RailLegacyPaintEpoch epoch;
++	expect("unpaired EndPaint never grants ownership", !epoch.finish());
++	epoch.begin();
++	expect("stable metadata authorizes the current GDI damage", epoch.finish());
++	epoch.begin();
++	epoch.changeLayout();
++	expect("earlier damage cannot use a later layout from the same PDU", !epoch.finish());
++	epoch.begin();
++	epoch.changeLayout();
++	epoch.changeLayout();
++	expect("changes that cancel before EndPaint still discard the mixed batch", !epoch.finish());
++	epoch.begin();
++	expect("the next real repaint is no longer mixed", epoch.finish());
++
+ 	constexpr int primaryPitch = 8 * 4 + 4;
+ 	constexpr int cachePitch = 6 * 4;
+ 	std::array<uint8_t, primaryPitch * 6> primary{};

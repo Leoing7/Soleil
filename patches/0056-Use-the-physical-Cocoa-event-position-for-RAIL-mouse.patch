@@ -1,0 +1,614 @@
+From e33e808afd840b4eab3dfb903f966e4469dda352 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:27:53 +0800
+Subject: [PATCH 056/100] Use the physical Cocoa event position for RAIL mouse
+ buttons
+
+---
+ client/SDL/SDL3/sdl_context.cpp               |  20 ++-
+ client/SDL/SDL3/sdl_rail_cocoa_button.hpp     | 115 ++++++++++++
+ client/SDL/SDL3/sdl_rail_platform.cpp         |  12 +-
+ client/SDL/SDL3/sdl_rail_platform.hpp         |   7 +-
+ client/SDL/SDL3/sdl_rail_platform_mac.mm      | 170 ++++++++++++++++--
+ client/SDL/SDL3/sdl_rail_window.cpp           |   2 +-
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  |  91 ++++++++++
+ 7 files changed, 394 insertions(+), 23 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_cocoa_button.hpp
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 2196926bdcbc..ccf3d53696c5 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -37,6 +37,7 @@
+ #include "sdl_channels.hpp"
+ #include "sdl_monitor.hpp"
+ #include "sdl_pointer.hpp"
++#include "sdl_rail_platform.hpp"
+ #include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_touch.hpp"
+ #include "sdl_prefs.hpp"
+@@ -1988,13 +1989,21 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
+ 	return true;
+ }
+ 
+-bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
++bool SdlContext::handleEvent(const SDL_MouseButtonEvent& sdlEvent)
+ {
++	const bool railEnabled = _rail.enabled();
++	const auto native = railEnabled ? railPlatformCocoaButtonPosition(sdlEvent) : std::nullopt;
++	SDL_MouseButtonEvent ev = sdlEvent;
++	if (native)
++	{
++		ev.x = native->x;
++		ev.y = native->y;
++	}
+ 	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button == SDL_BUTTON_LEFT)
+ 		_input.recordTextClick(ev.windowID, ev.x, ev.y);
+ 	SDL_Event copy = {};
+ 	copy.button = ev;
+-	if (_rail.enabled())
++	if (railEnabled)
+ 	{
+ 		const bool legacy = _rail.usesLegacyPrimary();
+ 		const auto suppressedRelease = [&]()
+@@ -2056,12 +2065,15 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 				                                            fresh.y != _lastMotion.server.y);
+ 				WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
+ 				         "RAIL button sdl=%" PRIu32 " button=%u %s local=%.2f,%.2f"
+-				         " fresh=%.2f,%.2f final=%.2f,%.2f staleMotion=%d",
++				         " fresh=%.2f,%.2f final=%.2f,%.2f staleMotion=%d"
++				         " native=%d sdlLocal=%.2f,%.2f",
+ 				         ev.windowID, static_cast<unsigned>(ev.button),
+ 				         ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "down" : "up",
+ 				         static_cast<double>(ev.x), static_cast<double>(ev.y),
+ 				         static_cast<double>(fresh.x), static_cast<double>(fresh.y),
+-				         static_cast<double>(final.x), static_cast<double>(final.y), staleMotion);
++				         static_cast<double>(final.x), static_cast<double>(final.y), staleMotion,
++				         native.has_value(), static_cast<double>(sdlEvent.x),
++				         static_cast<double>(sdlEvent.y));
+ 			}
+ 			/* Record the forwarded left press: it is the anchor of any server modal move/size
+ 			 * loop this press starts (the loop moves the window by release - anchor). */
+diff --git a/client/SDL/SDL3/sdl_rail_cocoa_button.hpp b/client/SDL/SDL3/sdl_rail_cocoa_button.hpp
+new file mode 100644
+index 000000000000..6f9a32e71404
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_cocoa_button.hpp
+@@ -0,0 +1,115 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++#include <SDL3/SDL_events.h>
++
++struct RailCocoaNativeButton
++{
++	uintptr_t event;
++	int64_t windowNumber;
++	int64_t eventNumber;
++	double timestamp;
++	uint32_t type;
++	uint8_t button;
++
++	bool operator==(const RailCocoaNativeButton& rhs) const
++	{
++		return event == rhs.event && windowNumber == rhs.windowNumber &&
++		       eventNumber == rhs.eventNumber && timestamp == rhs.timestamp && type == rhs.type &&
++		       button == rhs.button;
++	}
++};
++
++/* The watch can run before the AppKit monitor when SDL reconciles a real mouse-up. */
++class RailCocoaButtonPositions
++{
++  public:
++	void observeNative(RailCocoaNativeButton native, SDL_FPoint point, uint64_t now)
++	{
++		_monitored = { native, point, now };
++		match();
++	}
++
++	void observeSdl(RailCocoaNativeButton native, const SDL_MouseButtonEvent& event, uint64_t now)
++	{
++		if (native.type != event.type || native.button != event.button || !event.timestamp)
++			return;
++		_dispatched = { native, event, now };
++		match();
++	}
++
++	[[nodiscard]] std::optional<SDL_FPoint> take(const SDL_MouseButtonEvent& event)
++	{
++		for (auto& match : _ready)
++		{
++			if (match && sameSdlButton(match->event, event))
++			{
++				const auto point = match->point;
++				match.reset();
++				return point;
++			}
++		}
++		return std::nullopt;
++	}
++
++  private:
++	static bool sameSdlButton(const SDL_MouseButtonEvent& a, const SDL_MouseButtonEvent& b)
++	{
++		return a.timestamp == b.timestamp && a.windowID == b.windowID && a.which == b.which &&
++		       a.button == b.button && a.type == b.type;
++	}
++
++	void match()
++	{
++		if (!_monitored || !_dispatched || !(_monitored->native == _dispatched->native) ||
++		    _published == _monitored->native)
++			return;
++		const auto first = std::min(_monitored->observed, _dispatched->observed);
++		const auto last = std::max(_monitored->observed, _dispatched->observed);
++		/* Do not reuse the application's last currentEvent on a later synthetic dispatch. */
++		constexpr uint64_t maxDispatchGap = 32000000;
++		if (last - first > maxDispatchGap)
++			return;
++
++		_published = _monitored->native;
++		for (auto& earlier : _ready)
++		{
++			if (earlier && sameSdlButton(earlier->event, _dispatched->event))
++			{
++				earlier->point.reset();
++				return; /* Ambiguous timestamp: leave the SDL position intact. */
++			}
++		}
++		_ready[_next] = Ready{ _dispatched->event, _monitored->point };
++		_next = (_next + 1) % _ready.size();
++	}
++
++	struct Monitored
++	{
++		RailCocoaNativeButton native;
++		SDL_FPoint point;
++		uint64_t observed;
++	};
++	struct Dispatched
++	{
++		RailCocoaNativeButton native;
++		SDL_MouseButtonEvent event;
++		uint64_t observed;
++	};
++	struct Ready
++	{
++		SDL_MouseButtonEvent event;
++		std::optional<SDL_FPoint> point;
++	};
++	std::optional<Monitored> _monitored;
++	std::optional<Dispatched> _dispatched;
++	std::optional<RailCocoaNativeButton> _published;
++	std::array<std::optional<Ready>, 32> _ready{};
++	size_t _next = 0;
++};
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index e44ea3bf1605..e8ea9e9c0510 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -34,12 +34,18 @@
+ #define TAG CLIENT_TAG("sdl.rail")
+ 
+ #if defined(SDL_PLATFORM_MACOS)
+-void railPlatformWatchCocoaResize(SDL_Window* window);
++void railPlatformWatchCocoaWindow(SDL_Window* window, bool trackButtons);
+ #else
+ RailCocoaResize railPlatformCocoaResize([[maybe_unused]] SDL_Window* window)
+ {
+ 	return RailCocoaResize::None;
+ }
++
++std::optional<SDL_FPoint>
++railPlatformCocoaButtonPosition([[maybe_unused]] const SDL_MouseButtonEvent& event)
++{
++	return std::nullopt;
++}
+ #endif
+ 
+ static std::atomic_bool cocoaPointGeometry{ false };
+@@ -187,7 +193,7 @@ static constexpr struct
+ 	return 0;
+ }
+ 
+-void railPlatformPrepareWindow(SDL_Window* window)
++void railPlatformPrepareWindow(SDL_Window* window, [[maybe_unused]] bool trackCocoaButtons)
+ {
+ 	switch (railPlatformCaps().kind)
+ 	{
+@@ -200,7 +206,7 @@ void railPlatformPrepareWindow(SDL_Window* window)
+ 			break;
+ #if defined(SDL_PLATFORM_MACOS)
+ 		case RailPlatformKind::Cocoa:
+-			railPlatformWatchCocoaResize(window);
++			railPlatformWatchCocoaWindow(window, trackCocoaButtons);
+ 			break;
+ #endif
+ 		default:
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index 3c5dfce2bd7c..21c851b36219 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <optional>
+ #include <vector>
+ 
+ #include <SDL3/SDL.h>
+@@ -82,7 +83,11 @@ void railPlatformSetCocoaPointGeometry(bool enabled);
+ [[nodiscard]] SDL_Rect railWindowGeometry(SDL_Window* window);
+ 
+ /* Per-window setup before the first drag (Wayland: bind the seat for the press serial). */
+-void railPlatformPrepareWindow(SDL_Window* window);
++void railPlatformPrepareWindow(SDL_Window* window, bool trackCocoaButtons);
++
++/* Consume the native client position tied to this exact SDL button event, if recorded. */
++[[nodiscard]] std::optional<SDL_FPoint>
++railPlatformCocoaButtonPosition(const SDL_MouseButtonEvent& event);
+ 
+ enum class RailCocoaResize
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_platform_mac.mm b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+index 421285081320..36d0a8c23b20 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_mac.mm
++++ b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+@@ -2,23 +2,104 @@
+ #import <AppKit/AppKit.h>
+ 
+ #include "sdl_rail_platform.hpp"
++#include "sdl_rail_cocoa_button.hpp"
+ 
+-static constexpr char kResizeObserverProperty[] = "freerdp.rail.cocoa.resize";
++#include <cmath>
+ 
+-@interface FreeRDPRailResizeObserver : NSObject
++static constexpr char kWindowObserverProperty[] = "freerdp.rail.cocoa.window";
++static constexpr NSEventMask kMouseButtons = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
++                                             NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
++                                             NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp;
++
++static std::optional<RailCocoaNativeButton> nativeButton(NSEvent *event, NSWindow *window)
++{
++	if (!event || !window || event.window != window || window.inLiveResize ||
++	    event.windowNumber <= 0 || event.windowNumber != window.windowNumber)
++		return std::nullopt;
++
++	uint32_t type = 0;
++	switch (event.type)
++	{
++		case NSEventTypeLeftMouseDown:
++		case NSEventTypeRightMouseDown:
++		case NSEventTypeOtherMouseDown:
++			type = SDL_EVENT_MOUSE_BUTTON_DOWN;
++			break;
++		case NSEventTypeLeftMouseUp:
++		case NSEventTypeRightMouseUp:
++		case NSEventTypeOtherMouseUp:
++			type = SDL_EVENT_MOUSE_BUTTON_UP;
++			break;
++		default:
++			return std::nullopt;
++	}
++	if (event.subtype != NSEventSubtypeMouseEvent)
++		return std::nullopt;
++	constexpr uint8_t buttons[] = { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE,
++		                            SDL_BUTTON_X1, SDL_BUTTON_X2 };
++	const NSInteger button = event.buttonNumber;
++	if (button < 0 || static_cast<size_t>(button) >= std::size(buttons))
++		return std::nullopt;
++	const double timestamp = event.timestamp;
++	if (!std::isfinite(timestamp) || timestamp <= 0)
++		return std::nullopt;
++	return RailCocoaNativeButton{ reinterpret_cast<uintptr_t>((__bridge void *)event),
++		                          event.windowNumber,
++		                          event.eventNumber,
++		                          timestamp,
++		                          type,
++		                          buttons[button] };
++}
++
++static std::optional<SDL_FPoint> nativeButtonPosition(NSEvent *event, NSWindow *window)
++{
++	NSView *view = window.contentView;
++	if (!view)
++		return std::nullopt;
++	const NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
++	const NSRect bounds = view.bounds;
++	const double x = point.x - NSMinX(bounds);
++	const double y = view.isFlipped ? point.y - NSMinY(bounds) : NSMaxY(bounds) - point.y;
++	if (!(x >= 0 && y >= 0 && x < NSWidth(bounds) && y < NSHeight(bounds)))
++		return std::nullopt;
++	return SDL_FPoint{ static_cast<float>(x), static_cast<float>(y) };
++}
++
++@interface FreeRDPRailWindowObserver : NSObject
+ @property(nonatomic) SDL_WindowID windowID;
+ @property(nonatomic) BOOL finished;
+-- (instancetype)initWithWindow:(NSWindow *)window windowID:(SDL_WindowID)windowID;
++- (instancetype)initWithWindow:(NSWindow *)window
++                      windowID:(SDL_WindowID)windowID
++                  trackButtons:(BOOL)trackButtons;
++- (void)observeSDLButton:(const SDL_MouseButtonEvent &)event;
++- (std::optional<SDL_FPoint>)takeButtonPosition:(const SDL_MouseButtonEvent &)event;
+ @end
+ 
+-@implementation FreeRDPRailResizeObserver
++static bool SDLCALL observeSDLButton(void *userdata, SDL_Event *event)
++{
++	if ((event->type == SDL_EVENT_MOUSE_BUTTON_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
++	    SDL_IsMainThread())
++		[(__bridge FreeRDPRailWindowObserver *)userdata observeSDLButton:event->button];
++	return true;
++}
+ 
+-- (instancetype)initWithWindow:(NSWindow *)window windowID:(SDL_WindowID)windowID
++@implementation FreeRDPRailWindowObserver
++{
++	__weak NSWindow *_nativeWindow;
++	id _buttonMonitor;
++	bool _watchingButtons;
++	RailCocoaButtonPositions _buttons;
++}
++
++- (instancetype)initWithWindow:(NSWindow *)window
++                      windowID:(SDL_WindowID)windowID
++                  trackButtons:(BOOL)trackButtons
+ {
+ 	self = [super init];
+ 	if (self)
+ 	{
+ 		_windowID = windowID;
++		_nativeWindow = window;
+ 		NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+ 		[center addObserver:self
+ 		           selector:@selector(willResize:)
+@@ -28,15 +109,60 @@ - (instancetype)initWithWindow:(NSWindow *)window windowID:(SDL_WindowID)windowI
+ 		           selector:@selector(didResize:)
+ 		               name:NSWindowDidEndLiveResizeNotification
+ 		             object:window];
++		if (trackButtons)
++		{
++			__weak FreeRDPRailWindowObserver *weakSelf = self;
++			_buttonMonitor =
++			    [NSEvent addLocalMonitorForEventsMatchingMask:kMouseButtons
++			                                          handler:^NSEvent *(NSEvent *event) {
++				                                          [weakSelf observeNativeButton:event];
++				                                          return event;
++			                                          }];
++			if (_buttonMonitor)
++				_watchingButtons = SDL_AddEventWatch(observeSDLButton, (__bridge void *)self);
++		}
+ 	}
+ 	return self;
+ }
+ 
+ - (void)dealloc
+ {
++	if (_watchingButtons)
++		SDL_RemoveEventWatch(observeSDLButton, (__bridge void *)self);
++	if (_buttonMonitor)
++		[NSEvent removeMonitor:_buttonMonitor];
+ 	[[NSNotificationCenter defaultCenter] removeObserver:self];
+ }
+ 
++- (void)observeNativeButton:(NSEvent *)event
++{
++	NSWindow *window = _nativeWindow;
++	if (const auto native = nativeButton(event, window))
++	{
++		if (const auto point = nativeButtonPosition(event, window))
++			_buttons.observeNative(*native, *point, SDL_GetTicksNS());
++	}
++}
++
++- (void)observeSDLButton:(const SDL_MouseButtonEvent &)event
++{
++	/* SDL uses mouse ID 0 for the absolute pointer. Touch and pen have their own IDs. */
++	if (event.windowID != _windowID || event.which != 0)
++		return;
++	SDL_Window *window = SDL_GetWindowFromID(_windowID);
++	if (!window || SDL_GetWindowRelativeMouseMode(window))
++		return;
++	/* The Cocoa backend can queue a reconciled physical release before AppKit's local monitor.
++	 * Pair both callbacks with the same NSEvent and retain SDL's exact queue timestamp. */
++	if (const auto native = nativeButton(NSApp.currentEvent, _nativeWindow))
++		_buttons.observeSdl(*native, event, SDL_GetTicksNS());
++}
++
++- (std::optional<SDL_FPoint>)takeButtonPosition:(const SDL_MouseButtonEvent &)event
++{
++	return _buttons.take(event);
++}
++
+ - (void)notifySDL
+ {
+ 	/* AppKit can keep SDL's event loop inside the native resize. Queue the notification
+@@ -65,31 +191,47 @@ - (void)didResize:(__unused NSNotification *)notification
+ 
+ @end
+ 
+-static void SDLCALL releaseResizeObserver(void *, void *value)
++static void SDLCALL releaseWindowObserver(void *, void *value)
+ {
+ 	(void)CFBridgingRelease(value);
+ }
+ 
+-void railPlatformWatchCocoaResize(SDL_Window *window)
++void railPlatformWatchCocoaWindow(SDL_Window *window, bool trackButtons)
+ {
+ 	const SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+ 	NSWindow *native = (__bridge NSWindow *)SDL_GetPointerProperty(
+ 	    properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+ 	if (!native)
+ 		return;
+-	FreeRDPRailResizeObserver *observer =
+-	    [[FreeRDPRailResizeObserver alloc] initWithWindow:native windowID:SDL_GetWindowID(window)];
+-	(void)SDL_SetPointerPropertyWithCleanup(properties, kResizeObserverProperty,
++	FreeRDPRailWindowObserver *observer =
++	    [[FreeRDPRailWindowObserver alloc] initWithWindow:native
++	                                             windowID:SDL_GetWindowID(window)
++	                                         trackButtons:trackButtons];
++	(void)SDL_SetPointerPropertyWithCleanup(properties, kWindowObserverProperty,
+ 	                                        (__bridge_retained void *)observer,
+-	                                        releaseResizeObserver, nullptr);
++	                                        releaseWindowObserver, nullptr);
++}
++
++static FreeRDPRailWindowObserver *cocoaWindowObserver(SDL_Window *window)
++{
++	return (__bridge FreeRDPRailWindowObserver *)SDL_GetPointerProperty(
++	    SDL_GetWindowProperties(window), kWindowObserverProperty, nullptr);
++}
++
++std::optional<SDL_FPoint> railPlatformCocoaButtonPosition(const SDL_MouseButtonEvent &event)
++{
++	if (SDL_Window *window = SDL_GetWindowFromID(event.windowID))
++	{
++		if (FreeRDPRailWindowObserver *observer = cocoaWindowObserver(window))
++			return [observer takeButtonPosition:event];
++	}
++	return std::nullopt;
+ }
+ 
+ RailCocoaResize railPlatformCocoaResize(SDL_Window *window)
+ {
+ 	const SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+-	FreeRDPRailResizeObserver *observer =
+-	    (__bridge FreeRDPRailResizeObserver *)SDL_GetPointerProperty(
+-	        properties, kResizeObserverProperty, nullptr);
++	FreeRDPRailWindowObserver *observer = cocoaWindowObserver(window);
+ 	if (observer.finished)
+ 	{
+ 		observer.finished = NO;
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index d330b61180cf..a6a462561a92 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -1197,7 +1197,7 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
+ 	 * Win32 caption grew the client area. */
+ 	if (!_isPopup)
+ 	{
+-		railPlatformPrepareWindow(_win->window());
++		railPlatformPrepareWindow(_win->window(), !_layered);
+ 		std::ignore = railPlatformSetWindowRect(_win->window(), vis);
+ 	}
+ 
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index e2fc2ca500ae..5cf48ba599d0 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
++#include "../sdl_rail_cocoa_button.hpp"
+ #include "../sdl_rail_gfx.hpp"
+ #include "../sdl_rail_legacy.hpp"
+ #include "../sdl_rail_platform_geometry.hpp"
+@@ -213,9 +214,99 @@ static void testLegacyPrimary()
+ 	       inside && inside->x == 13 && inside->y == 25);
+ }
+ 
++static void testCocoaButtonPositions()
++{
++	RailCocoaButtonPositions positions;
++	const RailCocoaNativeButton nativeDown{
++		1, 83, 41, 72.125, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT
++	};
++	const RailCocoaNativeButton nativeUp{
++		2, 83, 42, 72.156, SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT
++	};
++	/* The physical down/up in the captured failure hit the same point, but SDL used two
++	 * different cached motion points. A release can be sent before the AppKit monitor. */
++	SDL_MouseButtonEvent down{};
++	down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
++	down.timestamp = 72125000000;
++	down.windowID = 29;
++	down.button = SDL_BUTTON_LEFT;
++	down.x = 580;
++	down.y = 1060;
++	SDL_MouseButtonEvent up = down;
++	up.type = SDL_EVENT_MOUSE_BUTTON_UP;
++	up.timestamp = 72156000000;
++	up.x = 1181;
++	up.y = 1158;
++	const SDL_FPoint actual{ 486, 187 };
++	positions.observeNative(nativeDown, actual, 72125000001);
++	positions.observeSdl(nativeDown, down, 72125000015);
++	positions.observeSdl(nativeUp, up, 72156000001);
++	positions.observeNative(nativeUp, actual, 72156000015);
++
++	auto unrelated = down;
++	++unrelated.windowID;
++	expect("a different SDL window cannot consume the recorded click", !positions.take(unrelated));
++	unrelated = down;
++	unrelated.which = 7;
++	expect("a different mouse stream cannot consume the recorded click",
++	       !positions.take(unrelated));
++	unrelated = down;
++	unrelated.type = SDL_EVENT_MOUSE_BUTTON_UP;
++	expect("the down position cannot be used for an unrelated release", !positions.take(unrelated));
++	unrelated = down;
++	unrelated.button = SDL_BUTTON_RIGHT;
++	expect("a different button cannot consume the recorded click", !positions.take(unrelated));
++	unrelated = down;
++	++unrelated.timestamp;
++	expect("an unrelated SDL event cannot use the latest native point", !positions.take(unrelated));
++
++	const auto released = positions.take(up);
++	expect("Cocoa release uses this release's native point even if SDL watches first",
++	       released && released->x == actual.x && released->y == actual.y);
++	const auto pressed = positions.take(down);
++	expect("Cocoa press uses this press's native point instead of stale motion",
++	       pressed && pressed->x == actual.x && pressed->y == actual.y);
++	expect("a native point is consumed exactly once", !positions.take(down) && !positions.take(up));
++
++	RailCocoaButtonPositions missing;
++	missing.observeSdl(nativeUp, up, 1261);
++	expect("an SDL release with no observed native event retains SDL coordinates",
++	       !missing.take(up));
++	missing.observeNative(nativeDown, actual, 1265);
++	expect("native down cannot authorize an unrelated SDL release", !missing.take(up));
++	auto other = nativeUp;
++	++other.windowNumber;
++	missing.observeNative(other, actual, 1269);
++	expect("different Cocoa windows cannot be paired", !missing.take(up));
++	other = nativeUp;
++	++other.eventNumber;
++	missing.observeNative(other, actual, 1271);
++	expect("different Cocoa event numbers cannot be paired", !missing.take(up));
++	other = nativeUp;
++	other.timestamp += 0.001;
++	missing.observeNative(other, actual, 1273);
++	expect("different Cocoa event timestamps cannot be paired", !missing.take(up));
++	other = nativeUp;
++	++other.event;
++	missing.observeNative(other, actual, 1277);
++	expect("a different NSEvent instance cannot be paired", !missing.take(up));
++	missing.observeNative(nativeUp, actual, 33001261);
++	expect("an old native event held by AppKit cannot authorize a later dispatch",
++	       !missing.take(up));
++
++	RailCocoaButtonPositions duplicate;
++	duplicate.observeNative(nativeUp, actual, 1261);
++	duplicate.observeSdl(nativeUp, up, 1263);
++	duplicate.observeNative(other, { 3, 4 }, 1267);
++	duplicate.observeSdl(other, up, 1271);
++	expect("two physical events with indistinguishable SDL identity use the SDL fallback",
++	       !duplicate.take(up));
++}
++
+ int main()
+ {
+ 	testLegacyPrimary();
++	testCocoaButtonPositions();
+ 	constexpr SDL_FPoint local{ 182, 189 };
+ 	const SDL_FPoint previous{ 320 + local.x, 116 + local.y };
+ 	const SDL_FPoint fresh{ -23 + local.x, 156 + local.y };

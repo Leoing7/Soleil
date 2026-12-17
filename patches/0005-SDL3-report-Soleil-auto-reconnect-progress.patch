@@ -1,0 +1,198 @@
+From 931c42b25370926eef9cce418e5bfc2d6994e2ac Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 23:26:04 +0800
+Subject: [PATCH 005/100] SDL3: report Soleil auto-reconnect progress
+
+Publish retry attempts and successful recovery through the opt-in lifecycle protocol. Bound the retry pause independently of TCP and keep automatic reconnect credential prompts with the hosting app.
+---
+ client/SDL/SDL3/dialogs/sdl_dialogs.cpp | 13 ++++++-
+ client/SDL/SDL3/sdl_context.cpp         | 45 +++++++++++++++++++++----
+ client/SDL/SDL3/sdl_context.hpp         | 17 ++++++++++
+ 3 files changed, 67 insertions(+), 8 deletions(-)
+
+diff --git a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+index f9c1aa87ca85..5e9f2d6da238 100644
+--- a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+@@ -17,6 +17,8 @@
+  * limitations under the License.
+  */
+ 
++#include <algorithm>
++#include <cstring>
+ #include <vector>
+ #include <string>
+ #include <cassert>
+@@ -237,7 +239,11 @@ SSIZE_T sdl_retry_dialog(freerdp* instance, const char* what, size_t current,
+ 	auto sdl = get_context(instance->context);
+ 	auto settings = instance->context->settings;
+ 	const BOOL enabled = freerdp_settings_get_bool(settings, FreeRDP_AutoReconnectionEnabled);
+-	const size_t delay = freerdp_settings_get_uint32(settings, FreeRDP_TcpConnectTimeout);
++	const size_t tcpTimeout = freerdp_settings_get_uint32(settings, FreeRDP_TcpConnectTimeout);
++	const bool soleilReconnect = soleil::eventsEnabled() && (strcmp(what, "connection") == 0);
++	// The common reconnect loop sleeps after a failed attempt. Bound that pause independently
++	// from the TCP connect timeout, which also applies to the initial connection.
++	const size_t delay = soleilReconnect ? std::clamp<size_t>(tcpTimeout, 1000, 7500) : tcpTimeout;
+ 
+ 	sdl->getDialog().setTitle("Retry connection to %s",
+ 	                          freerdp_settings_get_server_name(instance->context->settings));
+@@ -274,6 +280,11 @@ SSIZE_T sdl_retry_dialog(freerdp* instance, const char* what, size_t current,
+ 	sdl->getDialog().showInfo("[%s] retry %" PRIuz "/%" PRIuz ", delaying %" PRIuz
+ 	                          "ms before next attempt",
+ 	                          what, current + 1, max, delay);
++	if (soleilReconnect)
++	{
++		soleil::emit("\"type\":\"reconnecting\",\"attempt\":" + std::to_string(current + 1) +
++		             ",\"max\":" + std::to_string(max) + ",\"delayMs\":" + std::to_string(delay));
++	}
+ 	return WINPR_ASSERTING_INT_CAST(ssize_t, delay);
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 2ca25f2cf7be..883fad2fa146 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -50,7 +50,7 @@ namespace soleil
+ {
+ 	static constexpr auto eventPrefix = "@@SOLEIL_EVENT@@";
+ 
+-	[[nodiscard]] static bool eventsEnabled()
++	bool eventsEnabled()
+ 	{
+ 		static const bool enabled = []()
+ 		{
+@@ -99,7 +99,7 @@ namespace soleil
+ 		return out;
+ 	}
+ 
+-	static void emit(const std::string& fields)
++	void emit(const std::string& fields)
+ 	{
+ 		if (!eventsEnabled())
+ 			return;
+@@ -123,7 +123,7 @@ SdlContext::SdlContext(rdpContext* context)
+ 	instance->PostConnect = postConnect;
+ 	instance->PostDisconnect = postDisconnect;
+ 	instance->PostFinalDisconnect = postFinalDisconnect;
+-	instance->AuthenticateEx = sdl_authenticate_ex;
++	instance->AuthenticateEx = soleil::eventsEnabled() ? authenticateEx : sdl_authenticate_ex;
+ 	instance->VerifyCertificateEx = sdl_verify_certificate_ex;
+ 	instance->VerifyChangedCertificateEx = sdl_verify_changed_certificate_ex;
+ 	instance->LogonErrorInfo = sdl_logon_error_info;
+@@ -215,6 +215,21 @@ bool SdlContext::shallAbort(bool ignoreDialogs)
+ 	return false;
+ }
+ 
++BOOL SdlContext::authenticateEx(freerdp* instance, char** username, char** password,
++                                char** domain, rdp_auth_reason reason)
++{
++	auto sdl = get_context(instance);
++	if (sdl->_reconnectAuth == ReconnectAuth::Inactive)
++		return sdl_authenticate_ex(instance, username, password, domain, reason);
++
++	if (*username && **username && *password && **password)
++		return TRUE;
++
++	// The hosting app owns credentials. Never prompt or try a new source in an automatic retry.
++	sdl->_reconnectAuth = ReconnectAuth::MissingCredentials;
++	return FALSE;
++}
++
+ /* Called before a connection is established.
+  * Set all configuration options to support and load channels here. */
+ BOOL SdlContext::preConnect(freerdp* instance)
+@@ -347,6 +362,10 @@ BOOL SdlContext::preConnect(freerdp* instance)
+ 	auto dialog = prefs->get_bool("SDL_ConnectionDialog", true);
+ 	if (sdl->_connectionDialog && prefs->is_commandline_override_allowed())
+ 		dialog = *sdl->_connectionDialog;
++
++	// The host owns the progress and errors when it explicitly disables the SDL dialog.
++	if (soleil::eventsEnabled() && !sdl->_connectionDialog.value_or(true))
++		dialog = false;
+ 	if (dialog && !freerdp_settings_get_bool(settings, FreeRDP_AuthenticationOnly))
+ 	{
+ 		sdl->getDialog().create(instance->context);
+@@ -915,20 +934,32 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 
+ 		if (!freerdp_check_event_handles(context()))
+ 		{
+-			if (client_auto_reconnect(instance))
++			if (soleil::eventsEnabled())
++				_reconnectAuth = ReconnectAuth::ReuseCredentials;
++			const BOOL reconnected = client_auto_reconnect(instance);
++			const bool missingCredentials = (_reconnectAuth == ReconnectAuth::MissingCredentials);
++			_reconnectAuth = ReconnectAuth::Inactive;
++
++			if (reconnected)
+ 			{
++				soleil::emit("\"type\":\"reconnected\"");
+ 				// Retry was successful, discard dialog
+ 				getDialog().show(false);
+ 				continue;
+ 			}
+-			else
++			if (missingCredentials)
++			{
++				freerdp_set_last_error(context(),
++				                       FREERDP_ERROR_CONNECT_NO_OR_MISSING_CREDENTIALS);
++				exit_code = sdl::error::CONNECT_NO_OR_MISSING_CREDENTIALS;
++			}
++			else if (freerdp_error_info(instance) == 0)
+ 			{
+ 				/*
+ 				 * Indicate an unsuccessful connection attempt if reconnect
+ 				 * did not succeed and no other error was specified.
+ 				 */
+-				if (freerdp_error_info(instance) == 0)
+-					exit_code = sdl::error::errorToExitCode(freerdp_get_last_error(context()));
++				exit_code = sdl::error::errorToExitCode(freerdp_get_last_error(context()));
+ 			}
+ 
+ 			if (freerdp_get_last_error(context()) == FREERDP_ERROR_SUCCESS)
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 095afa46864e..38202e178e75 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -25,6 +25,7 @@
+ #include <vector>
+ #include <mutex>
+ #include <queue>
++#include <string>
+ #include <thread>
+ #include <atomic>
+ 
+@@ -42,6 +43,12 @@
+ 
+ #include "dialogs/sdl_connection_dialog_wrapper.hpp"
+ 
++namespace soleil
++{
++	[[nodiscard]] bool eventsEnabled();
++	void emit(const std::string& fields);
++} // namespace soleil
++
+ class SdlContext
+ {
+   public:
+@@ -167,6 +174,8 @@ class SdlContext
+ 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
+ 	[[nodiscard]] bool useLocalScale() const;
+ 
++	[[nodiscard]] static BOOL authenticateEx(freerdp* instance, char** username, char** password,
++	                                         char** domain, rdp_auth_reason reason);
+ 	[[nodiscard]] static BOOL preConnect(freerdp* instance);
+ 	[[nodiscard]] static BOOL postConnect(freerdp* instance);
+ 	static void postDisconnect(freerdp* instance);
+@@ -270,4 +279,12 @@ class SdlContext
+ 	std::optional<bool> _allowScreenSaver;
+ 	std::vector<rdpPointer*> _valid_pointers;
+ 	bool _credentialsRead = false;
++
++	enum class ReconnectAuth
++	{
++		Inactive,
++		ReuseCredentials,
++		MissingCredentials
++	};
++	ReconnectAuth _reconnectAuth = ReconnectAuth::Inactive;
+ };

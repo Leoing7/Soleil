@@ -1,0 +1,432 @@
+From 1685503775d90aa45ddb58f60507c5da6820cf78 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:06 +0800
+Subject: [PATCH 067/100] Fuse large Cocoa RAIL damage copies with alpha
+ classification
+
+---
+ client/SDL/SDL3/sdl_rail_alpha.hpp           | 191 +++++++++++++++----
+ client/SDL/SDL3/sdl_rail_performance.hpp     |   3 +-
+ client/SDL/SDL3/sdl_rail_window.cpp          |  49 +++--
+ client/SDL/SDL3/test/TestSoleilRailAlpha.cpp |  49 +++++
+ 4 files changed, 237 insertions(+), 55 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail_alpha.hpp b/client/SDL/SDL3/sdl_rail_alpha.hpp
+index ea26a424eb90..36c2cd235417 100644
+--- a/client/SDL/SDL3/sdl_rail_alpha.hpp
++++ b/client/SDL/SDL3/sdl_rail_alpha.hpp
+@@ -20,10 +20,25 @@ namespace soleil
+ 		Undefined /* All zero: the server may be sending BGRX pixels. */
+ 	};
+ 
+-	template <uint8_t Expected>
+-	bool railAlphaRowDiffers(const uint8_t* row, size_t width)
++#if defined(__aarch64__) && defined(__ARM_NEON)
++	template <uint8_t Expected, bool Copy>
++	inline uint8x16_t foldRailAlphaBits(uint8x16_t bits, const uint8_t* pixels, uint8_t* dest)
++	{
++		const auto values = vld1q_u8(pixels);
++		if constexpr (Copy)
++			vst1q_u8(dest, values);
++		if constexpr (Expected == 255)
++			return vandq_u8(bits, values);
++		else
++			return vorrq_u8(bits, values);
++	}
++#endif
++
++	template <uint8_t Expected, bool Copy = false>
++	bool railAlphaRowDiffers(const uint8_t* row, size_t width, uint8_t* dest = nullptr)
+ 	{
+ 		const auto* end = row + width * 4;
++		bool differs = false;
+ #if defined(__aarch64__) && defined(__ARM_NEON)
+ 		if (width >= 16)
+ 		{
+@@ -32,28 +47,39 @@ namespace soleil
+ 			auto b = expected;
+ 			auto c = expected;
+ 			auto d = expected;
+-			while (end - row >= 64)
++			const auto fold = [&](const uint8_t* pixels, uint8_t* target)
+ 			{
+-				if constexpr (Expected == 255)
+-				{
+-					a = vandq_u8(a, vld1q_u8(row));
+-					b = vandq_u8(b, vld1q_u8(row + 16));
+-					c = vandq_u8(c, vld1q_u8(row + 32));
+-					d = vandq_u8(d, vld1q_u8(row + 48));
+-				}
++				a = foldRailAlphaBits<Expected, Copy>(a, pixels, target);
++				b = foldRailAlphaBits<Expected, Copy>(b, pixels + 16, Copy ? target + 16 : nullptr);
++				c = foldRailAlphaBits<Expected, Copy>(c, pixels + 32, Copy ? target + 32 : nullptr);
++				d = foldRailAlphaBits<Expected, Copy>(d, pixels + 48, Copy ? target + 48 : nullptr);
++			};
++			constexpr std::ptrdiff_t batch = Copy ? 128 : 256;
++			while (end - row >= batch)
++			{
++				fold(row, dest);
++				fold(row + 64, Copy ? dest + 64 : nullptr);
++				if constexpr (Copy)
++					dest += batch;
+ 				else
+ 				{
+-					a = vorrq_u8(a, vld1q_u8(row));
+-					b = vorrq_u8(b, vld1q_u8(row + 16));
+-					c = vorrq_u8(c, vld1q_u8(row + 32));
+-					d = vorrq_u8(d, vld1q_u8(row + 48));
++					fold(row + 128, nullptr);
++					fold(row + 192, nullptr);
+ 				}
++				row += batch;
++			}
++			while (end - row >= 64)
++			{
++				fold(row, dest);
++				if constexpr (Copy)
++					dest += 64;
+ 				row += 64;
+ 			}
+ 			const auto bits = Expected == 255 ? vandq_u8(vandq_u8(a, b), vandq_u8(c, d))
+ 			                                  : vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
+ 			const auto alphas = vshrq_n_u32(vreinterpretq_u32_u8(bits), 24);
+-			if ((Expected == 255 ? vminvq_u32(alphas) : vmaxvq_u32(alphas)) != Expected)
++			differs = (Expected == 255 ? vminvq_u32(alphas) : vmaxvq_u32(alphas)) != Expected;
++			if (!Copy && differs)
+ 				return true;
+ 		}
+ #endif
+@@ -66,14 +92,23 @@ namespace soleil
+ 		{
+ 			uint64_t word = 0;
+ 			std::memcpy(&word, row, sizeof(word));
++			if constexpr (Copy)
++			{
++				std::memcpy(dest, &word, sizeof(word));
++				dest += sizeof(word);
++			}
+ 			if constexpr (Expected == 255)
+ 				accum &= word;
+ 			else
+ 				accum |= word;
+ 		}
+-		if ((accum & mask) != (Expected == 255 ? mask : 0))
+-			return true;
+-		return row != end && row[3] != Expected;
++		if constexpr (Copy)
++		{
++			if (row != end)
++				std::memcpy(dest, row, 4);
++		}
++		return differs || (accum & mask) != (Expected == 255 ? mask : 0) ||
++		       (row != end && row[3] != Expected);
+ 	}
+ 
+ 	template <uint8_t Expected>
+@@ -87,33 +122,72 @@ namespace soleil
+ 		return false;
+ 	}
+ 
++	inline constexpr size_t railAlphaEdge = 16;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++	inline constexpr bool railAlphaFusedCopy = true;
++#else
++	inline constexpr bool railAlphaFusedCopy = false;
++#endif
++
++	template <uint8_t Expected>
++	bool railAlphaEdgeColumnsDiffer(const uint8_t* row, size_t stride, size_t width,
++	                                       size_t left, size_t right, size_t height)
++	{
++		const size_t rightOffset = (width - right) * 4;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++		if (left == railAlphaEdge && right == railAlphaEdge)
++		{
++			for (size_t y = 0; y < height; ++y, row += stride)
++			{
++				/* Two 16-pixel bands fit the alpha lanes of two deinterleaving loads. */
++				const auto leftAlpha = vld4q_u8(row).val[3];
++				const auto rightAlpha = vld4q_u8(row + rightOffset).val[3];
++				const auto bits = Expected == 255 ? vandq_u8(leftAlpha, rightAlpha)
++				                                  : vorrq_u8(leftAlpha, rightAlpha);
++				if ((Expected == 255 ? vminvq_u8(bits) : vmaxvq_u8(bits)) != Expected)
++					return true;
++			}
++			return false;
++		}
++#endif
++		for (size_t y = 0; y < height; ++y, row += stride)
++			if (railAlphaRowDiffers<Expected>(row, left) ||
++			    (right != 0 && railAlphaRowDiffers<Expected>(row + rightOffset, right)))
++				return true;
++		return false;
++	}
++
++	template <uint8_t Expected>
++	bool railAlphaEdgesDiffer(const uint8_t* pixels, size_t stride, size_t width, size_t height)
++	{
++		const size_t top = std::min(railAlphaEdge, height);
++		const size_t bottom = std::min(railAlphaEdge, height - top);
++		const size_t left = std::min(railAlphaEdge, width);
++		const size_t right = std::min(railAlphaEdge, width - left);
++		const size_t middle = height - top - bottom;
++		return railAlphaDiffers<Expected>(pixels, stride, width, top) ||
++		       (bottom != 0 && railAlphaDiffers<Expected>(pixels + (height - bottom) * stride,
++		                                                  stride, width, bottom)) ||
++		       (middle != 0 && railAlphaEdgeColumnsDiffer<Expected>(pixels + top * stride, stride,
++		                                                           width, left, right, middle));
++	}
++
+ 	inline RailAlpha classifyRailAlpha(const uint8_t* pixels, size_t stride, size_t width,
+ 	                                  size_t height)
+ 	{
+ 		if (width == 0 || height == 0)
+ 			return RailAlpha::Undefined;
+-
+-		const size_t top = std::min<size_t>(16, height);
+-		const size_t bottom = std::min<size_t>(16, height - top);
+-		const size_t left = std::min<size_t>(16, width);
+-		const size_t right = std::min<size_t>(16, width - left);
+-		const size_t middle = height - top - bottom;
+-		const auto* rows = pixels + top * stride;
+-		const bool edgeDiffers =
+-		    railAlphaDiffers<255>(pixels, stride, width, top) ||
+-		    (bottom != 0 && railAlphaDiffers<255>(pixels + (height - bottom) * stride, stride,
+-		                                         width, bottom)) ||
+-		    (middle != 0 && (railAlphaDiffers<255>(rows, stride, left, middle) ||
+-		                     (right != 0 && railAlphaDiffers<255>(rows + (width - right) * 4, stride,
+-		                                                         right, middle))));
+-		if (!edgeDiffers)
++		if (!railAlphaEdgesDiffer<255>(pixels, stride, width, height))
+ 		{
++			if (height <= 2 * railAlphaEdge || width <= 2 * railAlphaEdge)
++				return RailAlpha::Opaque;
++			const size_t middle = height - 2 * railAlphaEdge;
++			const auto* rows = pixels + railAlphaEdge * stride;
+ 			/* A packed scan can stream the middle rows without horizontal gaps. */
+-			const bool packed = stride == width * 4;
+-			const bool middleDiffers = middle != 0 &&
+-			                           (packed ? railAlphaDiffers<255>(rows, stride, width, middle)
+-			                                   : railAlphaDiffers<255>(rows + left * 4, stride,
+-			                                                           width - left - right, middle));
++			const bool middleDiffers = stride == width * 4
++			                               ? railAlphaDiffers<255>(rows, stride, width, middle)
++			                               : railAlphaDiffers<255>(rows + railAlphaEdge * 4, stride,
++			                                                       width - 2 * railAlphaEdge, middle);
+ 			if (!middleDiffers)
+ 				return RailAlpha::Opaque;
+ 		}
+@@ -122,6 +196,47 @@ namespace soleil
+ 		                                                       : RailAlpha::Undefined;
+ 	}
+ 
++	template <uint8_t Expected>
++	bool copyRailAlphaRows(uint8_t* dest, const uint8_t* source, size_t stride, size_t width,
++	                       size_t height)
++	{
++		if (stride == width * 4)
++			return railAlphaRowDiffers<Expected, true>(source, width * height, dest);
++		bool differs = false;
++		for (size_t y = 0; y < height; ++y)
++		{
++			if (differs)
++				std::memcpy(dest + y * stride, source + y * stride, width * 4);
++			else
++				differs =
++				    railAlphaRowDiffers<Expected, true>(source + y * stride, width, dest + y * stride);
++		}
++		return differs;
++	}
++
++	/* Same-stride BGRA rectangles in distinct buffers. Padding and neighboring pixels stay put. */
++	inline RailAlpha copyAndClassifyRailAlpha(uint8_t* dest, const uint8_t* source, size_t stride,
++	                                         size_t width, size_t height)
++	{
++		if (width == 0 || height == 0)
++			return RailAlpha::Undefined;
++		if (!railAlphaEdgesDiffer<255>(source, stride, width, height))
++			return copyRailAlphaRows<255>(dest, source, stride, width, height) ? RailAlpha::Transparent
++			                                                                 : RailAlpha::Opaque;
++		if (railAlphaEdgesDiffer<0>(source, stride, width, height))
++		{
++			/* The edges already prove transparency. Use the normal byte copy for the rest. */
++			if (stride == width * 4)
++				std::memcpy(dest, source, stride * height);
++			else
++				for (size_t y = 0; y < height; ++y)
++					std::memcpy(dest + y * stride, source + y * stride, width * 4);
++			return RailAlpha::Transparent;
++		}
++		return copyRailAlphaRows<0>(dest, source, stride, width, height) ? RailAlpha::Transparent
++		                                                               : RailAlpha::Undefined;
++	}
++
+ 	class RailAlphaState
+ 	{
+ 	public:
+diff --git a/client/SDL/SDL3/sdl_rail_performance.hpp b/client/SDL/SDL3/sdl_rail_performance.hpp
+index 7648f6e70a39..627bfdb8e390 100644
+--- a/client/SDL/SDL3/sdl_rail_performance.hpp
++++ b/client/SDL/SDL3/sdl_rail_performance.hpp
+@@ -8,6 +8,7 @@ namespace soleil
+ 	/* Numeric samples: kind, monotonic nanoseconds, local window ID, duration in nanoseconds.
+ 	 * Kind 1 is a successful SDL present. A duration of zero means no associated GFX frame.
+ 	 * Kind 2 is an alpha scan and appends the scanned width and height.
+-	 * Kind 3 is the SDL display event queue-to-dispatch time. */
++	 * Kind 3 is the SDL display event queue-to-dispatch time.
++	 * Kind 4 is a fused damage copy and alpha scan, followed by width and height. */
+ 	inline constexpr const char* railPerformanceTag = CLIENT_TAG("sdl.rail.performance");
+ }
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 6f05b4a7ee0d..f24cc92c8649 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -78,18 +78,21 @@ static bool regionHasAlpha(const uint8_t* base, uint32_t stride, const SDL_Rect&
+ 	return false;
+ }
+ 
+-static soleil::RailAlpha measureAlpha(const uint8_t* pixels, uint32_t stride, int w, int h)
++static soleil::RailAlpha measureAlpha(const uint8_t* pixels, uint32_t stride, int w, int h,
++                                      uint8_t* copyTo = nullptr)
+ {
+ 	auto* log = WLog_Get(soleil::railPerformanceTag);
+ 	const bool measure = WLog_IsLevelActive(log, WLOG_DEBUG);
+ 	const auto startedAt = measure ? SDL_GetTicksNS() : 0;
+-	const auto result =
+-	    soleil::classifyRailAlpha(pixels, stride, static_cast<size_t>(w), static_cast<size_t>(h));
++	const auto width = static_cast<size_t>(w);
++	const auto height = static_cast<size_t>(h);
++	const auto result = copyTo ? soleil::copyAndClassifyRailAlpha(copyTo, pixels, stride, width, height)
++	                           : soleil::classifyRailAlpha(pixels, stride, width, height);
+ 	if (measure)
+ 	{
+ 		const auto now = SDL_GetTicksNS();
+-		WLog_Print(log, WLOG_DEBUG, "2,%" PRIu64 ",0,%" PRIu64 ",%d,%d", now, now - startedAt,
+-		           w, h);
++		WLog_Print(log, WLOG_DEBUG, "%d,%" PRIu64 ",0,%" PRIu64 ",%d,%d", copyTo ? 4 : 2, now,
++		           now - startedAt, w, h);
+ 	}
+ 	return result;
+ }
+@@ -1581,22 +1584,36 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 			SDL_Rect clip{};
+ 			if (!SDL_GetRectIntersection(&r, &bounds, &clip))
+ 				continue;
+-			std::ignore = freerdp_image_copy_no_overlap(
+-			    _gfxBuffer.data(), PIXEL_FORMAT_BGRA32, stride, static_cast<UINT32>(clip.x),
+-			    static_cast<UINT32>(clip.y), static_cast<UINT32>(clip.w),
+-			    static_cast<UINT32>(clip.h), src, PIXEL_FORMAT_BGRA32, stride,
+-			    static_cast<UINT32>(clip.x), static_cast<UINT32>(clip.y), nullptr,
+-			    FREERDP_FLIP_NONE);
++			const bool classify = cocoa && _gfxAlpha.pixels && !_gfxAlpha.locked();
++			const size_t offset = static_cast<size_t>(clip.y) * stride +
++			                      static_cast<size_t>(clip.x) * 4;
++			auto* target = _gfxBuffer.data() + offset;
++			/* Keep the codec's byte copy for small damage and windows with locked alpha. */
++			constexpr size_t kFusedCopyMinBytes = 128 * 1024;
++			const bool fuse = soleil::railAlphaFusedCopy && classify &&
++			                  static_cast<size_t>(clip.w) * 4 * static_cast<size_t>(clip.h) >=
++			                      kFusedCopyMinBytes;
++			soleil::RailAlpha alpha = soleil::RailAlpha::Undefined;
++			if (fuse)
++				alpha = measureAlpha(src + offset, stride, clip.w, clip.h, target);
++			else
++			{
++				std::ignore = freerdp_image_copy_no_overlap(
++				    _gfxBuffer.data(), PIXEL_FORMAT_BGRA32, stride, static_cast<UINT32>(clip.x),
++				    static_cast<UINT32>(clip.y), static_cast<UINT32>(clip.w),
++				    static_cast<UINT32>(clip.h), src, PIXEL_FORMAT_BGRA32, stride,
++				    static_cast<UINT32>(clip.x), static_cast<UINT32>(clip.y), nullptr,
++				    FREERDP_FLIP_NONE);
++				if (classify)
++					alpha = measureAlpha(target, stride, clip.w, clip.h);
++			}
+ 			_gfxDamage.push_back(clip);
+ 			/* Alpha may first appear in a later incremental frame (e.g. a menu fading in). */
+-			if (cocoa && _gfxAlpha.pixels && !_gfxAlpha.locked())
++			if (classify)
+ 			{
+-				const auto* pixels = _gfxBuffer.data() + static_cast<size_t>(clip.y) * stride +
+-				                     static_cast<size_t>(clip.x) * 4;
+-				const auto alpha = measureAlpha(pixels, stride, clip.w, clip.h);
+ 				/* A mixed dirty rect proves the result. A uniform rect may differ from the
+ 				 * untouched pixels, so recheck once after all dirty rects have been copied. */
+-				if (alpha == soleil::RailAlpha::Transparent)
++				if (alpha == soleil::RailAlpha::Transparent || SDL_RectsEqual(&clip, &bounds))
+ 					_gfxAlpha.pixels = alpha;
+ 				else if (_gfxAlpha.pixels != alpha)
+ 					_gfxAlpha.pixels.reset();
+diff --git a/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp b/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp
+index ea556af6571e..c1c0db623f00 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <vector>
+ 
+ static void require(bool condition, const char* message)
+@@ -14,6 +15,51 @@ static void require(bool condition, const char* message)
+ 	}
+ }
+ 
++static void checkFusedCopy(size_t width, size_t height, size_t padding)
++{
++	using soleil::RailAlpha;
++	const auto stride = 4 * width + padding;
++	std::vector<uint8_t> source(stride * height + 1, 49);
++	std::vector<uint8_t> copied(source.size(), 21);
++	auto* pixels = source.data() + 1; /* both pointers deliberately misaligned */
++	const auto alphaAt = [&](size_t x, size_t y) -> uint8_t&
++	{ return pixels[y * stride + 4 * x + 3]; };
++	const auto fill = [&](uint8_t alpha)
++	{
++		for (size_t y = 0; y < height; ++y)
++			for (size_t x = 0; x < width; ++x)
++				alphaAt(x, y) = alpha;
++	};
++	const auto check = [&](RailAlpha expected)
++	{
++		require(soleil::classifyRailAlpha(pixels, stride, width, height) == expected,
++		        "standalone classification matches the expected alpha");
++		require(soleil::copyAndClassifyRailAlpha(copied.data() + 1, pixels, stride, width, height) ==
++		            expected,
++		        "fused copy returns identical alpha classification");
++		require(copied.front() == 21, "the pixel prefix remains untouched");
++		for (size_t y = 0; y < height; ++y)
++		{
++			const auto at = y * stride;
++			require(std::memcmp(copied.data() + 1 + at, pixels + at, width * 4) == 0,
++			        "each copied row matches BGRA input byte for byte");
++			for (size_t x = width * 4; x < stride; ++x)
++				require(copied[1 + at + x] == 21, "the fused copy preserves row padding");
++		}
++	};
++	fill(255);
++	check(RailAlpha::Opaque);
++	alphaAt(width - 1, height - 1) = 0;
++	check(RailAlpha::Transparent);
++	fill(255);
++	alphaAt(width / 2, height / 2) = 110;
++	check(RailAlpha::Transparent);
++	fill(0);
++	check(RailAlpha::Undefined);
++	alphaAt(width / 2, height / 2) = 1;
++	check(RailAlpha::Transparent);
++}
++
+ int main()
+ {
+ 	using soleil::RailAlpha;
+@@ -52,6 +98,9 @@ int main()
+ 	require(classify() == RailAlpha::Transparent, "uniform intermediate alpha is transparent");
+ 	require(classifyRailAlpha(pixels.data(), stride, 1, 1) == RailAlpha::Transparent,
+ 	        "one-pixel frames are classified");
++	for (const size_t width : { 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 259 })
++		for (const size_t padding : { 0, 5 })
++			checkFusedCopy(width, 37, padding);
+ 
+ 	soleil::RailAlphaState state;
+ 	require(state.prepare(false, 0).apply && state.opaque(), "opaque first frame applies immediately");

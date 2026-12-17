@@ -1,0 +1,80 @@
+From b4baefe40cf71166e4eae1177938e9593f558aa6 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:07:19 +0800
+Subject: [PATCH 071/100] Deliver Cocoa RAIL mouse release timeouts to SDL
+
+---
+ client/SDL/SDL3/CMakeLists.txt                |  3 ++
+ client/SDL/SDL3/sdl_utils.cpp                 |  1 +
+ .../SDL/SDL3/test/TestSoleilSdlUserEvents.cpp | 36 +++++++++++++++++++
+ 3 files changed, 40 insertions(+)
+ create mode 100644 client/SDL/SDL3/test/TestSoleilSdlUserEvents.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 3b91dbb3f50d..e3029fb9f63b 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -243,6 +243,9 @@ if(BUILD_TESTING)
+   target_link_libraries(TestSoleilSdlWindowUpload PRIVATE SDL3::SDL3 freerdp winpr)
+   add_test(NAME TestSoleilSdlWindowUpload COMMAND TestSoleilSdlWindowUpload)
+   set_tests_properties(TestSoleilSdlWindowUpload PROPERTIES SKIP_RETURN_CODE 77)
++  add_executable(TestSoleilSdlUserEvents test/TestSoleilSdlUserEvents.cpp sdl_utils.cpp)
++  target_link_libraries(TestSoleilSdlUserEvents PRIVATE SDL3::SDL3 freerdp winpr)
++  add_test(NAME TestSoleilSdlUserEvents COMMAND TestSoleilSdlUserEvents)
+   add_executable(TestSoleilRailVisibility test/TestSoleilRailVisibility.cpp)
+   target_link_libraries(TestSoleilRailVisibility PRIVATE SDL3::Headers)
+   add_test(NAME TestSoleilRailVisibility COMMAND TestSoleilRailVisibility)
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 9ec0f5f36e3c..81e7907f9f27 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -158,6 +158,7 @@ bool sdl_push_user_event(Uint32 type, ...)
+ 		case SDL_EVENT_USER_QUIT:
+ 		case SDL_EVENT_USER_POINTER_NULL:
+ 		case SDL_EVENT_USER_POINTER_DEFAULT:
++		case SDL_EVENT_USER_RAIL_UP_TIMEOUT:
+ 		case SDL_EVENT_CLIPBOARD_UPDATE:
+ 			break;
+ 		default:
+diff --git a/client/SDL/SDL3/test/TestSoleilSdlUserEvents.cpp b/client/SDL/SDL3/test/TestSoleilSdlUserEvents.cpp
+new file mode 100644
+index 000000000000..a6c37afc8166
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilSdlUserEvents.cpp
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#define SDL_MAIN_HANDLED
++#include <SDL3/SDL_main.h>
++
++#include "../sdl_utils.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++int main()
++{
++	SDL_SetMainReady();
++	if (!SDL_Init(SDL_INIT_EVENTS))
++	{
++		std::fprintf(stderr, "Cannot initialize SDL events (%s)\n", SDL_GetError());
++		return EXIT_FAILURE;
++	}
++
++	constexpr Uint32 type = SDL_EVENT_USER_RAIL_UP_TIMEOUT;
++	if (!sdl_push_user_event(type))
++	{
++		std::fprintf(stderr, "Cannot post the RAIL mouse release timeout\n");
++		SDL_Quit();
++		return EXIT_FAILURE;
++	}
++
++	SDL_Event event{};
++	const int count = SDL_PeepEvents(&event, 1, SDL_GETEVENT, type, type);
++	SDL_Quit();
++	if (count != 1 || event.type != type)
++	{
++		std::fprintf(stderr, "RAIL mouse release timeout was missing from the SDL queue\n");
++		return EXIT_FAILURE;
++	}
++	return EXIT_SUCCESS;
++}

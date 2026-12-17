@@ -1,0 +1,187 @@
+From 02fa0a76b3393e172bf393efc3a1fe7e0439c72c Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:53:27 +0800
+Subject: [PATCH 092/100] Remove what a failed or cancelled paste wrote
+
+A pasted folder whose download failed kept the members that had
+arrived. The pasted item is now removed whenever its download fails or
+is cancelled. The download test covers a folder failing midway, pasting
+it again, a zero byte file and a failed single file.
+---
+ client/common/client_cliprdr_file.c           |  10 ++
+ .../test/TestClientCliprdrFileAppleDownload.c | 120 ++++++++++++++++++
+ 2 files changed, 130 insertions(+)
+
+diff --git a/client/common/client_cliprdr_file.c b/client/common/client_cliprdr_file.c
+index a645ffff248f..48a5644bd973 100644
+--- a/client/common/client_cliprdr_file.c
++++ b/client/common/client_cliprdr_file.c
+@@ -1907,6 +1907,16 @@ fail:
+ 		LeaveCriticalSection(&file->apple_lock);
+ 		apple_send_unlock(file, unlock);
+ 	}
++	/* A failed or cancelled paste leaves nothing half written: a folder may hold the members
++	 * that arrived before the failure. */
++	if (!ok && !done && result && winpr_PathFileExists(result))
++	{
++		const DWORD attributes = GetFileAttributesA(result);
++		if ((attributes != INVALID_FILE_ATTRIBUTES) && (attributes & FILE_ATTRIBUTE_DIRECTORY))
++			(void)winpr_RemoveDirectory_RecursiveA(result);
++		else
++			(void)winpr_DeleteFile(result);
++	}
+ 	LeaveCriticalSection(&file->apple_download_lock);
+ 
+ 	if (!ok)
+diff --git a/client/common/test/TestClientCliprdrFileAppleDownload.c b/client/common/test/TestClientCliprdrFileAppleDownload.c
+index 2a61b7e7d6cf..df7e6c554664 100644
+--- a/client/common/test/TestClientCliprdrFileAppleDownload.c
++++ b/client/common/test/TestClientCliprdrFileAppleDownload.c
+@@ -52,6 +52,7 @@ static CliprdrFileContext* s_file;
+ static atomic_int s_stall_after = 0; /* 0 = always answer */
+ static atomic_int s_requests = 0;
+ static atomic_uint s_last_stream = 0;
++static atomic_int s_fail_index = -1;
+ 
+ typedef struct
+ {
+@@ -88,6 +89,15 @@ static UINT request(CliprdrClientContext* context, const CLIPRDR_FILE_CONTENTS_R
+ 		return CHANNEL_RC_OK;
+ 
+ 	CHECK(req->dwFlags == FILECONTENTS_RANGE);
++	if ((int)req->listIndex == atomic_load(&s_fail_index))
++	{
++		CLIPRDR_FILE_CONTENTS_RESPONSE failure = { 0 };
++		failure.common.msgType = CB_FILECONTENTS_RESPONSE;
++		failure.common.msgFlags = CB_RESPONSE_FAIL;
++		failure.streamId = req->streamId;
++		CHECK(context->ServerFileContentsResponse(context, &failure) == CHANNEL_RC_OK);
++		return CHANNEL_RC_OK;
++	}
+ 	const UINT64 offset = ((UINT64)req->nPositionHigh << 32) | req->nPositionLow;
+ 	BYTE* data = malloc(req->cbRequested);
+ 	CHECK(data);
+@@ -133,6 +143,54 @@ static BYTE* file_list(size_t* size)
+ 	return data;
+ }
+ 
++typedef struct
++{
++	const char* name;
++	UINT64 size;
++	BOOL directory;
++} Entry;
++
++static BYTE* entry_list(const Entry* entries, UINT32 count, size_t* size)
++{
++	FILEDESCRIPTORW* d = calloc(count, sizeof(FILEDESCRIPTORW));
++	CHECK(d);
++	for (UINT32 x = 0; x < count; x++)
++	{
++		d[x].dwFlags = FD_ATTRIBUTES | (entries[x].directory ? 0 : FD_FILESIZE);
++		d[x].dwFileAttributes =
++		    entries[x].directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
++		d[x].nFileSizeHigh = (UINT32)(entries[x].size >> 32);
++		d[x].nFileSizeLow = (UINT32)(entries[x].size & 0xFFFFFFFF);
++		CHECK(ConvertUtf8ToWChar(entries[x].name, d[x].cFileName, ARRAYSIZE(d[x].cFileName)) > 0);
++	}
++	BYTE* data = nullptr;
++	UINT32 len = 0;
++	CHECK(cliprdr_serialize_file_list(d, count, &data, &len) == CHANNEL_RC_OK);
++	free(d);
++	*size = len;
++	return data;
++}
++
++/* The offer folder numbered delta from the one holding item; offers are numbered in order */
++static void sibling_offer(const char* item, int delta, const char* child, char* out, size_t size)
++{
++	char* copy = _strdup(item);
++	CHECK(copy);
++	*strrchr(copy, '/') = '\0';
++	char* number = strrchr(copy, '/');
++	CHECK(number);
++	*number++ = '\0';
++	(void)snprintf(out, size, "%s/%ld/%s", copy, strtol(number, nullptr, 10) + delta, child);
++	free(copy);
++}
++
++static Report last_report(void)
++{
++	const int count = atomic_load(&s_report_count);
++	CHECK(count > 0);
++	return s_reports[count - 1];
++}
++
+ static BOOL file_matches(const char* path)
+ {
+ 	FILE* fp = fopen(path, "rb");
+@@ -220,6 +278,68 @@ int main(void)
+ 	/* 3. Nothing runs now */
+ 	CHECK(!cliprdr_file_context_apple_cancel_job(s_file, s_reports[0].job));
+ 
++	/* 4. A folder whose second member fails is removed with the member that arrived */
++	{
++		const Entry entries[] = { { "folder", 0, TRUE },
++			                      { "folder\\a.txt", 10, FALSE },
++			                      { "folder\\b.bin", 2ull * 1024 * 1024, FALSE } };
++		size_t folderSize = 0;
++		BYTE* folder = entry_list(entries, ARRAYSIZE(entries), &folderSize);
++		atomic_store(&s_fail_index, 2);
++		atomic_store(&s_report_count, 0);
++		CHECK(!cliprdr_file_context_apple_paste_for_testing(s_file, folder, folderSize, 0));
++		atomic_store(&s_fail_index, -1);
++		const Report failed = last_report();
++		CHECK(failed.state == CLIPRDR_APPLE_JOB_FAILED);
++		CHECK(failed.total == 10 + 2ull * 1024 * 1024);
++		CHECK(failed.bytes == 10);
++		CHECK(strcmp(failed.name, "folder") == 0);
++
++		/* Pasting it again works, and the members are where they belong */
++		char* again = cliprdr_file_context_apple_paste_for_testing(s_file, folder, folderSize, 0);
++		CHECK(again);
++		free(folder);
++		CHECK(last_report().state == CLIPRDR_APPLE_JOB_DONE);
++
++		struct stat st = { 0 };
++		char path[4096] = { 0 };
++		sibling_offer(again, 0, "folder/b.bin", path, sizeof(path));
++		CHECK(stat(path, &st) == 0 && (UINT64)st.st_size == 2ull * 1024 * 1024);
++		/* The failed copy was in the offer before, and nothing of it is left */
++		sibling_offer(again, -1, "", path, sizeof(path));
++		CHECK(stat(path, &st) == 0);
++		sibling_offer(again, -1, "folder", path, sizeof(path));
++		CHECK(stat(path, &st) != 0);
++		free(again);
++	}
++
++	/* 5. A failed single file is removed, a zero byte file completes */
++	{
++		const Entry entries[] = { { "empty.txt", 0, FALSE }, { "broken.bin", 100, FALSE } };
++		size_t twoSize = 0;
++		BYTE* two = entry_list(entries, ARRAYSIZE(entries), &twoSize);
++		atomic_store(&s_report_count, 0);
++		char* empty = cliprdr_file_context_apple_paste_for_testing(s_file, two, twoSize, 0);
++		CHECK(empty);
++		struct stat st = { 0 };
++		CHECK(stat(empty, &st) == 0 && st.st_size == 0);
++		CHECK(last_report().state == CLIPRDR_APPLE_JOB_DONE && last_report().total == 0);
++
++		atomic_store(&s_fail_index, 1);
++		char* broken = cliprdr_file_context_apple_paste_for_testing(s_file, two, twoSize, 1);
++		atomic_store(&s_fail_index, -1);
++		CHECK(!broken);
++		CHECK(last_report().state == CLIPRDR_APPLE_JOB_FAILED);
++		/* The failed paste had the next offer folder to itself */
++		char path[4096] = { 0 };
++		sibling_offer(empty, 1, "", path, sizeof(path));
++		CHECK(stat(path, &st) == 0);
++		sibling_offer(empty, 1, "broken.bin", path, sizeof(path));
++		CHECK(stat(path, &st) != 0);
++		free(empty);
++		free(two);
++	}
++
+ 	free(list);
+ 	CHECK(cliprdr_file_context_uninit(s_file, &cliprdr));
+ 	cliprdr_file_context_free(s_file);

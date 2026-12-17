@@ -1,0 +1,62 @@
+From 0bed59cb63f1fde0b287fe6933ec7cbbd65cf50e Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:25:44 +0800
+Subject: [PATCH 089/100] Open a desktop session on the display
+ SOLEIL_DISPLAY_POINT names
+
+Soleil lets a connection pick the screen it opens on. The app passes the
+centre of that screen in SDL points; the session uses the display containing
+it instead of the first one, for its window and for full screen. Anything
+else keeps the first display.
+---
+ client/SDL/SDL3/sdl_monitor.cpp | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_monitor.cpp b/client/SDL/SDL3/sdl_monitor.cpp
+index b5fcf54c9ad9..60d799c3967f 100644
+--- a/client/SDL/SDL3/sdl_monitor.cpp
++++ b/client/SDL/SDL3/sdl_monitor.cpp
+@@ -272,6 +272,34 @@ int sdl_list_monitors(SdlContext* sdl)
+ 	return sdl_apply_mon_max_size(sdl, pMaxWidth, pMaxHeight);
+ }
+ 
++/* Soleil: SOLEIL_DISPLAY_POINT="x,y" (SDL points) names the screen a desktop session opens on,
++ * chosen per connection in the app. A malformed value, or a point no display contains, keeps the
++ * first display, as before. */
++[[nodiscard]] static SDL_DisplayID soleil_preferred_display(const std::vector<SDL_DisplayID>& ids)
++{
++	if (ids.empty())
++		return 0;
++	const char* value = getenv("SOLEIL_DISPLAY_POINT");
++	if (!value)
++		return ids.front();
++	int x = 0;
++	int y = 0;
++	char extra = 0;
++	if (sscanf(value, "%d,%d%c", &x, &y, &extra) != 2)
++	{
++		WLog_WARN(TAG, "Ignoring malformed SOLEIL_DISPLAY_POINT");
++		return ids.front();
++	}
++	const SDL_Point point{ x, y };
++	const auto id = SDL_GetDisplayForPoint(&point);
++	if ((id == 0) || (std::find(ids.begin(), ids.end(), id) == ids.end()))
++	{
++		WLog_INFO(TAG, "No display at %d,%d; using the first display", x, y);
++		return ids.front();
++	}
++	return id;
++}
++
+ BOOL sdl_detect_monitors(SdlContext* sdl, UINT32* pMaxWidth, UINT32* pMaxHeight)
+ {
+ 	WINPR_ASSERT(sdl);
+@@ -296,7 +324,7 @@ BOOL sdl_detect_monitors(SdlContext* sdl, UINT32* pMaxWidth, UINT32* pMaxHeight)
+ 			sdl->setMonitorIds(ids);
+ 		else
+ 		{
+-			sdl->setMonitorIds({ ids.front() });
++			sdl->setMonitorIds({ soleil_preferred_display(ids) });
+ 		}
+ 	}
+ 	else

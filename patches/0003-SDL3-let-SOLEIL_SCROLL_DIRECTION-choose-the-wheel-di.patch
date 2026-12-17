@@ -1,0 +1,61 @@
+From 32808ef5f97c7d7d1afb0edf6e321d23f72026be Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 13:51:06 +0800
+Subject: [PATCH 003/100] SDL3: let SOLEIL_SCROLL_DIRECTION choose the wheel
+ direction
+
+SOLEIL_SCROLL_DIRECTION=local keeps the local scroll direction, so macOS
+natural scrolling behaves the same inside the session; =flip turns a
+flipped local direction back, as upstream does by default. Unset, the
+UseLocalMouseScrollDirection preference decides as before.
+---
+ client/SDL/SDL3/sdl_touch.cpp | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_touch.cpp b/client/SDL/SDL3/sdl_touch.cpp
+index 5d7f7b7dff39..01ce073f7df5 100644
+--- a/client/SDL/SDL3/sdl_touch.cpp
++++ b/client/SDL/SDL3/sdl_touch.cpp
+@@ -31,6 +31,31 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++
++/* Soleil: SOLEIL_SCROLL_DIRECTION=local keeps the local scroll direction (e.g. macOS
++ * natural scrolling), =flip turns a flipped local direction back. Unset or any other
++ * value leaves the decision to the UseLocalMouseScrollDirection preference, as upstream. */
++[[nodiscard]] static bool sdl_use_local_scroll_direction()
++{
++	static const std::optional<bool> fromEnvironment = []() -> std::optional<bool>
++	{
++		const char* value = std::getenv("SOLEIL_SCROLL_DIRECTION");
++		if (!value)
++			return std::nullopt;
++		if (std::strcmp(value, "local") == 0)
++			return true;
++		if (std::strcmp(value, "flip") == 0)
++			return false;
++		return std::nullopt;
++	}();
++	if (fromEnvironment)
++		return *fromEnvironment;
++	return SdlPref::instance()->get_bool("UseLocalMouseScrollDirection");
++}
++
+ [[nodiscard]] static bool send_mouse_wheel(SdlContext* sdl, UINT16 flags, INT32 avalue)
+ {
+ 	WINPR_ASSERT(sdl);
+@@ -123,8 +148,8 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseWheelEvent& ev)
+ {
+ 	WINPR_ASSERT(sdl);
+ 
+-	const bool flipped = (ev.direction == SDL_MOUSEWHEEL_FLIPPED) &&
+-	                     !SdlPref::instance()->get_bool("UseLocalMouseScrollDirection");
++	const bool flipped =
++	    (ev.direction == SDL_MOUSEWHEEL_FLIPPED) && !sdl_use_local_scroll_direction();
+ 	const auto x = static_cast<INT32>(ev.x * (flipped ? -1.0f : 1.0f) * 120.0f);
+ 	const auto y = static_cast<INT32>(ev.y * (flipped ? -1.0f : 1.0f) * 120.0f);
+ 

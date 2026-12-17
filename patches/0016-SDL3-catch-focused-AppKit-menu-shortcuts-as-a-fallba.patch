@@ -1,0 +1,278 @@
+From 9a2f56ab242a0e6494830349c364f3dd502d271c Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 02:08:38 +0800
+Subject: [PATCH 016/100] SDL3: catch focused AppKit menu shortcuts as a
+ fallback
+
+---
+ client/SDL/SDL3/soleil_shortcuts_mac.mm | 196 ++++++++++++++++++------
+ 1 file changed, 152 insertions(+), 44 deletions(-)
+
+diff --git a/client/SDL/SDL3/soleil_shortcuts_mac.mm b/client/SDL/SDL3/soleil_shortcuts_mac.mm
+index 308bb144f01e..bf7314673196 100644
+--- a/client/SDL/SDL3/soleil_shortcuts_mac.mm
++++ b/client/SDL/SDL3/soleil_shortcuts_mac.mm
+@@ -10,8 +10,10 @@
+ #include <array>
+ #include <bitset>
+ #include <cstdlib>
++#include <optional>
+ #include <string_view>
+ #include <tuple>
++#include <utility>
+ #include <unistd.h>
+ 
+ #include "soleil_shortcut_keys.hpp"
+@@ -103,12 +105,23 @@ bool shortcutPermission()
+ 		explicit State(SdlContext& context, Mode mode) : session(context), mode(mode), groups(configuredGroups())
+ 		{
+ 			const bool authorized = shortcutPermission();
++			if (authorized && groups)
++			{
++				installTap();
++				if (groups & AppMenu)
++					installLocalMonitor();
++			}
+ 			if (eventsEnabled())
+-				emit(authorized ? "\"type\":\"system-shortcuts\",\"authorized\":true"
+-				                : "\"type\":\"system-shortcuts\",\"authorized\":false");
+-			if (!authorized || !groups)
+-				return;
++			{
++				const bool active = tap && source && CGEventTapIsEnabled(tap);
++				emit(std::string("\"type\":\"system-shortcuts\",\"authorized\":") +
++				     (authorized ? "true" : "false") + ",\"tapActive\":" + (active ? "true" : "false") +
++				     ",\"localAppMenuActive\":" + (localMonitor ? "true" : "false"));
++			}
++		}
+ 
++		void installTap()
++		{
+ 			CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
+ 			                   CGEventMaskBit(kCGEventFlagsChanged);
+ 			if (groups & Media)
+@@ -127,6 +140,11 @@ explicit State(SdlContext& context, Mode mode) : session(context), mode(mode), g
+ 
+ 		~State()
+ 		{
++			if (localMonitor)
++			{
++				[NSEvent removeMonitor:localMonitor];
++				SDL_RemoveEventWatch(rememberSDLKey, this);
++			}
+ 			if (tap)
+ 				CGEventTapEnable(tap, false);
+ 			if (source)
+@@ -142,6 +160,41 @@ explicit State(SdlContext& context, Mode mode) : session(context), mode(mode), g
+ 			release();
+ 		}
+ 
++		void installLocalMonitor()
++		{
++			if (!SDL_AddEventWatch(rememberSDLKey, this))
++				return;
++			auto* state = this;
++			localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:
++			                            (NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged)
++			                                                     handler:^NSEvent*(NSEvent* event)
++			{
++				return state->interceptLocal(event) ? nil : event;
++			}];
++			if (!localMonitor)
++				SDL_RemoveEventWatch(rememberSDLKey, this);
++		}
++
++		static bool SDLCALL rememberSDLKey(void* pointer, SDL_Event* event)
++		{
++			if (!SDL_IsMainThread() || (event->type != SDL_EVENT_KEY_DOWN && event->type != SDL_EVENT_KEY_UP))
++				return true;
++			auto& state = *static_cast<State*>(pointer);
++			state.latestSDLKey.reset();
++			const auto raw = event->key.raw;
++			if (systemShortcutKey(raw, kCGEventFlagMaskCommand, AppMenu))
++				state.latestSDLKey = event->key;
++			return true;
++		}
++
++		static bool SDLCALL removeDuplicateSDLKey(void* pointer, SDL_Event* event)
++		{
++			const auto& captured = *static_cast<const SDL_KeyboardEvent*>(pointer);
++			return event->type != captured.type || event->key.timestamp != captured.timestamp ||
++			       event->key.windowID != captured.windowID || event->key.which != captured.which ||
++			       event->key.raw != captured.raw || event->key.scancode != captured.scancode;
++		}
++
+ 		[[nodiscard]] SDL_WindowID focusedWindow() const
+ 		{
+ 			if (!session.isConnected() || !freerdp_is_active_state(session.context()) ||
+@@ -178,12 +231,8 @@ static CGEventRef receive(CGEventTapProxy, CGEventType type, CGEventRef event, v
+ 
+ 		bool intercept(CGEventType type, CGEventRef event)
+ 		{
+-			const auto id = focusedWindow();
+-			if (id != window)
+-				reset();
+-			if (!id)
++			if (!updateFocus())
+ 				return false;
+-			window = id;
+ 
+ 			const auto target = CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID);
+ 			if (target > 0 && target != getpid())
+@@ -191,17 +240,7 @@ bool intercept(CGEventType type, CGEventRef event)
+ 			const auto flags = CGEventGetFlags(event);
+ 			if (type == kCGEventFlagsChanged)
+ 			{
+-				const unsigned stillDown = activeModifiers(flags);
+-				const unsigned released = scheduledModifiers & ~stillDown;
+-				for (size_t index = 0; index < std::size(modifiers); ++index)
+-				{
+-					if ((released & (1u << index)) && !enqueue({ modifiers[index].scan, 0, false }))
+-					{
+-						reset();
+-						break;
+-					}
+-				}
+-				scheduledModifiers &= stillDown;
++				releaseModifiers(flags);
+ 				return false;
+ 			}
+ 
+@@ -210,30 +249,7 @@ bool intercept(CGEventType type, CGEventRef event)
+ 				const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+ 				if (code < 0 || static_cast<size_t>(code) >= keys.size())
+ 					return false;
+-				const auto index = static_cast<size_t>(code);
+-				const bool down = type == kCGEventKeyDown;
+-				if (down && keys[index] &&
+-				    systemShortcutKey(static_cast<CGKeyCode>(code), flags, groups) != keys[index])
+-				{
+-					if (!enqueue({ keys[index], 0, false }))
+-						reset();
+-					keys[index] = 0;
+-					return false;
+-				}
+-				// An already captured key still needs its matching release after a modifier lifts.
+-				const auto scan = keys[index] ? keys[index]
+-				                             : (down ? systemShortcutKey(static_cast<CGKeyCode>(code), flags, groups) : 0);
+-				if (!scan)
+-					return false;
+-				const auto mods = down && !keys[index] ? activeModifiers(flags) : 0;
+-				if (!enqueue({ scan, mods, down }))
+-				{
+-					reset();
+-					return false;
+-				}
+-				keys[index] = down ? scan : 0;
+-				scheduledModifiers |= mods;
+-				return true;
++				return interceptKey(static_cast<CGKeyCode>(code), flags, type == kCGEventKeyDown, groups);
+ 			}
+ 
+ 			if (type != static_cast<CGEventType>(NSEventTypeSystemDefined) || !(groups & Media))
+@@ -262,6 +278,96 @@ bool intercept(CGEventType type, CGEventRef event)
+ 			return true;
+ 		}
+ 
++		bool interceptLocal(NSEvent* event)
++		{
++			auto duplicate = std::exchange(latestSDLKey, std::nullopt);
++			if (!updateFocus() || ([event window] && [event window] != [NSApp keyWindow]))
++				return false;
++			const CGEventRef cg = [event CGEvent];
++			const auto flags = cg ? CGEventGetFlags(cg) : static_cast<CGEventFlags>([event modifierFlags]);
++			if ([event type] == NSEventTypeFlagsChanged)
++			{
++				if (scheduledModifiers && !shortcutPermission())
++					reset();
++				else
++					releaseModifiers(flags);
++				return false;
++			}
++
++			const auto code = [event keyCode];
++			if (!systemShortcutKey(code, kCGEventFlagMaskCommand, AppMenu))
++				return false;
++			if (!shortcutPermission())
++			{
++				reset();
++				return false;
++			}
++			const bool down = [event type] == NSEventTypeKeyDown;
++			if (!interceptKey(code, flags, down, AppMenu))
++				return false;
++
++			// SDL's Cocoa backend can queue the corresponding key before AppKit runs its monitor.
++			// Retire only the watched copy matching this native event and the active session window.
++			if (duplicate && duplicate->windowID == window && duplicate->raw == code &&
++			    duplicate->type == (down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP))
++			{
++				SDL_FilterEvents(removeDuplicateSDLKey, &*duplicate);
++			}
++			return true;
++		}
++
++		bool updateFocus()
++		{
++			const auto id = focusedWindow();
++			if (id != window)
++				reset();
++			window = id;
++			return id != 0;
++		}
++
++		void releaseModifiers(CGEventFlags flags)
++		{
++			const unsigned stillDown = activeModifiers(flags);
++			const unsigned released = scheduledModifiers & ~stillDown;
++			for (size_t index = 0; index < std::size(modifiers); ++index)
++			{
++				if ((released & (1u << index)) && !enqueue({ modifiers[index].scan, 0, false }))
++				{
++					reset();
++					return;
++				}
++			}
++			scheduledModifiers &= stillDown;
++		}
++
++		bool interceptKey(CGKeyCode code, CGEventFlags flags, bool down, unsigned enabledGroups)
++		{
++			const auto index = static_cast<size_t>(code);
++			if (index >= keys.size())
++				return false;
++			const auto matching = systemShortcutKey(code, flags, enabledGroups);
++			if (down && keys[index] && matching != keys[index])
++			{
++				if (!enqueue({ keys[index], 0, false }))
++					reset();
++				keys[index] = 0;
++				return false;
++			}
++			// A captured key can arrive on either input path for its matching release.
++			const auto scan = keys[index] ? keys[index] : (down ? matching : 0);
++			if (!scan)
++				return false;
++			const auto mods = down && !keys[index] ? activeModifiers(flags) : 0;
++			if (!enqueue({ scan, mods, down }))
++			{
++				reset();
++				return false;
++			}
++			keys[index] = down ? scan : 0;
++			scheduledModifiers |= mods;
++			return true;
++		}
++
+ 		bool notify()
+ 		{
+ 			if (notified)
+@@ -341,6 +447,8 @@ void dispatch()
+ 		const unsigned groups;
+ 		CFMachPortRef tap = nullptr;
+ 		CFRunLoopSourceRef source = nullptr;
++		id localMonitor = nil;
++		std::optional<SDL_KeyboardEvent> latestSDLKey;
+ 		SDL_WindowID window = 0;
+ 		bool notified = false;
+ 		bool pendingRelease = false;

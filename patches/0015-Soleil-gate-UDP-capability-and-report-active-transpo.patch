@@ -1,0 +1,106 @@
+From 2e9c0b14c28936824897189ffabb10225a197ffe Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:55:06 +0800
+Subject: [PATCH 015/100] Soleil: gate UDP capability and report active
+ transport
+
+---
+ client/SDL/SDL3/soleil_stats.cpp | 12 +++++++++++-
+ libfreerdp/core/gcc.c            |  2 ++
+ libfreerdp/core/settings.c       | 10 +++++++---
+ 3 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/client/SDL/SDL3/soleil_stats.cpp b/client/SDL/SDL3/soleil_stats.cpp
+index dce685fa3fae..a88b764a42a5 100644
+--- a/client/SDL/SDL3/soleil_stats.cpp
++++ b/client/SDL/SDL3/soleil_stats.cpp
+@@ -23,9 +23,11 @@
+ 
+ #include <freerdp/freerdp.h>
+ #include <freerdp/channels/audin.h>
++#include <freerdp/channels/drdynvc.h>
+ #include <freerdp/channels/rdpecam.h>
+ #include <freerdp/channels/rdpgfx.h>
+ #include <freerdp/channels/rdpsnd.h>
++#include <freerdp/multitransport.h>
+ #include <winpr/sysinfo.h>
+ 
+ #if defined(__APPLE__)
+@@ -310,6 +312,8 @@ namespace
+ 		std::atomic<bool> sawDecoded{ false };
+ 		std::atomic<bool> sawPresented{ false };
+ 		std::atomic<bool> isConnected{ false };
++		// Set before measurement starts and owned by the SDL session through stop().
++		rdpContext* context = nullptr;
+ 		std::atomic<int> hardwareDecode{ -1 };
+ 		Durations decodeTimes;
+ 		Durations presentTimes;
+@@ -435,6 +439,12 @@ namespace
+ 				emitCounters(out);
+ 				emitTcp(out);
+ 				emitWindow(out);
++				if (context && isConnected.load(std::memory_order_relaxed))
++				{
++					const bool udp = freerdp_multitransport_get_tunnel_state(context, TUNNELTYPE_UDPFECR) ==
++					                 FREERDP_MULTITRANSPORT_TUNNEL_READY;
++					out << ",\"transport\":\"" << (udp ? "udp" : "tcp") << "\"";
++				}
+ 				const auto size = resolution.load(std::memory_order_relaxed);
+ 				if (size && size != _lastSize)
+ 				{
+@@ -586,7 +596,7 @@ void startStats(rdpContext* context)
+ 		return;
+ 	context->metricsObserver = &observer;
+ 	// Keep session time stable when a control command enables sampling later.
+-	static_cast<void>(stats());
++	stats().context = context;
+ 	const auto* value = std::getenv("SOLEIL_STATS_INTERVAL_MS");
+ 	if (!value || !*value)
+ 		return;
+diff --git a/libfreerdp/core/gcc.c b/libfreerdp/core/gcc.c
+index c400c057b36e..c14a3bd708a7 100644
+--- a/libfreerdp/core/gcc.c
++++ b/libfreerdp/core/gcc.c
+@@ -2477,6 +2477,8 @@ BOOL gcc_write_client_multitransport_channel_data(wStream* s, const rdpMcs* mcs)
+ 
+ 	WINPR_ASSERT(s);
+ 	WINPR_ASSERT(settings);
++	if (!settings->SupportMultitransport || settings->MultitransportFlags == 0)
++		return TRUE;
+ 	if (!gcc_write_user_data_header(s, CS_MULTITRANSPORT, 8))
+ 		return FALSE;
+ 	Stream_Write_UINT32(s, settings->MultitransportFlags); /* flags */
+diff --git a/libfreerdp/core/settings.c b/libfreerdp/core/settings.c
+index 2a07eac6e81b..f166e0d7efb3 100644
+--- a/libfreerdp/core/settings.c
++++ b/libfreerdp/core/settings.c
+@@ -26,6 +26,7 @@
+ #include <freerdp/crypto/certificate.h>
+ 
+ #include <ctype.h>
++#include <stdlib.h>
+ 
+ #include <winpr/crt.h>
+ #include <winpr/file.h>
+@@ -1122,15 +1123,18 @@ rdpSettings* freerdp_settings_new(DWORD flags)
+ 	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, nullptr, 0))
+ 		goto out_fail;
+ 
++	// Soleil opts into UDP explicitly. Keep upstream defaults for other hosts of FreeRDP.
++	const char* soleil_protocol = getenv("SOLEIL_EVENT_PROTOCOL");
++	const BOOL default_multitransport = !soleil_protocol || strcmp(soleil_protocol, "1") != 0;
+ 	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
+-	                                 TRANSPORT_TYPE_UDP_FECR))
++	                                 default_multitransport ? TRANSPORT_TYPE_UDP_FECR : 0))
+ 		goto out_fail;
+ 	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP only when
+ 	 * SupportMultitransportUdp is set (/multitransport:udp) and otherwise declines the server's
+ 	 * Initiate Multitransport Requests, as a client built without UDP does. */
+-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
++	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, default_multitransport))
+ 		goto out_fail;
+-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE))
++	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, default_multitransport))
+ 		goto out_fail;
+ 
+ 	if (!settings_init_computer_name(settings))

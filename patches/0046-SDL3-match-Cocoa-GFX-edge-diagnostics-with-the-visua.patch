@@ -1,0 +1,263 @@
+From 2b5519c5e7becd8d97d4c6b5c8506be6f31b5ea9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:47:20 +0800
+Subject: [PATCH 046/100] SDL3: match Cocoa GFX edge diagnostics with the
+ visual check
+
+(cherry picked from commit 26ca0a40470cbcbe87093a7ee0e23ec77481b721)
+---
+ client/SDL/SDL3/sdl_rail_gfx.hpp              | 49 ++++++++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp           | 66 ++++++++-----------
+ client/SDL/SDL3/sdl_rail_window.hpp           |  1 +
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  | 42 ++++++++++++
+ 4 files changed, 118 insertions(+), 40 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_gfx.hpp
+
+diff --git a/client/SDL/SDL3/sdl_rail_gfx.hpp b/client/SDL/SDL3/sdl_rail_gfx.hpp
+new file mode 100644
+index 000000000000..ff30f2fc7aa0
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_gfx.hpp
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++
++/* Compare each line to a line inside the frame, as in the Cocoa visual check. */
++[[nodiscard]] inline int railGfxEdgeBand(const uint8_t* pixels, int pitch, int w, int h,
++                                        bool horizontal, bool reverse)
++{
++	const int depth = horizontal ? w : h;
++	const int length = horizontal ? h : w;
++	const int start = reverse ? 14 : 12;
++	const int end = reverse ? depth - depth / 2 + 1 : depth / 2;
++	const int center = horizontal ? 8 : 6;
++	const auto pixelAt = [&](int offset, int along)
++	{
++		const int pos = reverse ? depth - offset : offset;
++		const int x = horizontal ? pos : along;
++		const int y = horizontal ? along : pos;
++		return pixels + static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * 4;
++	};
++	constexpr int step = 6;
++	for (int offset = start; offset < end; offset += step)
++	{
++		int changed = 0;
++		int total = 0;
++		for (int along = length / center; along < (center - 1) * length / center; along += step)
++		{
++			const auto* reference = pixelAt(start, along);
++			const auto* pixel = pixelAt(offset, along);
++			const int diff = std::max({ std::abs(pixel[0] - reference[0]),
++			                            std::abs(pixel[1] - reference[1]),
++			                            std::abs(pixel[2] - reference[2]) });
++			changed += diff >= 4;
++			++total;
++		}
++		if (changed * 3 > total)
++			return offset;
++	}
++	return -1;
++}
++
++[[nodiscard]] inline bool railGfxDiagnosticFrame(unsigned int frame)
++{
++	return (frame >= 1 && frame <= 4) || frame == 8 || frame == 16 || frame == 32 || frame == 64;
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 393c39db6632..d1a5a182a583 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -25,6 +25,7 @@
+ #include <freerdp/log.h>
+ #include <freerdp/window.h>
+ 
++#include "sdl_rail_gfx.hpp"
+ #include "sdl_rail_platform.hpp"
+ #include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_rail_window.hpp"
+@@ -85,34 +86,9 @@ static bool regionIsBlank(const uint8_t* base, uint32_t stride, const SDL_Rect&
+ 	return true;
+ }
+ 
+-/* Count flat side bands across the middle of the decoded image. Report lengths only. */
+-static int flatGfxEdge(const uint8_t* pixels, int pitch, int w, int h, bool horizontal,
+-                       bool reverse)
+-{
+-	const int depth = horizontal ? w : h;
+-	const int length = horizontal ? h : w;
+-	const auto rgb = [&](int offset, int along)
+-	{
+-		const int pos = reverse ? depth - 1 - offset : offset;
+-		const int x = horizontal ? pos : along;
+-		const int y = horizontal ? along : pos;
+-		const auto* row = reinterpret_cast<const uint32_t*>(pixels + static_cast<size_t>(y) * pitch);
+-		return row[x] & UINT32_C(0x00FFFFFF);
+-	};
+-	const uint32_t reference = rgb(0, length / 2);
+-	for (int offset = 0; offset < depth; ++offset)
+-	{
+-		if (rgb(offset, length / 2) != reference)
+-			return offset;
+-		for (int along = length / 8; along < length - length / 8; along += 8)
+-			if (rgb(offset, along) != reference)
+-				return offset;
+-	}
+-	return depth;
+-}
+-
+ static void logGfxPresentation(uint64_t id, uint32_t surfaceId, SDL_Renderer* renderer,
+-                               SDL_Surface* image, SDL_Point destination, SDL_Point backing)
++                               SDL_Surface* image, SDL_Point destination, SDL_Point backing,
++                               unsigned int frame)
+ {
+ 	const auto* pixels = static_cast<const uint8_t*>(image->pixels);
+ 	unsigned int transparent = 0;
+@@ -120,11 +96,10 @@ static void logGfxPresentation(uint64_t id, uint32_t surfaceId, SDL_Renderer* re
+ 	unsigned int opaque = 0;
+ 	for (int y = 0; y < image->h; y += 8)
+ 	{
+-		const auto* row =
+-		    reinterpret_cast<const uint32_t*>(pixels + static_cast<size_t>(y) * image->pitch);
++		const auto* row = pixels + static_cast<size_t>(y) * image->pitch;
+ 		for (int x = 0; x < image->w; x += 8)
+ 		{
+-			const auto alpha = row[x] >> 24;
++			const auto alpha = row[static_cast<size_t>(x) * 4 + 3];
+ 			if (alpha == 0)
+ 				++transparent;
+ 			else if (alpha == 255)
+@@ -144,20 +119,20 @@ static void logGfxPresentation(uint64_t id, uint32_t surfaceId, SDL_Renderer* re
+ 	(void)SDL_RenderCoordinatesFromWindow(renderer, 0, 0, &inputOrigin.x, &inputOrigin.y);
+ 	(void)SDL_RenderCoordinatesFromWindow(renderer, 16, 16, &inputSample.x, &inputSample.y);
+ 	WLog_DBG(TAG,
+-	         "GFX present id=0x%08" PRIx64 " surface=%" PRIu32 " source=%dx%d dst=%d,%d"
++	         "GFX present id=0x%08" PRIx64 " surface=%" PRIu32 " frame=%u source=%dx%d dst=%d,%d"
+ 	         " backing=%dx%d output=%dx%d viewport=%d,%d %dx%d scale=%.2f,%.2f"
+-	         " inputOrigin=%.2f,%.2f inputStep=%.2f,%.2f flat=%d,%d,%d,%d alpha=%u,%u,%u"
++	         " inputOrigin=%.2f,%.2f inputStep=%.2f,%.2f band=%d,%d,%d,%d alpha=%u,%u,%u"
+ 	         " format=0x%08" PRIx32,
+-	         id, surfaceId, image->w, image->h, destination.x, destination.y, backing.x, backing.y,
++	         id, surfaceId, frame, image->w, image->h, destination.x, destination.y, backing.x, backing.y,
+ 	         output.x, output.y, viewport.x, viewport.y, viewport.w, viewport.h,
+ 	         static_cast<double>(scale.x), static_cast<double>(scale.y),
+ 	         static_cast<double>(inputOrigin.x), static_cast<double>(inputOrigin.y),
+ 	         static_cast<double>(inputSample.x - inputOrigin.x),
+ 	         static_cast<double>(inputSample.y - inputOrigin.y),
+-	         flatGfxEdge(pixels, image->pitch, image->w, image->h, true, false),
+-	         flatGfxEdge(pixels, image->pitch, image->w, image->h, false, false),
+-	         flatGfxEdge(pixels, image->pitch, image->w, image->h, true, true),
+-	         flatGfxEdge(pixels, image->pitch, image->w, image->h, false, true), transparent,
++	         railGfxEdgeBand(pixels, image->pitch, image->w, image->h, true, false),
++	         railGfxEdgeBand(pixels, image->pitch, image->w, image->h, false, false),
++	         railGfxEdgeBand(pixels, image->pitch, image->w, image->h, true, true),
++	         railGfxEdgeBand(pixels, image->pitch, image->w, image->h, false, true), transparent,
+ 	         translucent, opaque, static_cast<uint32_t>(image->format));
+ }
+ 
+@@ -1326,6 +1301,8 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 		if (!_hasGfx && regionIsBlank(src, stride, bounds))
+ 			return;
+ 		_gfxBuffer.assign(src, src + bytes);
++		if (mappingChanged)
++			_gfxDiagnosticFrame = 0;
+ 		_gfxDamage.assign(1, SDL_Rect{ 0, 0, static_cast<int>(width), static_cast<int>(height) });
+ 		_needsFullBlit = true;
+ 		/* Blend real alpha, force opaque otherwise. */
+@@ -1682,9 +1659,18 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		/* Render accumulated damage or re-blit full surface on bare resize. */
+ 		const SDL_Rect full = { 0, 0, gw, gh };
+ 		const SDL_Point dst = blitOffset();
+-		if (serverResize && railPlatformCaps().kind == RailPlatformKind::Cocoa &&
+-		    !_isPopup && !_layered && WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
+-			logGfxPresentation(_id, _surfaceId, _win->renderer(), s, dst, { ww, wh });
++		if (railPlatformCaps().kind == RailPlatformKind::Cocoa && !_isPopup && !_layered &&
++		    WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
++		{
++			if (winResized || gfxResized)
++				_gfxDiagnosticFrame = 0;
++			if (_gfxDiagnosticFrame < 64 && (!_gfxDamage.empty() || winResized || gfxResized) &&
++			    railGfxDiagnosticFrame(++_gfxDiagnosticFrame))
++			{
++				logGfxPresentation(_id, _surfaceId, _win->renderer(), s, dst, { ww, wh },
++				                   _gfxDiagnosticFrame);
++			}
++		}
+ 		const bool maxed = effectivelyMaximized();
+ 		if (_layered && !_visRects.empty() && !maxed)
+ 		{
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 1db0cf4fe71b..6775c1aa10c9 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -385,6 +385,7 @@ class SdlRailWindow
+ 	std::vector<uint8_t> _gfxBuffer; /* owned deep-copy of the gdi surface (avoids UAF) */
+ 	uint32_t _gfxStride = 0;
+ 	uint32_t _surfaceId = 0;
++	unsigned int _gfxDiagnosticFrame = 0;
+ 	uint32_t _gfxW = 0;
+ 	uint32_t _gfxH = 0;
+ 	bool _hasGfx = false;
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index 196594d61181..f76f582321f7 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -1,6 +1,8 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
++#include "../sdl_rail_gfx.hpp"
+ #include "../sdl_rail_platform_geometry.hpp"
+ 
++#include <array>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <limits>
+@@ -133,5 +135,45 @@ int main()
+ 	expect(
+ 	    "out-of-range server coordinates cannot be interpreted as a trim",
+ 	    !railTrackedDragObservedMargins(moved, { std::numeric_limits<int>::min(), 525, 922, 810 }));
++
++	constexpr int w = 128;
++	constexpr int h = 128;
++	constexpr int pitch = (w + 4) * 4;
++	std::array<uint8_t, pitch * h> pixels{};
++	pixels.fill(0x7f);
++	for (int y = 0; y < h; ++y)
++	{
++		for (int x = 0; x < w; ++x)
++		{
++			auto* pixel = pixels.data() + y * pitch + x * 4;
++			const bool band = x < 35 || y >= h - 23;
++			pixel[0] = band ? static_cast<uint8_t>((x + y) % 4)
++			                : static_cast<uint8_t>(80 + ((x + y) % 64));
++			pixel[1] = 0;
++			pixel[2] = 0;
++			pixel[3] = ((x + y) % 2 == 0) ? 255 : 0;
++		}
++	}
++	pixels[28 * pitch + 18 * 4] = 0xff; /* isolated decoded artifact on one sampled line */
++	expect("left band tolerates small RGB variation and isolated artifacts",
++	       railGfxEdgeBand(pixels.data(), pitch, w, h, true, false) == 36);
++	expect("bottom band ignores alpha, row padding and small RGB variation",
++	       railGfxEdgeBand(pixels.data(), pitch, w, h, false, true) == 26);
++	expect("drawn content differs from the first top reference by the next sample",
++	       railGfxEdgeBand(pixels.data(), pitch, w, h, false, false) == 18);
++	expect("drawn content differs from the first right reference by the next sample",
++	       railGfxEdgeBand(pixels.data(), pitch, w, h, true, true) == 20);
++	pixels.fill(0);
++	expect("uniform surfaces have no detected band boundary",
++	       railGfxEdgeBand(pixels.data(), pitch, w, h, true, false) == -1);
++	expect("small surfaces with no interior sample have no detected boundary",
++	       railGfxEdgeBand(pixels.data(), pitch, 10, 10, false, true) == -1);
++	for (unsigned int frame = 0; frame <= 128; ++frame)
++	{
++		constexpr std::array<unsigned int, 8> samples{ 1, 2, 3, 4, 8, 16, 32, 64 };
++		expect("diagnostics sample only initial and selected follow-up frames",
++		       railGfxDiagnosticFrame(frame) ==
++		           (std::find(samples.begin(), samples.end(), frame) != samples.end()));
++	}
+ 	return EXIT_SUCCESS;
+ }

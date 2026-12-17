@@ -1,0 +1,155 @@
+From 1d0c606f53d8b44f6a524e6f2e62f07a2fa957a2 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:34:39 +0800
+Subject: [PATCH 030/100] Revalidate RemoteApp group membership when activating
+ a window
+
+---
+ client/SDL/SDL3/sdl_rail.cpp        | 30 ++++++++++++++++++++++++++---
+ client/SDL/SDL3/sdl_rail.hpp        |  4 +++-
+ client/SDL/SDL3/soleil_control.cpp  |  3 ++-
+ client/SDL/SDL3/soleil_dock_mac.hpp |  2 ++
+ client/SDL/SDL3/soleil_dock_mac.mm  | 13 +++++++++++++
+ 5 files changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 9223afcc4a64..0a97ac06f56f 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -644,7 +644,8 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	if (_dockActivation.id)
+ 	{
+ 		const auto activation = std::exchange(_dockActivation, DockActivation{});
+-		if (auto* window = getWindow(activation.id); window && window->visible() && window->activatable())
++		if (auto* window = getWindow(activation.id); window && window->visible() && window->activatable() &&
++		                                                 dockGroupMatches(*window, activation.group))
+ 			(void)soleil::dock::activate(window->window(), activation.pid, activation.deadlineNS);
+ 	}
+ #endif
+@@ -1315,7 +1316,30 @@ bool SdlRail::dockManaged(rdpContext* context, bool managed)
+ 	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+ 
+-bool SdlRail::dockActivate(rdpContext* context, uint32_t id, int32_t pid, uint64_t deadlineNS)
++bool SdlRail::dockGroupMatches(const SdlRailWindow& window, const std::string& group)
++{
++	if (group.empty())
++		return true; /* exact-window command */
++	const auto* root = &window;
++	for (size_t depth = 0; root && root->owner() != 0; ++depth)
++	{
++		if (depth == _windows.size())
++			return group == "device"; /* owner cycle */
++		root = getWindow(root->owner());
++	}
++	if (root)
++	{
++		const auto appID = root->appId();
++		if (!appID.empty())
++			return group == "app:" + soleil::dock::normalizedGroupIdentity(appID);
++		if (!root->imageName().empty())
++			return group == "image:" + soleil::dock::normalizedGroupIdentity(root->imageName());
++	}
++	return group == "device";
++}
++
++bool SdlRail::dockActivate(rdpContext* context, uint32_t id, int32_t pid, uint64_t deadlineNS,
++                           const char* group)
+ {
+ 	auto* rail = get(context);
+ 	if (!rail)
+@@ -1325,7 +1349,7 @@ bool SdlRail::dockActivate(rdpContext* context, uint32_t id, int32_t pid, uint64
+ 	if (!rail->_rail || !window || !window->visible() || !window->activatable() ||
+ 	    (rail->_dockActivation.id && deadlineNS < rail->_dockActivation.deadlineNS))
+ 		return false;
+-	rail->_dockActivation = { id, pid, deadlineNS };
++	rail->_dockActivation = { id, pid, deadlineNS, group ? group : "" };
+ 	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 8f21e6f41798..79985f052b5a 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -69,7 +69,7 @@ class SdlRail
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	[[nodiscard]] static bool dockManaged(rdpContext* context, bool managed);
+ 	[[nodiscard]] static bool dockActivate(rdpContext* context, uint32_t id, int32_t pid,
+-	                                       uint64_t deadlineNS);
++	                                       uint64_t deadlineNS, const char* group);
+ #endif
+ 
+ 	[[nodiscard]] bool enabled() const
+@@ -202,6 +202,7 @@ class SdlRail
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	static UINT server_app_id_extended(RailClientContext* context, const RAIL_GET_APPID_RESP_EX* response);
+ 	void publishDockWindows();
++	[[nodiscard]] bool dockGroupMatches(const SdlRailWindow& window, const std::string& group);
+ 	void closeDockWindow(uint64_t id);
+ 	struct DockWindowEvent
+ 	{
+@@ -219,6 +220,7 @@ class SdlRail
+ 		uint32_t id = 0;
+ 		int32_t pid = 0;
+ 		uint64_t deadlineNS = 0;
++		std::string group;
+ 	};
+ 	DockActivation _dockActivation;
+ 
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 8e8b6289b54e..917756f3e44d 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -386,7 +386,8 @@ namespace soleil
+ 			    (name == "rail-activate-app" && (groupLength == 0 || groupLength > 1030)))
+ 				error = "invalid-argument";
+ 			else if (!SdlRail::dockActivate(context, static_cast<uint32_t>(window),
+-			                                static_cast<int32_t>(pid), static_cast<uint64_t>(deadline)))
++			                                static_cast<int32_t>(pid), static_cast<uint64_t>(deadline),
++			                                name == "rail-activate-app" ? json_string_value(group) : nullptr))
+ 				error = "operation-failed";
+ 		}
+ 		else if (name == "crop-windows")
+diff --git a/client/SDL/SDL3/soleil_dock_mac.hpp b/client/SDL/SDL3/soleil_dock_mac.hpp
+index 4809c16d9ad8..ebaab368acbf 100644
+--- a/client/SDL/SDL3/soleil_dock_mac.hpp
++++ b/client/SDL/SDL3/soleil_dock_mac.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <string>
+ 
+ struct SDL_Window;
+ 
+@@ -8,5 +9,6 @@ namespace soleil::dock
+ {
+ void setManaged(bool managed);
+ bool isManaged();
++std::string normalizedGroupIdentity(const std::string& value);
+ bool activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS);
+ }
+diff --git a/client/SDL/SDL3/soleil_dock_mac.mm b/client/SDL/SDL3/soleil_dock_mac.mm
+index bccdc3542106..8e066d0b3875 100644
+--- a/client/SDL/SDL3/soleil_dock_mac.mm
++++ b/client/SDL/SDL3/soleil_dock_mac.mm
+@@ -6,6 +6,19 @@
+ 
+ namespace soleil::dock
+ {
++	std::string normalizedGroupIdentity(const std::string& value)
++	{
++		NSString* identity = [[NSString alloc] initWithBytes:value.data()
++		                                             length:value.size()
++		                                           encoding:NSUTF8StringEncoding];
++		NSMutableCharacterSet* trim = [NSCharacterSet.whitespaceCharacterSet mutableCopy];
++		[trim addCharactersInString:@"\""];
++		identity = [[identity stringByTrimmingCharactersInSet:trim]
++		    stringByReplacingOccurrencesOfString:@"/" withString:@"\\"];
++		const char* utf8 = identity.lowercaseString.UTF8String;
++		return utf8 ? utf8 : "";
++	}
++
+ 	bool isManaged()
+ 	{
+ 		return NSApp.activationPolicy == NSApplicationActivationPolicyAccessory;

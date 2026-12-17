@@ -1,0 +1,1262 @@
+From 99f16366eccf042686da577b8c0278bcb4f398cb Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:22:49 +0800
+Subject: [PATCH 019/100] SDL3: RemoteApp windows on macOS
+
+- Retina: RAIL geometry is server pixels while SDL places windows in
+  points. RAIL windows are high pixel density and every position or size
+  goes through railToLocal/railToServer (railScale = pixel density).
+- Clicks on fully transparent pixels (drop shadows) reach the window
+  below, as on Windows (soleil_rail_clickthrough_mac).
+- Notched displays: the session is the area below the menu bar, so RAIL
+  windows are shifted down (soleil::railSessionTopInset), and the work
+  area sent is clipped to the primary monitor. Windows ignored the old
+  one and maximized windows under the Dock; Mac full screen cut off the
+  bottom of the window.
+- A reconnect no longer opens the start program again when one of its
+  windows came back (RAIL app id: executable name, or the AUMID after
+  shell:AppsFolder\); that window is activated instead. Only the exec
+  of the start command waits for the app ids (at most 1.5 s).
+- A window shows only the GFX surface mapped to it last. After a restore
+  Windows maps the earlier surface back without redrawing it and leaves
+  the maximized one mapped too, whose frame came back.
+---
+ client/SDL/SDL3/CMakeLists.txt                |   5 +
+ client/SDL/SDL3/sdl_channels.cpp              |   3 +
+ client/SDL/SDL3/sdl_rail.cpp                  | 296 +++++++++++++++---
+ client/SDL/SDL3/sdl_rail.hpp                  |  22 ++
+ client/SDL/SDL3/sdl_rail_platform.cpp         |  46 +++
+ client/SDL/SDL3/sdl_rail_platform.hpp         |  13 +
+ client/SDL/SDL3/sdl_rail_window.cpp           |  95 +++++-
+ client/SDL/SDL3/sdl_rail_window.hpp           |   6 +
+ client/SDL/SDL3/sdl_window.cpp                |  10 +-
+ client/SDL/SDL3/sdl_window.hpp                |   6 +-
+ client/SDL/SDL3/soleil_rail.cpp               |  78 +++++
+ client/SDL/SDL3/soleil_rail.hpp               |  21 ++
+ .../SDL/SDL3/soleil_rail_clickthrough_mac.hpp |  21 ++
+ .../SDL/SDL3/soleil_rail_clickthrough_mac.mm  | 123 ++++++++
+ 14 files changed, 685 insertions(+), 60 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_rail.cpp
+ create mode 100644 client/SDL/SDL3/soleil_rail.hpp
+ create mode 100644 client/SDL/SDL3/soleil_rail_clickthrough_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_rail_clickthrough_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index e0870afc5c7f..ce118a890ee5 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -45,6 +45,8 @@ set(SRCS
+     sdl_channels.cpp
+     soleil_stats.hpp
+     soleil_stats.cpp
++    soleil_rail.hpp
++    soleil_rail.cpp
+     sdl_window.hpp
+     sdl_window.cpp
+     sdl_clip.hpp
+@@ -183,6 +185,9 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_SYSTEM_SHORTCUTS)
+   # The parent SDL project enables CXX. Select Apple's Objective-C++ dialect for this source alone.
+   set_source_files_properties(soleil_shortcuts_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_sources(${MODULE_NAME} PRIVATE soleil_rail_clickthrough_mac.mm soleil_rail_clickthrough_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_RAIL_CLICKTHROUGH)
++  set_source_files_properties(soleil_rail_clickthrough_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework ApplicationServices")
+ endif()
+ 
+diff --git a/client/SDL/SDL3/sdl_channels.cpp b/client/SDL/SDL3/sdl_channels.cpp
+index ac358dd3d915..554de8fe8227 100644
+--- a/client/SDL/SDL3/sdl_channels.cpp
++++ b/client/SDL/SDL3/sdl_channels.cpp
+@@ -71,7 +71,10 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
+ 		auto gfx = reinterpret_cast<RdpgfxClientContext*>(e->pInterface);
+ 		auto ctx = static_cast<rdpContext*>(context);
+ 		if (gfx && freerdp_settings_get_bool(ctx->settings, FreeRDP_RemoteApplicationMode))
++		{
+ 			gfx->UpdateWindowFromSurface = SdlRail::UpdateWindowFromSurface;
++			gfx->MapWindowForSurface = SdlRail::MapWindowForSurface;
++		}
+ 	}
+ 	else
+ 		freerdp_client_OnChannelConnectedEventHandler(context, e);
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 13e15b850133..8b87a3a72c9c 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -17,6 +17,7 @@
+  * limitations under the License.
+  */
+ #include <algorithm>
++#include <cstdio>
+ #include <string>
+ #include <tuple>
+ #include <utility>
+@@ -37,7 +38,11 @@
+ #include "sdl_context.hpp"
+ #include "sdl_rail_platform.hpp"
+ #include "sdl_types.hpp"
++#if defined(WITH_SOLEIL_RAIL_CLICKTHROUGH)
++#include "soleil_rail_clickthrough_mac.hpp"
++#endif
+ #include "sdl_utils.hpp"
++#include "soleil_rail.hpp"
+ 
+ #define TAG CLIENT_TAG("sdl.rail")
+ 
+@@ -206,8 +211,7 @@ void SdlRail::sendSystemCommand(SdlRailWindow* appWindow, uint16_t command)
+ void SdlRail::sendWorkArea(const SDL_Rect& local)
+ {
+ 	/* Convert local display coordinates to server coordinates (relative to primary monitor). */
+-	const SDL_Rect area = { local.x - _displayShift.x, local.y - _displayShift.y, local.w,
+-		                    local.h };
++	SDL_Rect area = { local.x - _displayShift.x, local.y - _displayShift.y, local.w, local.h };
+ 	if (!_rail || !_rail->ClientSystemParam || (area.w <= 0) || (area.h <= 0))
+ 		return;
+ 	if ((area.x < 0) || (area.y < 0))
+@@ -215,8 +219,19 @@ void SdlRail::sendWorkArea(const SDL_Rect& local)
+ 		WLog_WARN(TAG, "work area %d,%d is outside the primary monitor, not sent", area.x, area.y);
+ 		return;
+ 	}
++	/* Soleil: Windows ignores a work area that reaches past the monitor, and then maximizes
++	 * windows over the whole monitor (under the Dock). */
++	if ((_primarySize.x > 0) && (_primarySize.y > 0))
++	{
++		const SDL_Rect monitor = { 0, 0, _primarySize.x, _primarySize.y };
++		SDL_Rect inside{};
++		if (!SDL_GetRectIntersection(&area, &monitor, &inside))
++			return;
++		area = inside;
++	}
+ 	if (SDL_RectsEqual(&area, &_sentWorkArea))
+ 		return;
++	WLog_DBG(TAG, "work area %d,%d %dx%d", area.x, area.y, area.w, area.h);
+ 
+ 	RAIL_SYSPARAM_ORDER param = {};
+ 	/* ClientSystemParam dispatches on the params mask, not .param. */
+@@ -449,8 +464,8 @@ void SdlRail::updateCoordinates()
+ 	const auto* settings = _context->common()->context.settings;
+ 	_displayShift = { freerdp_settings_get_int32(settings, FreeRDP_MonitorLocalShiftX),
+ 		              freerdp_settings_get_int32(settings, FreeRDP_MonitorLocalShiftY) };
+-	_localShift = railPlatformCaps().supportsWindowPositions ? _displayShift : SDL_Point{ 0, 0 };
+ 	_inputOrigin = { 0, 0 };
++	_primarySize = { 0, 0 };
+ 	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
+ 	for (UINT32 x = 0; x < count; x++)
+ 	{
+@@ -460,7 +475,13 @@ void SdlRail::updateCoordinates()
+ 			continue;
+ 		_inputOrigin.x = std::min(_inputOrigin.x, mon->x);
+ 		_inputOrigin.y = std::min(_inputOrigin.y, mon->y);
++		if (mon->is_primary || (count == 1))
++			_primarySize = { mon->width, mon->height };
+ 	}
++	/* Soleil: the session sits below the menu bar on a notched Mac (other monitors keep the
++	 * primary's shift). */
++	_displayShift.y += soleil::railSessionTopInset(_primarySize.y);
++	_localShift = railPlatformCaps().supportsWindowPositions ? _displayShift : SDL_Point{ 0, 0 };
+ 	WLog_DBG(TAG, "coordinates: display shift %d,%d window shift %d,%d input origin %d,%d",
+ 	         _displayShift.x, _displayShift.y, _localShift.x, _localShift.y, _inputOrigin.x,
+ 	         _inputOrigin.y);
+@@ -521,8 +542,11 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	{
+ 		SDL_Rect usable{};
+ 		if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable))
+-			sendWorkArea(usable);
++			sendWorkArea(railToServer(usable));
+ 	}
++	/* Soleil: no window of the start program turned up in time; open it. */
++	if (_startPending && (SDL_GetTicks() >= _startDeadline) && takePendingStart(true))
++		std::ignore = executeStartProgram();
+ 
+ 	/* Windows whose SDL parent is going away (deleted by the server, or displaced by a same-id
+ 	 * recreate, see addWindow). Popups owned by that window die with it (the server deletes
+@@ -780,6 +804,13 @@ UINT SdlRail::updateWindowFromSurface(gdiGfxSurface* surface)
+ 		return CHANNEL_RC_OK;
+ 
+ 	std::unique_lock lock(_windowsLock);
++	/* Soleil: an older surface still mapped to the window holds an old frame. */
++	if (const auto it = _windowSurface.find(surface->windowId);
++	    (it != _windowSurface.end()) && (it->second != surface->surfaceId))
++	{
++		region16_clear(&surface->invalidRegion);
++		return CHANNEL_RC_OK;
++	}
+ 	auto appWindow = getWindow(surface->windowId);
+ 	if (!appWindow)
+ 	{
+@@ -821,6 +852,49 @@ UINT SdlRail::UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurfac
+ 	return sdl->getRailChannelContext().updateWindowFromSurface(surface);
+ }
+ 
++/* No pixel drawn yet: a surface the server just created. */
++static bool surfaceIsBlank(const gdiGfxSurface& surface)
++{
++	if (!surface.data)
++		return true;
++	const uint32_t w = std::min(surface.mappedWidth ? surface.mappedWidth : surface.width,
++	                            surface.width);
++	const uint32_t h = std::min(surface.mappedHeight ? surface.mappedHeight : surface.height,
++	                            surface.height);
++	for (uint32_t y = 0; y < h; y++)
++	{
++		const auto* row =
++		    reinterpret_cast<const uint32_t*>(surface.data + static_cast<size_t>(y) * surface.scanline);
++		if (std::any_of(row, row + w, [](uint32_t px) { return px != 0; }))
++			return false;
++	}
++	return true;
++}
++
++UINT SdlRail::MapWindowForSurface(RdpgfxClientContext* context, UINT16 surfaceId, UINT64 windowId)
++{
++	WINPR_ASSERT(context);
++	auto gdi = static_cast<rdpGdi*>(context->custom);
++	if (!gdi || !gdi->context)
++		return CHANNEL_RC_OK;
++	auto sdl = get_context(gdi->context);
++	if (!sdl)
++		return CHANNEL_RC_OK;
++	auto& rail = sdl->getRailChannelContext();
++	{
++		std::unique_lock lock(rail._windowsLock);
++		rail._windowSurface[windowId] = surfaceId;
++	}
++	/* A surface mapped again keeps its pixels and may get no new frame (a restore after a
++	 * maximize): show them now. A new surface is still empty; its first frame follows. */
++	auto* surface = context->GetSurfaceData
++	                    ? static_cast<gdiGfxSurface*>(context->GetSurfaceData(context, surfaceId))
++	                    : nullptr;
++	if (!surface || surfaceIsBlank(*surface))
++		return CHANNEL_RC_OK;
++	return rail.updateWindowFromSurface(surface);
++}
++
+ bool SdlRail::execute(rdpContext* context, const char* program, const char* arguments,
+                       const char* workingDir)
+ {
+@@ -835,6 +909,115 @@ bool SdlRail::execute(rdpContext* context, const char* program, const char* argu
+ 	return self->_rail->ClientExecute(self->_rail, &exec) == CHANNEL_RC_OK;
+ }
+ 
++/* How long a reconnect waits for the app ids of the windows it brought back. */
++static constexpr Uint32 kStartWaitMs = 1500;
++
++/* A window the user works in: shown, takes focus, not a menu or a tooltip. */
++static bool isProgramWindow(const SdlRailWindow& w)
++{
++	const SDL_Rect r = w.outerRect();
++	return !w.isDeleted() && w.visible() && w.activatable() && (r.w > 0) && (r.h > 0);
++}
++
++bool SdlRail::startProgram()
++{
++	bool reconnected = false;
++	{
++		std::unique_lock lock(_windowsLock);
++		reconnected = std::any_of(_windows.begin(), _windows.end(),
++		                          [](const auto& e) { return isProgramWindow(e.second); });
++	}
++	/* The session setup in client_rail_server_start_cmd goes out now; on a reconnect its exec
++	 * is held back. */
++	const auto execute = _rail->ClientExecute;
++	if (reconnected)
++		_rail->ClientExecute = [](RailClientContext*, const RAIL_EXEC_ORDER*) -> UINT
++		{ return CHANNEL_RC_OK; };
++	const UINT rc = client_rail_server_start_cmd(_rail);
++	_rail->ClientExecute = execute;
++	{
++		/* Its system parameters carry the whole desktop as the work area: send ours again. */
++		std::unique_lock lock(_windowsLock);
++		_sentWorkArea = {};
++	}
++	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++	if ((rc != CHANNEL_RC_OK) || !reconnected)
++		return rc == CHANNEL_RC_OK;
++
++	bool now = false;
++	{
++		std::unique_lock lock(_windowsLock);
++		_startPending = true;
++		_startDeadline = SDL_GetTicks() + kStartWaitMs;
++		now = takePendingStart(false);
++	}
++	if (now)
++		return executeStartProgram();
++	if (!sdl_push_update_after(kStartWaitMs + 1))
++		WLog_WARN(TAG, "SDL_AddTimer failed: %s", SDL_GetError());
++	return true;
++}
++
++bool SdlRail::takePendingStart(bool timedOut)
++{
++	if (!_startPending)
++		return false;
++	const auto* settings = _context->context()->settings;
++	const char* program = freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationProgram);
++	const char* args = freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationCmdLine);
++	bool unknown = false;
++	for (auto& [id, w] : _windows)
++	{
++		if (!isProgramWindow(w))
++			continue;
++		const std::string appId = w.appId();
++		if (appId.empty())
++		{
++			unknown = true;
++			continue;
++		}
++		if (!soleil::railAppIdMatches(appId, program, args))
++			continue;
++		_startPending = false;
++		/* The session works: programs opened later need no first exec result. */
++		_launchConfirmed = true;
++		WLog_INFO(TAG, "'%s' is already open in window 0x%08" PRIx64 ", not opened again",
++		          program ? program : "", id);
++		sendClientActivate(static_cast<uint32_t>(id), true);
++		return false;
++	}
++	if (unknown && !timedOut)
++		return false;
++	_startPending = false;
++	return true;
++}
++
++bool SdlRail::executeStartProgram()
++{
++	const auto* settings = _context->context()->settings;
++	const char* file = freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationFile);
++	const char* cmdLine = freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationCmdLine);
++	char argsAndFile[520] = {};
++	RAIL_EXEC_ORDER exec = {};
++	if (file && cmdLine)
++	{
++		(void)std::snprintf(argsAndFile, sizeof(argsAndFile), "%s %s", cmdLine, file);
++		exec.RemoteApplicationArguments = argsAndFile;
++	}
++	else
++		exec.RemoteApplicationArguments = file ? file : cmdLine;
++	exec.RemoteApplicationProgram =
++	    freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationProgram);
++	exec.RemoteApplicationWorkingDir =
++	    freerdp_settings_get_string(settings, FreeRDP_ShellWorkingDirectory);
++	WLog_DBG(TAG, "opening '%s'", exec.RemoteApplicationProgram ? exec.RemoteApplicationProgram : "");
++	if (_rail && _rail->ClientExecute && (_rail->ClientExecute(_rail, &exec) == CHANNEL_RC_OK))
++		return true;
++	WLog_ERR(TAG, "RemoteApp exec could not be sent");
++	freerdp_abort_connect_context(_context->context());
++	return false;
++}
++
+ bool SdlRail::init(RailClientContext* rail)
+ {
+ 	_rail = rail;
+@@ -890,9 +1073,29 @@ bool SdlRail::init(RailClientContext* rail)
+ 	/* Like Windows, the click that activates a window also reaches the app. */
+ 	if (!SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1"))
+ 		WLog_WARN(TAG, "SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH) failed: %s", SDL_GetError());
++#if defined(WITH_SOLEIL_RAIL_CLICKTHROUGH)
++	/* Transparent shadows let clicks through to the window below, as on Windows. */
++	if (!SDL_RunOnMainThread([](void* self) { soleil_rail_clickthrough_start(self, hitProbe); },
++	                         this, false))
++		WLog_WARN(TAG, "could not start RemoteApp click-through: %s", SDL_GetError());
++#endif
+ 	return true;
+ }
+ 
++int SdlRail::hitProbe(void* userdata, SDL_WindowID id, float x, float y)
++{
++	auto* rail = static_cast<SdlRail*>(userdata);
++	WINPR_ASSERT(rail);
++	/* Never wait: the timer can fire while this thread holds the lock (SDL_SyncWindow). */
++	std::unique_lock lock(rail->_windowsLock, std::try_to_lock);
++	if (!lock.owns_lock())
++		return -1;
++	if (!rail->_enabled)
++		return 1;
++	const auto* appWindow = rail->getWindowBySdlId(id);
++	return appWindow ? appWindow->hitAt(x, y) : 1;
++}
++
+ /* RemoteApp windows are ordinary local windows. */
+ void SdlRail::updateScreenSaver()
+ {
+@@ -917,6 +1120,8 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	_refreshSent = false;
+ 	_appStarted = false;
+ 	_launchConfirmed = false;
++	_startPending = false;
++	_windowSurface.clear();
+ 	/* Reset session and move state on reconnect. */
+ 	_localMove = {};
+ 	_sessionMargins = {};
+@@ -940,6 +1145,10 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	_desktopHoldUntil = 0;
+ 	_displayRequested = false;
+ 	queueScreenSaverUpdate();
++#if defined(WITH_SOLEIL_RAIL_CLICKTHROUGH)
++	if (!SDL_RunOnMainThread([](void*) { soleil_rail_clickthrough_stop(); }, nullptr, false))
++		WLog_WARN(TAG, "could not stop RemoteApp click-through: %s", SDL_GetError());
++#endif
+ 
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return true;
+@@ -975,8 +1184,11 @@ UINT SdlRail::server_app_id(RailClientContext* context, const RAIL_GET_APPID_RES
+ 		return CHANNEL_RC_NO_MEMORY;
+ 	{
+ 		std::unique_lock lock(rail->_windowsLock);
++		WLog_DBG(TAG, "app id 0x%08" PRIx32 " = %s", response->windowId, appId);
+ 		if (auto window = rail->getWindow(response->windowId))
+ 			window->setAppId(appId);
++		if (rail->_startPending && rail->takePendingStart(false))
++			std::ignore = rail->executeStartProgram();
+ 	}
+ 	free(appId);
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+@@ -1164,14 +1376,10 @@ void SdlRail::nativeResize(void* userdata, SDL_WindowID id, int moveType, bool e
+ 	auto* appWindow = rail->getWindowBySdlId(id);
+ 	if (!appWindow || !appWindow->window() || appWindow->isDeleted())
+ 		return;
+-	int x = 0;
+-	int y = 0;
+-	int w = 0;
+-	int h = 0;
+-	SDL_GetWindowSize(appWindow->window(), &w, &h);
+-	SDL_GetWindowPosition(appWindow->window(), &x, &y);
+-	WLog_DBG(TAG, "native resize end id=0x%08" PRIx64 " %d,%d %dx%d", appWindow->id(), x, y, w, h);
+-	rail->reportAndAdopt(appWindow, x, y, w, h);
++	const SDL_Rect g = railWindowGeometry(appWindow->window());
++	WLog_DBG(TAG, "native resize end id=0x%08" PRIx64 " %d,%d %dx%d", appWindow->id(), g.x, g.y,
++	         g.w, g.h);
++	rail->reportAndAdopt(appWindow, g.x, g.y, g.w, g.h);
+ }
+ 
+ void SdlRail::handleLocalMoveRequested(uint32_t windowId, uint16_t moveType)
+@@ -1366,7 +1574,7 @@ void SdlRail::reportMaximizedWorkArea(SdlRailWindow* appWindow)
+ 	SDL_Rect overlap{};
+ 	if (!SDL_GetRectIntersection(&area, &primary, &overlap) || !SDL_RectsEqual(&overlap, &area))
+ 		return;
+-	sendWorkArea(area);
++	sendWorkArea(railToServer(area));
+ }
+ 
+ void SdlRail::syncGeometry(SDL_WindowID id)
+@@ -1391,32 +1599,32 @@ void SdlRail::syncGeometry(SDL_WindowID id)
+ 	    w->stateTransitionPending() || w->awaitingRestoreRect() || w->insetsStale())
+ 		return;
+ 
+-	int lw = 0;
+-	int lh = 0;
+-	SDL_GetWindowSize(w->window(), &lw, &lh);
+-	if ((lw <= 0) || (lh <= 0))
++	/* Compared in SDL's units (points on a Retina Mac, see railScale()), reported in server
++	 * pixels: an odd server size rounds up locally and must still count as settled. */
++	SDL_Rect local{};
++	SDL_GetWindowSize(w->window(), &local.w, &local.h);
++	if ((local.w <= 0) || (local.h <= 0))
+ 		return;
+ 
+ 	/* Ignore invalid zero-content window size updates. */
+ 	const SDL_Rect ins = w->insets();
+-	if (((lw - ins.x - ins.w) <= 0) || ((lh - ins.y - ins.h) <= 0))
++	SDL_Rect server = railToServer(local);
++	if (((server.w - ins.x - ins.w) <= 0) || ((server.h - ins.y - ins.h) <= 0))
+ 	{
+-		WLog_DBG(TAG, "geometry sync id=0x%08" PRIx32 " %dx%d dropped (content collapsed)", wid, lw,
+-		         lh);
++		WLog_DBG(TAG, "geometry sync id=0x%08" PRIx32 " %dx%d dropped (content collapsed)", wid,
++		         local.w, local.h);
+ 		return;
+ 	}
+ 
+ 	const SDL_Rect vis = w->outerRect();
++	const SDL_Rect visLocal = railToLocal(vis);
+ 	const bool posKnown = railPlatformCaps().supportsWindowPositions;
+-	int lx = vis.x;
+-	int ly = vis.y;
+ 	if (posKnown)
+-		SDL_GetWindowPosition(w->window(), &lx, &ly);
+-	else
+-		clampIntoDesktop(*w, lx, ly, lw, lh);
++		SDL_GetWindowPosition(w->window(), &local.x, &local.y);
+ 
+ 	/* Check if window settled at applied target. */
+-	if ((lw == vis.w) && (lh == vis.h) && (!posKnown || ((lx == vis.x) && (ly == vis.y))))
++	if ((local.w == visLocal.w) && (local.h == visLocal.h) &&
++	    (!posKnown || ((local.x == visLocal.x) && (local.y == visLocal.y))))
+ 	{
+ 		w->clearGeomApplyPending();
+ 		return; /* Ignore self-echo when geometry converged. */
+@@ -1426,14 +1634,22 @@ void SdlRail::syncGeometry(SDL_WindowID id)
+ 	if (w->geomApplyPending())
+ 	{
+ 		/* Allow live Wayland compositor resize to advance beyond in-flight apply. */
+-		const bool overtaken = !posKnown && ((lw > vis.w) || (lh > vis.h));
++		const bool overtaken = !posKnown && ((local.w > visLocal.w) || (local.h > visLocal.h));
+ 		if (!overtaken)
+ 			return;
+ 		w->clearGeomApplyPending();
+ 	}
+ 
+-	WLog_DBG(TAG, "geometry sync id=0x%08" PRIx32 " local=%d,%d %dx%d (sync)", wid, lx, ly, lw, lh);
+-	reportAndAdopt(w, lx, ly, lw, lh);
++	server = railToServer(local);
++	if (!posKnown)
++	{
++		server.x = vis.x;
++		server.y = vis.y;
++		clampIntoDesktop(*w, server.x, server.y, server.w, server.h);
++	}
++	WLog_DBG(TAG, "geometry sync id=0x%08" PRIx32 " local=%d,%d %dx%d (sync)", wid, server.x,
++	         server.y, server.w, server.h);
++	reportAndAdopt(w, server.x, server.y, server.w, server.h);
+ }
+ 
+ /* A release outside our windows brings no enter: finish once the size settles. */
+@@ -1507,9 +1723,9 @@ void SdlRail::completeWaylandResize(bool definitive)
+ 		return;
+ 
+ 	(void)SDL_SyncWindow(appWindow->window());
+-	int w = 0;
+-	int h = 0;
+-	SDL_GetWindowSize(appWindow->window(), &w, &h);
++	const SDL_Rect g = railWindowGeometry(appWindow->window());
++	const int w = g.w;
++	const int h = g.h;
+ 
+ 	/* Derive Wayland origin from anchor edge. */
+ 	const SDL_Rect start = appWindow->outerRect();
+@@ -1546,12 +1762,11 @@ void SdlRail::completeLocalMoveIfPending()
+ 	/* Finalize WM resize before reading final size. */
+ 	(void)SDL_SyncWindow(appWindow->window());
+ 
+-	int x = 0;
+-	int y = 0;
+-	int w = 0;
+-	int h = 0;
+-	SDL_GetWindowSize(appWindow->window(), &w, &h);
+-	SDL_GetWindowPosition(appWindow->window(), &x, &y);
++	const SDL_Rect g = railWindowGeometry(appWindow->window());
++	int x = g.x;
++	int y = g.y;
++	int w = g.w;
++	int h = g.h;
+ 	const bool isMove = (drag.type == RAIL_WMSZ_MOVE);
+ 	const SDL_Rect start = appWindow->outerRect(); /* position frozen at drag start */
+ 	/* Preserve server size during move; defer WM snap/tile size sync until loop END to avoid
+@@ -1980,6 +2195,7 @@ BOOL SdlRail::window_delete(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 	}
+ 
+ 	/* Clear cached references to deleted window id. */
++	rail->_windowSurface.erase(orderInfo->windowId);
+ 	if (rail->_localMove.id == orderInfo->windowId)
+ 		rail->_localMove = {};
+ 	if (rail->_clientActiveId == orderInfo->windowId)
+@@ -2010,12 +2226,12 @@ BOOL SdlRail::monitored_desktop(rdpContext* context, const WINDOW_ORDER_INFO* or
+ 		if (app && (strnlen(app, 1) > 0) && !rail->_appStarted)
+ 		{
+ 			WLog_DBG(TAG, "RAIL mode enabled (monitored desktop); launching '%s'", app);
+-			if (client_rail_server_start_cmd(rail->_rail) != CHANNEL_RC_OK)
++			rail->_appStarted = true;
++			if (!rail->startProgram())
+ 			{
+ 				WLog_ERR(TAG, "client_rail_server_start_cmd failed for '%s'", app);
+ 				return FALSE;
+ 			}
+-			rail->_appStarted = true;
+ 		}
+ 	}
+ 
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index e778f924de22..0cffbf1d95b2 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -82,6 +82,10 @@ class SdlRail
+ 
+ 	/* GFX callback: install as gfx->UpdateWindowFromSurface after gdi_graphics_pipeline_init. */
+ 	static UINT UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurface* surface);
++	/* GFX callback: install as gfx->MapWindowForSurface. A window shows only the surface mapped
++	 * to it last: the server can leave the previous one mapped too (the maximized frame after a
++	 * restore), and its pixels must not come back. */
++	static UINT MapWindowForSurface(RdpgfxClientContext* context, UINT16 surfaceId, UINT64 windowId);
+ 
+ 	/* Input routing (main thread): true if the SDL window id is one of our RAIL windows. */
+ 	[[nodiscard]] bool ownsWindow(SDL_WindowID id);
+@@ -153,6 +157,15 @@ class SdlRail
+ 	/* Report a work area to the server (SPI_SET_WORK_AREA, server coords). Main thread. No-op if it
+ 	 * matches the last one sent. */
+ 	void sendWorkArea(const SDL_Rect& local);
++	/* Soleil: open the RemoteApp program on connect, unless a reconnect brought back a window of
++	 * it; then only the session setup goes out and the exec waits for the windows' app ids.
++	 * RDP thread. */
++	[[nodiscard]] bool startProgram();
++	/* True when the exec waiting in startProgram() must go out now; activates the program's
++	 * window instead when one turned up. Caller holds _windowsLock. */
++	[[nodiscard]] bool takePendingStart(bool timedOut);
++	/* The exec client_rail_server_start_cmd would send. */
++	[[nodiscard]] bool executeStartProgram();
+ 	/* Report a maximized window's WM-given geometry as the work area. Caller holds _windowsLock. */
+ 	void reportMaximizedWorkArea(SdlRailWindow* appWindow);
+ 	/* Clamp an outer origin so its server rect stays on the desktop. */
+@@ -173,6 +186,8 @@ class SdlRail
+ 	SDL_Point _inputOrigin = { 0, 0 };  /* top left of the remote desktop */
+ 
+ 	/* --- RAIL server callbacks (static, dispatched to the instance) --- */
++	/* Click-through probe (soleil_rail_clickthrough_mac): see SdlRailWindow::hitAt. */
++	static int hitProbe(void* userdata, SDL_WindowID id, float x, float y);
+ 	static UINT server_app_id(RailClientContext* context,
+ 	                          const RAIL_GET_APPID_RESP_ORDER* response);
+ 	static UINT server_execute_result(RailClientContext* context,
+@@ -239,6 +254,13 @@ class SdlRail
+ 	SDL_WindowID _nativeResizeId = 0; /* window resized on its native frame, 0 = none */
+ 	/* Last work area reported to the server (server coordinates). */
+ 	SDL_Rect _sentWorkArea = { 0, 0, 0, 0 };
++	/* Primary monitor size in server pixels; the work area must stay inside it. */
++	SDL_Point _primarySize = { 0, 0 };
++	/* Window id -> the surface the server mapped to it last (guarded by _windowsLock). */
++	std::map<uint64_t, uint16_t> _windowSurface;
++	/* startProgram() holds the exec back until this tick (guarded by _windowsLock). */
++	bool _startPending = false;
++	uint64_t _startDeadline = 0;
+ 	/* Guards _windows (RDP thread mutates, main thread paints/iterates, GFX thread looks up).
+ 	 * Erased on the main thread only, so SDL windows are destroyed there. */
+ 	mutable std::mutex _windowsLock;
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index 75bd7650fa93..4831add30d76 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -22,6 +22,10 @@
+ #include "sdl_win32.hpp"
+ #include "sdl_x11.hpp"
+ 
++#include <cmath>
++#include <cstring>
++#include <tuple>
++
+ #include <freerdp/log.h>
+ #include <freerdp/rail.h>
+ 
+@@ -70,6 +74,48 @@ const RailPlatformCaps& railPlatformCaps()
+ 	return caps;
+ }
+ 
++float railScale()
++{
++	const char* driver = SDL_GetCurrentVideoDriver();
++	if (!driver || (strcmp(driver, "cocoa") != 0))
++		return 1.0f;
++	/* The same density sdl_detect_monitors used to size the remote desktop. */
++	const auto* mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
++	return (mode && (mode->pixel_density > 1.0f)) ? mode->pixel_density : 1.0f;
++}
++
++int railLengthToLocal(int server)
++{
++	const double s = railScale();
++	return static_cast<int>(std::ceil(static_cast<double>(server) / s));
++}
++
++SDL_Rect railToLocal(const SDL_Rect& server)
++{
++	const double s = railScale();
++	if (s == 1.0)
++		return server;
++	return { static_cast<int>(std::lround(server.x / s)), static_cast<int>(std::lround(server.y / s)),
++		     railLengthToLocal(server.w), railLengthToLocal(server.h) };
++}
++
++SDL_Rect railToServer(const SDL_Rect& local)
++{
++	const double s = railScale();
++	if (s == 1.0)
++		return local;
++	return { static_cast<int>(std::lround(local.x * s)), static_cast<int>(std::lround(local.y * s)),
++		     static_cast<int>(std::lround(local.w * s)), static_cast<int>(std::lround(local.h * s)) };
++}
++
++SDL_Rect railWindowGeometry(SDL_Window* window)
++{
++	SDL_Rect local{};
++	std::ignore = SDL_GetWindowPosition(window, &local.x, &local.y);
++	std::ignore = SDL_GetWindowSize(window, &local.w, &local.h);
++	return railToServer(local);
++}
++
+ /* RAIL_WMSZ_* -> _NET_WM_MOVERESIZE direction (0..7 = resize edges, 8 = move). */
+ [[nodiscard]] static int railToNetDirection(uint16_t moveType)
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index 065b24d26de7..7850231efc9e 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -64,6 +64,19 @@ struct RailPlatformCaps
+ /* Detected capabilities of the running SDL video backend (cached). */
+ [[nodiscard]] const RailPlatformCaps& railPlatformCaps();
+ 
++/* Server pixels per local window unit. RAIL geometry is in server pixels; on macOS SDL places
++ * windows in points, so a Retina display (pixel density 2, desktop sent at 200%) halves every
++ * rect on the way out and doubles it on the way back. 1 elsewhere, where windows are placed in
++ * pixels already. RAIL windows are high pixel density there, so their pixels are server pixels. */
++[[nodiscard]] float railScale();
++/* Server rect -> local window rect: positions rounded, sizes rounded up (nothing is cut off). */
++[[nodiscard]] SDL_Rect railToLocal(const SDL_Rect& server);
++[[nodiscard]] int railLengthToLocal(int server);
++/* Local window rect -> server rect. */
++[[nodiscard]] SDL_Rect railToServer(const SDL_Rect& local);
++/* A window's position and size in server pixels. */
++[[nodiscard]] SDL_Rect railWindowGeometry(SDL_Window* window);
++
+ /* Active drag edges for RAIL_WMSZ_*. */
+ struct RailEdges
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 44c2fae7ac36..b0ece45dc452 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -500,8 +500,10 @@ static SDL_Rect stripInsets(const SDL_Rect& r, const SDL_Rect& i)
+ bool SdlRailWindow::isFullDisplaySize() const
+ {
+ 	SDL_Rect disp{};
+-	return SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &disp) && (_windowRect.w >= disp.w) &&
+-	       (_windowRect.h >= disp.h);
++	if (!SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &disp))
++		return false;
++	disp = railToServer(disp);
++	return (_windowRect.w >= disp.w) && (_windowRect.h >= disp.h);
+ }
+ 
+ /* Server rect inflated by the FRESH band insets (the target the window should become); caller
+@@ -610,7 +612,8 @@ void SdlRailWindow::placePopup(const SDL_Rect& vis, const SDL_Rect& parentRect)
+ 		_requestedRel = rel;
+ 		_requestedAt = SDL_GetTicks();
+ 	}
+-	if (!SDL_SetWindowPosition(_win->window(), rel.x, rel.y))
++	const SDL_Rect local = railToLocal({ rel.x, rel.y, 0, 0 });
++	if (!SDL_SetWindowPosition(_win->window(), local.x, local.y))
+ 	{
+ 		WLog_VRB(TAG, "popup reposition unsupported id=0x%08" PRIx32 ": %s",
+ 		         static_cast<uint32_t>(_id), SDL_GetError());
+@@ -692,6 +695,18 @@ void SdlRailWindow::setAppId(const std::string& appId)
+ 	_appIdDirty = !appId.empty();
+ }
+ 
++std::string SdlRailWindow::appId() const
++{
++	std::unique_lock lock(_gfxLock);
++	return _appId;
++}
++
++bool SdlRailWindow::visible() const
++{
++	std::unique_lock lock(_gfxLock);
++	return _visible;
++}
++
+ void SdlRailWindow::setVisible(bool visible)
+ {
+ 	std::unique_lock lock(_gfxLock);
+@@ -722,8 +737,8 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
+ 		/* SDL popups position parent-relative (works on Wayland too, via xdg_popup). */
+ 		const SDL_Rect rel = { vis.x - parentRect.x, vis.y - parentRect.y, vis.w, vis.h };
+ 		_requestedRel = { rel.x, rel.y };
+-		_win = std::make_unique<SdlWindow>(
+-		    SdlWindow::createPopup(parent, rel, caps.supportsTransparentWindows, _overlay));
++		_win = std::make_unique<SdlWindow>(SdlWindow::createPopup(
++		    parent, railToLocal(rel), caps.supportsTransparentWindows, _overlay, railScale() > 1.0f));
+ 	}
+ 	else if (_isPopup && !caps.supportsWindowPositions && !fullscreen)
+ 	{
+@@ -742,6 +757,11 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
+ 			flags |= SDL_WINDOW_TRANSPARENT;
+ 		if ((_exStyle & WS_EX_NOACTIVATE) != 0)
+ 			flags |= SDL_WINDOW_NOT_FOCUSABLE;
++		/* Retina: place in points, let the backing hold the server's pixels 1:1. SdlWindow
++		 * sizes a high density window to rect.w / density, so it gets the server size. */
++		const SDL_Rect local = railToLocal(vis);
++		if (railScale() > 1.0f)
++			flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+ 		/* SDL takes the app_id from this hint when it creates the window, so the compositor
+ 		 * sees the right one from the first map. */
+ 		const char* hint = SDL_GetHint(SDL_HINT_APP_ID);
+@@ -749,7 +769,8 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
+ 		if (!_appId.empty())
+ 			SDL_SetHint(SDL_HINT_APP_ID, _appId.c_str());
+ 		_win = std::make_unique<SdlWindow>(
+-		    SdlWindow::create(SDL_GetPrimaryDisplay(), _title, flags, vis));
++		    SdlWindow::create(SDL_GetPrimaryDisplay(), _title, flags,
++		                      { local.x, local.y, vis.w, vis.h }));
+ 		if (!_appId.empty())
+ 		{
+ 			if (hint)
+@@ -915,8 +936,8 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 		{ return (track > 0) ? std::max(1, track + pad) : 0; };
+ 		const int minW = toOuter(_minSize.x, padW);
+ 		const int minH = toOuter(_minSize.y, padH);
+-		SDL_SetWindowMinimumSize(_win->window(), std::clamp(minW, 0, vis.w),
+-		                         std::clamp(minH, 0, vis.h));
++		SDL_SetWindowMinimumSize(_win->window(), railLengthToLocal(std::clamp(minW, 0, vis.w)),
++		                         railLengthToLocal(std::clamp(minH, 0, vis.h)));
+ 		int maxW = toOuter(_maxSize.x, padW);
+ 		int maxH = toOuter(_maxSize.y, padH);
+ 		/* Wayland: cap to the usable area - an oversized window cannot be dragged into reach. */
+@@ -924,6 +945,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 		if (!railPlatformCaps().supportsWindowPositions &&
+ 		    SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable))
+ 		{
++			usable = railToServer(usable);
+ 			const int capW = usable.w + bandW;
+ 			const int capH = usable.h + bandH;
+ 			if ((maxW == 0) || (maxW > capW))
+@@ -931,7 +953,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 			if ((maxH == 0) || (maxH > capH))
+ 				maxH = capH;
+ 		}
+-		SDL_SetWindowMaximumSize(_win->window(), maxW, maxH);
++		SDL_SetWindowMaximumSize(_win->window(), railLengthToLocal(maxW), railLengthToLocal(maxH));
+ 		_minMaxDirty = false;
+ 	}
+ 
+@@ -939,6 +961,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 	if (_geometryDirty && !wmOwnsGeometry)
+ 	{
+ 		const SDL_Rect vis = targetOuterRect();
++		const SDL_Rect local = railToLocal(vis); /* what SDL sees, see railScale() */
+ 		/* Record applied insets so server coordinate mapping strips the exact offset. */
+ 		setAppliedInsets(band);
+ 		int cw = 0;
+@@ -958,18 +981,18 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 			int cx = 0;
+ 			int cy = 0;
+ 			SDL_GetWindowPosition(_win->window(), &cx, &cy);
+-			if ((cx != vis.x) || (cy != vis.y))
++			if ((cx != local.x) || (cy != local.y))
+ 			{
+ 				placed = railPlatformSetWindowRect(_win->window(), vis);
+ 				if (!placed)
+-					SDL_SetWindowPosition(_win->window(), vis.x, vis.y);
++					SDL_SetWindowPosition(_win->window(), local.x, local.y);
+ 				applied = true;
+ 			}
+ 		}
+-		if ((cw != vis.w) || (ch != vis.h))
++		if ((cw != local.w) || (ch != local.h))
+ 		{
+ 			if (!placed && !railPlatformSetWindowRect(_win->window(), vis))
+-				std::ignore = _win->resize({ vis.w, vis.h });
++				std::ignore = _win->resize({ local.w, local.h });
+ 			applied = true;
+ 			/* Settle window resize via SDL_SyncWindow before reading back geometry to avoid
+ 			 * adopting transient dimensions while configure events are in flight. */
+@@ -980,10 +1003,11 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 				int aw = 0;
+ 				int ah = 0;
+ 				SDL_GetWindowSize(_win->window(), &aw, &ah);
+-				if (settled && ((aw != vis.w) || (ah != vis.h)))
++				if (settled && ((aw != local.w) || (ah != local.h)))
+ 				{
+ 					/* Adopt WM size while preserving server origin. */
+-					_wmRefusedOuter = { vis.x, vis.y, aw, ah };
++					const SDL_Rect refused = railToServer({ 0, 0, aw, ah });
++					_wmRefusedOuter = { vis.x, vis.y, refused.w, refused.h };
+ 					_wmRefused = true;
+ 					applied = false; /* Geometry refused by WM; do not await echo. */
+ 				}
+@@ -1515,6 +1539,47 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	return true;
+ }
+ 
++int SdlRailWindow::hitAt(float x, float y) const
++{
++	/* Never wait: the caller is a timer that may run while this thread paints. */
++	std::unique_lock lock(_gfxLock, std::try_to_lock);
++	if (!lock.owns_lock())
++		return -1;
++	if (!_win || !_hasGfx || _gfxBuffer.empty() || _localMoveActive)
++		return 1;
++	/* Window units -> window pixels, which are the surface's pixels (see railScale()). */
++	const float density = SDL_GetWindowPixelDensity(_win->window());
++	const SDL_Point dst = blitOffset();
++	const int gx = static_cast<int>(x * density) - dst.x;
++	const int gy = static_cast<int>(y * density) - dst.y;
++	if ((gx < 0) || (gy < 0) || (gx >= static_cast<int>(_gfxW)) || (gy >= static_cast<int>(_gfxH)))
++		return 1;
++	/* Layered windows draw only inside their visibility rects (paintGfx). */
++	if (_layered && !_visRects.empty() && !effectivelyMaximized())
++	{
++		const SDL_Point off = { _visOffsetSet ? (_visOffset.x - _windowRect.x) : 0,
++			                    _visOffsetSet ? (_visOffset.y - _windowRect.y) : 0 };
++		const SDL_Point p = { gx, gy };
++		const bool inside = std::any_of(_visRects.begin(), _visRects.end(),
++		                                [&](SDL_Rect v)
++		                                {
++			                                v.x += off.x;
++			                                v.y += off.y;
++			                                return SDL_PointInRect(&p, &v);
++		                                });
++		if (!inside)
++			return 0;
++	}
++	/* Same rule as paintGfx: is the surface's alpha drawn at all? */
++	const bool blend = railPlatformCaps().supportsTransparentWindows;
++	if (!blend || (_isPopup && !_layered && !_gfxHasAlpha))
++		return 1;
++	const size_t at = static_cast<size_t>(gy) * _gfxStride + static_cast<size_t>(gx) * 4 + 3;
++	if (at >= _gfxBuffer.size())
++		return 1;
++	return (_gfxBuffer[at] == 0) ? 0 : 1;
++}
++
+ bool SdlRailWindow::paintLegacy(SDL_Surface* primary, const std::vector<SDL_Rect>& damage)
+ {
+ 	SDL_Rect rect{};
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 65993412cd89..da2b36eeafa1 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -157,7 +157,9 @@ class SdlRailWindow
+ 	void setTitle(const std::string& title);
+ 	/* Application ID reported by the server (RAIL Get AppID); used as the window's app_id. */
+ 	void setAppId(const std::string& appId);
++	[[nodiscard]] std::string appId() const; /* empty until the server answers */
+ 	void setVisible(bool visible);
++	[[nodiscard]] bool visible() const; /* server show state is not SW_HIDE */
+ 	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. */
+ 	void setIcon(const SdlRailIcon& icon);
+ 
+@@ -229,6 +231,10 @@ class SdlRailWindow
+ 	/* Render: GFX surface if mapped, else the shared desktop region. `damage` = updated rects. */
+ 	bool paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	           const std::vector<SDL_Rect>& damage, SDL_Window* parent, const SDL_Rect& parentRect);
++	/* Click-through: 1 when the pixel under window-local point x,y (SDL window units) is drawn,
++	 * 0 when it shows nothing (fully transparent or outside the visible region), -1 when the
++	 * window is busy and nothing should change. Main thread. */
++	[[nodiscard]] int hitAt(float x, float y) const;
+ 
+   private:
+ 	/* One maximize/minimize state pair: local (sent to server), server-reported, pending apply. */
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index bdce9c3b1a13..75690f14635a 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -846,7 +846,8 @@ SdlWindow SdlWindow::create(SDL_DisplayID id, const std::string& title, Uint32 f
+ }
+ 
+ /* Popup constructor: positioned relative to the parent origin. */
+-SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent, bool tooltip)
++SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent, bool tooltip,
++                     bool highDensity)
+     : _initialW(rect.w), _initialH(rect.h)
+ {
+ 	auto props = SDL_CreateProperties();
+@@ -861,6 +862,9 @@ SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
+ 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_CONSTRAIN_POPUP_BOOLEAN, false);
+ #endif
+ 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN, true);
++	/* RemoteApp on Retina: rect is in points, the server's pixels fill the backing 1:1. */
++	if (highDensity)
++		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+ 	/* Transparent so menus' genuine per-pixel alpha (corners/shadow) isn't rendered black. */
+ 	if (transparent)
+ 		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_TRANSPARENT_BOOLEAN, true);
+@@ -882,9 +886,9 @@ SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
+ }
+ 
+ SdlWindow SdlWindow::createPopup(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
+-                                 bool tooltip)
++                                 bool tooltip, bool highDensity)
+ {
+-	return SdlWindow{ parent, rect, transparent, tooltip };
++	return SdlWindow{ parent, rect, transparent, tooltip, highDensity };
+ }
+ 
+ static SDL_Window* createDummy(SDL_DisplayID id)
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index e20b81f09b47..2e19d1aaa903 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -36,7 +36,8 @@ class SdlWindow
+ 	                                      const SDL_Rect& rect);
+ 	/* Popup: no taskbar entry, no keyboard focus, Wayland-positionable (xdg_popup). */
+ 	[[nodiscard]] static SdlWindow createPopup(SDL_Window* parent, const SDL_Rect& rect,
+-	                                           bool transparent, bool tooltip = false);
++	                                           bool transparent, bool tooltip = false,
++	                                           bool highDensity = false);
+ 	[[nodiscard]] static rdpMonitor query(SDL_DisplayID id, bool forceAsPrimary = false);
+ 
+ 	SdlWindow(SdlWindow&& other) noexcept;
+@@ -101,7 +102,8 @@ class SdlWindow
+ 
+   protected:
+ 	SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect, Uint32 flags);
+-	SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent, bool tooltip);
++	SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent, bool tooltip,
++	          bool highDensity);
+ 
+ 	[[nodiscard]] static bool fill(SDL_Window* window, Uint8 r = 0x00, Uint8 g = 0x00,
+ 	                               Uint8 b = 0x00, Uint8 a = 0xff);
+diff --git a/client/SDL/SDL3/soleil_rail.cpp b/client/SDL/SDL3/soleil_rail.cpp
+new file mode 100644
+index 000000000000..82e1ad10078d
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_rail.cpp
+@@ -0,0 +1,78 @@
++/**
++ * Soleil: RemoteApp helpers. See soleil_rail.hpp.
++ */
++#include "soleil_rail.hpp"
++
++#include <algorithm>
++#include <cctype>
++#include <cstring>
++
++#include <SDL3/SDL.h>
++
++#include "sdl_rail_platform.hpp"
++
++namespace
++{
++	std::string lowered(std::string s)
++	{
++		std::transform(s.begin(), s.end(), s.begin(),
++		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++		return s;
++	}
++
++	/* "C:\Windows\System32\charmap.exe" -> "charmap.exe"; quotes and spaces around it dropped. */
++	std::string fileName(const std::string& path)
++	{
++		std::string s = path;
++		const auto first = s.find_first_not_of(" \t\"");
++		const auto last = s.find_last_not_of(" \t\"");
++		s = (first == std::string::npos) ? std::string() : s.substr(first, last - first + 1);
++		const auto slash = s.find_last_of("\\/");
++		return (slash == std::string::npos) ? s : s.substr(slash + 1);
++	}
++} // namespace
++
++namespace soleil
++{
++	int railSessionTopInset(int sessionHeight)
++	{
++		const char* driver = SDL_GetCurrentVideoDriver();
++		if (!driver || (strcmp(driver, "cocoa") != 0) || (sessionHeight <= 0))
++			return 0;
++		SDL_Rect bounds{};
++		if (!SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &bounds))
++			return 0;
++		/* Only the top is ever inset: full screen keeps the display's bottom edge. */
++		return std::max(0, railToServer(bounds).h - sessionHeight);
++	}
++
++	bool railAppIdMatches(const std::string& appId, const char* program, const char* arguments)
++	{
++		if (appId.empty() || !program || !*program)
++			return false;
++		const std::string id = lowered(appId);
++
++		/* A packaged app: Windows reports its AUMID, the part after shell:AppsFolder\. */
++		static const std::string kAppsFolder = "shell:appsfolder\\";
++		const std::string args = arguments ? lowered(arguments) : std::string();
++		const auto at = args.find(kAppsFolder);
++		if (at != std::string::npos)
++		{
++			std::string aumid = args.substr(at + kAppsFolder.size());
++			aumid = aumid.substr(0, aumid.find_first_of(" \t\""));
++			return !aumid.empty() && (id == aumid);
++		}
++
++		/* "||alias" names a published program; there is no executable to compare. */
++		const std::string prog = lowered(program);
++		if (prog.rfind("||", 0) == 0)
++			return false;
++		std::string exe = fileName(prog);
++		if (exe.empty())
++			return false;
++		if (exe.find('.') == std::string::npos)
++			exe += ".exe";
++		/* A desktop program reports its executable's path (or an AUMID it set itself). */
++		return fileName(id) == exe;
++	}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_rail.hpp b/client/SDL/SDL3/soleil_rail.hpp
+new file mode 100644
+index 000000000000..3ab066fd63e9
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_rail.hpp
+@@ -0,0 +1,21 @@
++/**
++ * Soleil: RemoteApp helpers that the SDL RAIL code reaches through small hooks.
++ */
++#pragma once
++
++#include <string>
++
++namespace soleil
++{
++	/* Server pixels by which the remote desktop's top edge lies below the primary display's.
++	 * Full screen on macOS stops below the menu bar on a notched display (and wherever the menu
++	 * bar stays in full screen), and the session was sized from such a window (SdlWindow::query),
++	 * so the desktop covers the bottom of the display. 0 on other platforms. */
++	[[nodiscard]] int railSessionTopInset(int sessionHeight);
++
++	/* True when a window whose RAIL application ID is appId belongs to the program a RemoteApp
++	 * connection starts: the same executable, or the same packaged app when the program opens
++	 * one as explorer.exe shell:AppsFolder\<AUMID>. */
++	[[nodiscard]] bool railAppIdMatches(const std::string& appId, const char* program,
++	                                    const char* arguments);
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_rail_clickthrough_mac.hpp b/client/SDL/SDL3/soleil_rail_clickthrough_mac.hpp
+new file mode 100644
+index 000000000000..7a0694d3cb26
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_rail_clickthrough_mac.hpp
+@@ -0,0 +1,21 @@
++/**
++ * Soleil: clicks through the transparent parts of RemoteApp windows on macOS.
++ *
++ * Windows draws drop shadows and rounded corners of layered windows as fully transparent
++ * pixels, and on Windows a click there reaches the window below. A Mac window takes every
++ * click inside its frame, so a shadow that overlaps another window's title bar makes that
++ * title bar unclickable. While the pointer rests over such a pixel the window ignores the
++ * mouse; the decision never changes while a button is held.
++ */
++#pragma once
++
++#include <SDL3/SDL.h>
++
++/* 1: the pixel under window-local point x,y (SDL window units) is drawn; 0: it is fully
++ * transparent; -1: unknown right now, change nothing. Called on the main thread. */
++using SoleilRailHitProbe = int (*)(void* userdata, SDL_WindowID window, float x, float y);
++
++/* Main thread only. Starting again replaces the probe. */
++void soleil_rail_clickthrough_start(void* userdata, SoleilRailHitProbe probe);
++/* Main thread only. Gives every window its clicks back. */
++void soleil_rail_clickthrough_stop();
+diff --git a/client/SDL/SDL3/soleil_rail_clickthrough_mac.mm b/client/SDL/SDL3/soleil_rail_clickthrough_mac.mm
+new file mode 100644
+index 000000000000..54ad347087c7
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_rail_clickthrough_mac.mm
+@@ -0,0 +1,123 @@
++/**
++ * Soleil: clicks through the transparent parts of RemoteApp windows on macOS.
++ * See soleil_rail_clickthrough_mac.hpp.
++ */
++#import <AppKit/AppKit.h>
++
++#include <cinttypes>
++
++#include <freerdp/log.h>
++#include <winpr/wlog.h>
++
++#include "soleil_rail_clickthrough_mac.hpp"
++
++#define TAG CLIENT_TAG("sdl.rail")
++
++namespace
++{
++	/* 30 checks a second: fast enough that the pointer never waits on a stale decision. */
++	constexpr NSTimeInterval kInterval = 1.0 / 30.0;
++
++	void* gUserdata = nullptr;
++	SoleilRailHitProbe gProbe = nullptr;
++	NSTimer* gTimer = nil;
++	/* SDL window ids this module made ignore the mouse. */
++	NSMutableSet<NSNumber*>* gIgnoring = nil;
++
++	NSWindow* nativeWindow(SDL_Window* window)
++	{
++		return (__bridge NSWindow*)SDL_GetPointerProperty(
++		    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++	}
++
++	void setIgnoring(SDL_WindowID id, NSWindow* window, bool ignore, float x = -1.0f,
++	                 float y = -1.0f)
++	{
++		NSNumber* key = @(id);
++		if (ignore == [gIgnoring containsObject:key])
++			return;
++		WLog_DBG(TAG, "click-through sdl=%" PRIu32 " %s at %.1f,%.1f", static_cast<uint32_t>(id),
++		         ignore ? "on" : "off", static_cast<double>(x), static_cast<double>(y));
++		window.ignoresMouseEvents = ignore;
++		if (ignore)
++			[gIgnoring addObject:key];
++		else
++			[gIgnoring removeObject:key];
++	}
++
++	void tick()
++	{
++		if (!gProbe)
++			return;
++		/* A press, drag or resize keeps the window it started in. */
++		if ([NSEvent pressedMouseButtons] != 0)
++			return;
++		const NSPoint pointer = [NSEvent mouseLocation];
++		int count = 0;
++		SDL_Window** windows = SDL_GetWindows(&count);
++		if (!windows)
++			return;
++		NSMutableSet<NSNumber*>* alive = [NSMutableSet setWithCapacity:static_cast<NSUInteger>(count)];
++		for (int i = 0; i < count; i++)
++		{
++			const SDL_WindowID id = SDL_GetWindowID(windows[i]);
++			NSWindow* window = nativeWindow(windows[i]);
++			if (!window)
++				continue;
++			[alive addObject:@(id)];
++			const NSRect frame = window.frame;
++			if (!window.visible || !NSPointInRect(pointer, frame))
++			{
++				setIgnoring(id, window, false);
++				continue;
++			}
++			/* Cocoa counts from the bottom left, SDL from the top left of the content. */
++			const NSRect content = [window contentRectForFrameRect:frame];
++			const auto x = static_cast<float>(pointer.x - content.origin.x);
++			const auto y = static_cast<float>(content.origin.y + content.size.height - pointer.y);
++			const int hit = gProbe(gUserdata, id, x, y);
++			if (hit >= 0)
++				setIgnoring(id, window, hit == 0, x, y);
++		}
++		SDL_free(static_cast<void*>(windows));
++		[gIgnoring intersectSet:alive]; /* forget destroyed windows */
++	}
++} // namespace
++
++void soleil_rail_clickthrough_start(void* userdata, SoleilRailHitProbe probe)
++{
++	gUserdata = userdata;
++	gProbe = probe;
++	if (!gIgnoring)
++		gIgnoring = [NSMutableSet set];
++	if (gTimer)
++		return;
++	gTimer = [NSTimer timerWithTimeInterval:kInterval
++	                                repeats:YES
++	                                  block:^(__unused NSTimer* timer) {
++		                                  tick();
++	                                  }];
++	/* Common modes: the timer also runs while SDL waits for events or a menu tracks. */
++	[[NSRunLoop mainRunLoop] addTimer:gTimer forMode:NSRunLoopCommonModes];
++}
++
++void soleil_rail_clickthrough_stop()
++{
++	[gTimer invalidate];
++	gTimer = nil;
++	gProbe = nullptr;
++	gUserdata = nullptr;
++	if (gIgnoring.count == 0)
++		return;
++	int count = 0;
++	SDL_Window** windows = SDL_GetWindows(&count);
++	for (int i = 0; windows && (i < count); i++)
++	{
++		if (![gIgnoring containsObject:@(SDL_GetWindowID(windows[i]))])
++			continue;
++		if (NSWindow* window = nativeWindow(windows[i]))
++			window.ignoresMouseEvents = NO;
++	}
++	SDL_free(static_cast<void*>(windows));
++	[gIgnoring removeAllObjects];
++}

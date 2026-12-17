@@ -1,0 +1,121 @@
+From ecc4fbeff55ff0dac9f52613ce43cfb2e30e96e9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:03:13 +0800
+Subject: [PATCH 024/100] SDL3: keep RemoteApp tray items without a decoded
+ image
+
+---
+ client/SDL/SDL3/soleil_tray.hpp         |  2 +-
+ client/SDL/SDL3/soleil_tray_mac.mm      | 26 +++++++++++++++++++++----
+ client/SDL/SDL3/test/TestSoleilTray.cpp | 26 +++++++++++++++++++++++++
+ 3 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/client/SDL/SDL3/soleil_tray.hpp b/client/SDL/SDL3/soleil_tray.hpp
+index f4ee695f3c80..cae9b090c7eb 100644
+--- a/client/SDL/SDL3/soleil_tray.hpp
++++ b/client/SDL/SDL3/soleil_tray.hpp
+@@ -85,7 +85,7 @@ class Model
+ 		auto item = _items.find(id);
+ 		if (create)
+ 		{
+-			if (!update.image || (item == _items.end() && _items.size() >= maxIcons))
++			if (item == _items.end() && _items.size() >= maxIcons)
+ 				return false;
+ 			item = _items.insert_or_assign(id, Item{}).first;
+ 			item->second.serial = ++_nextSerial;
+diff --git a/client/SDL/SDL3/soleil_tray_mac.mm b/client/SDL/SDL3/soleil_tray_mac.mm
+index d50f34bee585..82304b66fda4 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.mm
++++ b/client/SDL/SDL3/soleil_tray_mac.mm
+@@ -232,7 +232,8 @@ void present()
+ 			if (item.hidden)
+ 				continue;
+ 			auto& entry = presented[id];
+-			if (!entry.item)
++			const bool creating = !entry.item;
++			if (creating)
+ 			{
+ 				entry.item = [menuBar statusItemWithLength:NSVariableStatusItemLength];
+ 				entry.action = [[SoleilTrayAction alloc] init];
+@@ -247,7 +248,7 @@ void present()
+ 				[entry.item.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
+ 			}
+ 			auto* button = entry.item.button;
+-			if (item.image != entry.image)
++			if (creating || item.image != entry.image)
+ 			{
+ 				button.image = item.image ? statusImage(*item.image) : nil;
+ 				button.title = button.image ? @"" : @"◈";
+@@ -360,9 +361,26 @@ void present()
+ 		const std::lock_guard lock(rail->_windowsLock);
+ 		const SdlRailIcon* decoded = nullptr;
+ 		if (flags & WINDOW_ORDER_ICON)
++		{
+ 			decoded = rail->cacheIcon(icon->icon);
+-		else if (icon->cachedIcon.cacheId != 0xFF)
+-			decoded = rail->iconCacheLookup(icon->cachedIcon.cacheId, icon->cachedIcon.cacheEntry);
++			if (!decoded)
++				WLog_DBG(TAG,
++				         "NotifyIcon bitmap decode failed: window=%" PRIu32 " icon=%" PRIu32
++				         " size=%" PRIu32 "x%" PRIu32 " bpp=%" PRIu32,
++				         order->windowId, order->notifyIconId, icon->icon.width, icon->icon.height,
++				         icon->icon.bpp);
++		}
++		else
++		{
++			const auto& cached = icon->cachedIcon;
++			if (cached.cacheId != 0xFF)
++				decoded = rail->iconCacheLookup(cached.cacheId, cached.cacheEntry);
++			if (!decoded || decoded->bgra.empty())
++				WLog_DBG(TAG,
++				         "NotifyIcon cache miss: window=%" PRIu32 " icon=%" PRIu32
++				         " cache=%" PRIu32 " entry=%" PRIu32,
++				         order->windowId, order->notifyIconId, cached.cacheId, cached.cacheEntry);
++		}
+ 		if (decoded && !decoded->bgra.empty())
+ 			change.image = std::make_shared<SdlRailIcon>(*decoded);
+ 	}
+diff --git a/client/SDL/SDL3/test/TestSoleilTray.cpp b/client/SDL/SDL3/test/TestSoleilTray.cpp
+index 9edfced4b4c7..df423b4dd198 100644
+--- a/client/SDL/SDL3/test/TestSoleilTray.cpp
++++ b/client/SDL/SDL3/test/TestSoleilTray.cpp
+@@ -66,6 +66,30 @@ void testIconLifecycle()
+ 	check(!model.clickable(id, beforeReconnect), "stale action crossed reconnect");
+ }
+ 
++void testCreatesIconWithoutImage()
++{
++	Model model;
++	const auto id = key(17, 23);
++	check(model.apply(id, true, { 4, false, "app", {} }), "image-less create must be retained");
++	const auto& item = model.items().at(id);
++	check(!item.image && item.tooltip == "app" && item.version == 4,
++	      "placeholder lost its metadata");
++	check(model.clickable(id, item.serial) != nullptr, "placeholder must receive clicks");
++}
++
++void testUpdateSuppliesMissingImage()
++{
++	Model model;
++	const auto id = key(17, 23);
++	check(model.apply(id, true, { 4, false, "app", {} }), "image-less create must be retained");
++	const auto serial = model.items().at(id).serial;
++	const auto image = std::make_shared<const SdlRailIcon>(SdlRailIcon{ 1, 1, { 10, 20, 30, 255 } });
++	check(model.apply(id, false, { {}, {}, {}, image }), "image update rejected");
++	const auto* updated = model.clickable(id, serial);
++	check(updated && updated->image == image && updated->tooltip == "app" && updated->version == 4,
++	      "image update must preserve the placeholder's identity and metadata");
++}
++
+ template<size_t N>
+ soleil::RailIconBytes bytes(const std::array<uint8_t, N>& array)
+ {
+@@ -108,6 +132,8 @@ int main()
+ {
+ 	testClickMessages();
+ 	testIconLifecycle();
++	testCreatesIconWithoutImage();
++	testUpdateSuppliesMissingImage();
+ 	testDecodeIcon();
+ 	return 0;
+ }

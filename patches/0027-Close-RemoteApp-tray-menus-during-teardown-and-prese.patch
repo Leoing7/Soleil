@@ -1,0 +1,445 @@
+From 2f61271bacba67ecabee342d869c4e341375f238 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:32:22 +0800
+Subject: [PATCH 027/100] Close RemoteApp tray menus during teardown and
+ present fallback rows
+
+---
+ client/SDL/SDL3/sdl_rail.cpp            |   3 +
+ client/SDL/SDL3/sdl_rail_window.cpp     |   8 ++
+ client/SDL/SDL3/sdl_rail_window.hpp     |   3 +
+ client/SDL/SDL3/soleil_rail_icon.cpp    |   2 +-
+ client/SDL/SDL3/soleil_rail_icon.hpp    |   1 +
+ client/SDL/SDL3/soleil_tray.hpp         |  20 +++
+ client/SDL/SDL3/soleil_tray_mac.hpp     |   2 +
+ client/SDL/SDL3/soleil_tray_mac.mm      | 165 +++++++++++++++++++++---
+ client/SDL/SDL3/test/TestSoleilTray.cpp |  18 +++
+ 9 files changed, 205 insertions(+), 17 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index d2a45c886af9..53f8dfda7a63 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -1205,6 +1205,9 @@ UINT SdlRail::server_app_id(RailClientContext* context, const RAIL_GET_APPID_RES
+ 		if (rail->_startPending && rail->takePendingStart(false))
+ 			std::ignore = rail->executeStartProgram();
+ 	}
++#if defined(WITH_SOLEIL_RAIL_TRAY)
++	rail->_tray.ownerAppId(response->windowId, appId);
++#endif
+ 	free(appId);
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return CHANNEL_RC_OK;
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index b0ece45dc452..5b43085e7b67 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -713,6 +713,14 @@ void SdlRailWindow::setVisible(bool visible)
+ 	_visible = visible;
+ }
+ 
++#if defined(WITH_SOLEIL_RAIL_TRAY)
++SdlRailIcon SdlRailWindow::trayIcon() const
++{
++	std::unique_lock lock(_gfxLock);
++	return _icon;
++}
++#endif
++
+ void SdlRailWindow::setIcon(const SdlRailIcon& icon)
+ {
+ 	std::unique_lock lock(_gfxLock);
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 0919211618dc..320546ebf541 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -156,6 +156,9 @@ class SdlRailWindow
+ 	[[nodiscard]] bool visible() const; /* server show state is not SW_HIDE */
+ 	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. */
+ 	void setIcon(const SdlRailIcon& icon);
++#if defined(WITH_SOLEIL_RAIL_TRAY)
++	[[nodiscard]] SdlRailIcon trayIcon() const;
++#endif
+ 
+ 	/* --- main thread only (SDL window ops) --- */
+ 
+diff --git a/client/SDL/SDL3/soleil_rail_icon.cpp b/client/SDL/SDL3/soleil_rail_icon.cpp
+index 7dcb63364f3f..ddd2a15b87e8 100644
+--- a/client/SDL/SDL3/soleil_rail_icon.cpp
++++ b/client/SDL/SDL3/soleil_rail_icon.cpp
+@@ -71,7 +71,7 @@ SdlRailIcon decodeRailIcon(uint32_t width, uint32_t height, uint32_t depth, Rail
+ 	    (depth <= 8 && (palette.size % 4 || palette.size > (4U << depth))))
+ 		return {};
+ 
+-	SdlRailIcon icon{ width, height, std::vector<uint8_t>(4ULL * width * height) };
++	SdlRailIcon icon{ width, height, std::vector<uint8_t>(4ULL * width * height), depth };
+ 	bool hasAlpha = false;
+ 	for (uint32_t y = 0; y < height; ++y)
+ 	{
+diff --git a/client/SDL/SDL3/soleil_rail_icon.hpp b/client/SDL/SDL3/soleil_rail_icon.hpp
+index f15cadb910d2..8491c18a5dc1 100644
+--- a/client/SDL/SDL3/soleil_rail_icon.hpp
++++ b/client/SDL/SDL3/soleil_rail_icon.hpp
+@@ -10,6 +10,7 @@ struct SdlRailIcon
+ 	uint32_t w = 0;
+ 	uint32_t h = 0;
+ 	std::vector<uint8_t> bgra;
++	uint32_t depth = 0;
+ };
+ 
+ namespace soleil
+diff --git a/client/SDL/SDL3/soleil_tray.hpp b/client/SDL/SDL3/soleil_tray.hpp
+index 7c4a32a94399..7e081f6fcd72 100644
+--- a/client/SDL/SDL3/soleil_tray.hpp
++++ b/client/SDL/SDL3/soleil_tray.hpp
+@@ -65,6 +65,18 @@ constexpr uint16_t inputCoordinate(int64_t screen, int32_t displayShift, int32_t
+ 	return static_cast<uint16_t>(std::clamp<int64_t>(screen - displayShift - inputOrigin, 0, last));
+ }
+ 
++enum class IconSource { none, inlineBitmap, cache };
++
++constexpr const char* iconSourceName(IconSource source)
++{
++    switch (source)
++    {
++        case IconSource::inlineBitmap: return "inline";
++        case IconSource::cache: return "cache";
++        default: return "none";
++    }
++}
++
+ struct Item
+ {
+ 	uint64_t serial = 0;
+@@ -72,6 +84,8 @@ struct Item
+ 	bool hidden = false;
+ 	std::string tooltip;
+ 	std::shared_ptr<const SdlRailIcon> image;
++    IconSource imageSource = IconSource::none;
++    uint32_t depth = 0;
+ };
+ 
+ struct Update
+@@ -80,6 +94,8 @@ struct Update
+ 	std::optional<bool> hidden;
+ 	std::optional<std::string> tooltip;
+ 	std::shared_ptr<const SdlRailIcon> image;
++    IconSource imageSource = IconSource::none;
++    uint32_t depth = 0;
+ };
+ 
+ /* Caller serializes the model. Serials distinguish replacements and RAIL resynchronizations. */
+@@ -106,7 +122,11 @@ class Model
+ 		if (update.tooltip)
+ 			value.tooltip = std::move(*update.tooltip);
+ 		if (update.image)
++		{
+ 			value.image = std::move(update.image);
++			value.imageSource = update.imageSource;
++			value.depth = update.depth;
++		}
+ 		return true;
+ 	}
+ 
+diff --git a/client/SDL/SDL3/soleil_tray_mac.hpp b/client/SDL/SDL3/soleil_tray_mac.hpp
+index 1fa3b078ce1b..b738da44b3ed 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.hpp
++++ b/client/SDL/SDL3/soleil_tray_mac.hpp
+@@ -19,6 +19,7 @@ class Tray
+ 	void begin(rdpContext* context);
+ 	void reset();
+ 	void end();
++	void ownerAppId(uint32_t id, const char* appId);
+ 
+ 	static BOOL create(rdpContext* context, const WINDOW_ORDER_INFO* order,
+ 	                   const NOTIFY_ICON_STATE_ORDER* icon);
+@@ -30,6 +31,7 @@ class Tray
+ 	struct State;
+ 	static BOOL apply(rdpContext* context, const WINDOW_ORDER_INFO* order,
+ 	                  const NOTIFY_ICON_STATE_ORDER* icon, bool create);
++	static std::pair<std::string, SdlRailIcon> windowIdentity(SdlRail& rail, uint32_t id);
+ 	static bool sendClick(SdlRail& rail, Key id, uint32_t version, Click click, int x, int y);
+ 
+ 	std::shared_ptr<State> _state;
+diff --git a/client/SDL/SDL3/soleil_tray_mac.mm b/client/SDL/SDL3/soleil_tray_mac.mm
+index 838f5aa41fed..8b3626aa7eb1 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.mm
++++ b/client/SDL/SDL3/soleil_tray_mac.mm
+@@ -112,6 +112,58 @@ - (void)clicked:(NSMenuItem*)sender
+ 	return image.representations.count ? image : nil;
+ }
+ 
++std::string groupLabel(const std::string& appId)
++{
++	auto* label = toNSString(appId);
++	label = [[label stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] lastPathComponent];
++	if ([label.pathExtension caseInsensitiveCompare:@"exe"] == NSOrderedSame)
++		label = label.stringByDeletingPathExtension;
++	else if ([label containsString:@"!"])
++		label = [label componentsSeparatedByString:@"_"].firstObject;
++	return label.UTF8String ?: "";
++}
++
++NSString* rowTitle(NSString* tooltip, NSString* group, uint64_t serial)
++{
++	auto* first = [[tooltip componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet].firstObject
++	    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++	if (first.length == 0)
++		first = group;
++	if (first.length == 0)
++		return [NSString stringWithFormat:@"托盘程序 %llu", static_cast<unsigned long long>(serial)];
++
++	__block NSUInteger length = 0;
++	__block NSUInteger characters = 0;
++	[first enumerateSubstringsInRange:NSMakeRange(0, first.length)
++	                          options:NSStringEnumerationByComposedCharacterSequences | NSStringEnumerationSubstringNotRequired
++	                       usingBlock:^(NSString*, NSRange range, NSRange, BOOL* stop) {
++		if (characters == 40)
++		{
++			*stop = YES;
++			return;
++		}
++		++characters;
++		length = NSMaxRange(range);
++	}];
++	return length < first.length ? [[first substringToIndex:length] stringByAppendingString:@"…"] : first;
++}
++
++NSPoint clickAnchor(NSStatusItem* item)
++{
++	auto* button = item.button;
++	auto* window = button.window;
++	if (!item.isVisible || !(window.occlusionState & NSWindowOcclusionStateVisible))
++		return NSEvent.mouseLocation;
++	const auto screen = [window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
++	const NSPoint point = NSMakePoint(NSMidX(screen), NSMinY(screen));
++	for (NSScreen* display in NSScreen.screens)
++	{
++		if (NSPointInRect(NSMakePoint(NSMidX(screen), NSMidY(screen)), display.frame))
++			return point;
++	}
++	return NSEvent.mouseLocation;
++}
++
+ std::string tooltip(const RAIL_UNICODE_STRING& value)
+ {
+ 	char* utf8 = rail_string_to_utf8_string(&value);
+@@ -172,26 +224,34 @@ void clear(bool disable, bool detach = false)
+ 		{
+ 			const std::lock_guard lock(mutex);
+ 			model.clear();
++			ownerIDs.clear();
+ 			if (disable)
+ 				enabled = false;
+ 			if (detach)
+ 				rail = nullptr;
+ 		}
+-		schedule();
++		if (!disable)
++		{
++			schedule();
++			return;
++		}
++
++		/* SDL dispatch cannot drain until an AppKit menu exits its nested event loop. */
++		auto self = shared_from_this();
++		auto loop = CFRunLoopGetMain();
++		NSArray* modes = @[ (__bridge NSString*)kCFRunLoopCommonModes, NSEventTrackingRunLoopMode ];
++		CFRunLoopPerformBlock(loop, (__bridge CFArrayRef)modes, ^{ self->present(); });
++		CFRunLoopWakeUp(loop);
+ 	}
+ 
+ 	void clicked(Key id, uint64_t serial, Click click)
+ 	{
+-		auto* button = statusItem.button;
+-		auto* window = button.window;
+ 		auto* primary = NSScreen.screens.firstObject;
+-		if (!window || !primary)
++		if (!primary)
+ 			return;
+-		const NSRect screen = [window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+-		/* Cocoa's origin is at the primary screen's lower left. SDL's global points use the
+-		 * primary screen's upper left, including for status items on another display. */
+-		const int x = static_cast<int>(std::lround(NSMidX(screen)));
+-		const int y = static_cast<int>(std::lround(NSMaxY(primary.frame) - NSMinY(screen)));
++		const NSPoint anchor = clickAnchor(statusItem);
++		const int x = static_cast<int>(std::lround(anchor.x));
++		const int y = static_cast<int>(std::lround(NSMaxY(primary.frame) - anchor.y));
+ 		bool accepted = false;
+ 		{
+ 			/* Keep the SdlRail alive for the send. Incoming orders release _windowsLock
+@@ -205,11 +265,12 @@ void clicked(Key id, uint64_t serial, Click click)
+ 			[NSApp activate];
+ 	}
+ 
+-	NSMenuItem* menuItem(Key id, const Item& item, NSString* title, NSImage* image, bool rightClick)
++	NSMenuItem* menuItem(Key id, const Item& item, NSString* title, NSImage* image, NSString* tooltip, bool rightClick)
+ 	{
+ 		auto* row = [[NSMenuItem alloc] initWithTitle:title action:@selector(clicked:) keyEquivalent:@""];
+ 		row.target = action;
+ 		row.image = image;
++		row.toolTip = tooltip;
+ 		row.representedObject = @[ @(id), @(item.serial), @(rightClick) ];
+ 		return row;
+ 	}
+@@ -232,12 +293,33 @@ void fillMenu(NSMenu* menu)
+ 		auto* secondary = [[NSMenu alloc] initWithTitle:@"显示它的菜单…"];
+ 		for (const auto& [id, item] : entries)
+ 		{
+-			auto* title = toNSString(item.tooltip);
+-			if (title.length == 0)
+-				title = [NSString stringWithFormat:@"托盘程序 %llu", static_cast<unsigned long long>(item.serial)];
++			std::pair<std::string, SdlRailIcon> group;
++			{
++				const std::lock_guard lock(mutex);
++				const auto owner = static_cast<uint32_t>(id >> 32);
++				if (rail)
++					group = windowIdentity(*rail, owner);
++				const auto known = ownerIDs.find(owner);
++				if (group.first.empty() && known != ownerIDs.end())
++					group.first = known->second;
++			}
++			auto* tip = toNSString(item.tooltip);
++			auto* title = rowTitle(tip, toNSString(group.first), item.serial);
+ 			auto* image = item.image ? statusImage(*item.image) : nil;
+-			[menu addItem:menuItem(id, item, title, image, false)];
+-			[secondary addItem:menuItem(id, item, title, image, true)];
++			const bool bitmapRendered = image != nil;
++			if (!image && !group.second.bgra.empty())
++				image = statusImage(group.second);
++			const bool groupRendered = !bitmapRendered && image != nil;
++			if (!image)
++				image = [NSImage imageWithSystemSymbolName:@"app" accessibilityDescription:nil];
++			WLog_DBG(TAG, "tray row window=%" PRIu32 " icon=%" PRIu32
++			         " bitmap=%d source=%s size=%ux%u bpp=%u render=%s",
++			         static_cast<uint32_t>(id >> 32), static_cast<uint32_t>(id), !!item.image,
++			         iconSourceName(item.imageSource), item.image ? item.image->w : 0,
++			         item.image ? item.image->h : 0, item.depth,
++			         bitmapRendered ? "bitmap" : groupRendered ? "group" : "symbol");
++			[menu addItem:menuItem(id, item, title, image, tip, false)];
++			[secondary addItem:menuItem(id, item, title, image, tip, true)];
+ 		}
+ 		[menu addItem:NSMenuItem.separatorItem];
+ 		[menu addItemWithTitle:secondary.title action:nil keyEquivalent:@""].submenu = secondary;
+@@ -274,6 +356,7 @@ void present()
+ 		{
+ 			if (statusItem)
+ 			{
++				[statusItem.menu cancelTrackingWithoutAnimation];
+ 				[menuBar removeStatusItem:statusItem];
+ 				statusItem = nil;
+ 				action = nil;
+@@ -323,6 +406,7 @@ void present()
+ 	std::mutex mutex;
+ 	SdlRail* rail;
+ 	Model model;
++	std::map<uint32_t, std::string> ownerIDs;
+ 	std::string deviceName;
+ 	std::string deviceSymbol;
+ 	std::string deviceID;
+@@ -375,6 +459,15 @@ void present()
+ 	_state->clear(true);
+ }
+ 
++void Tray::ownerAppId(uint32_t id, const char* appId)
++{
++	const std::lock_guard lock(_state->mutex);
++	const auto entry = _state->ownerIDs.find(id);
++	if (entry == _state->ownerIDs.end() || !appId)
++		return;
++	entry->second = groupLabel(appId);
++}
++
+ BOOL Tray::create(rdpContext* context, const WINDOW_ORDER_INFO* order,
+                   const NOTIFY_ICON_STATE_ORDER* icon)
+ {
+@@ -440,12 +533,52 @@ void present()
+ 				         order->windowId, order->notifyIconId, cached.cacheId, cached.cacheEntry);
+ 		}
+ 		if (decoded && !decoded->bgra.empty())
++		{
+ 			change.image = std::make_shared<SdlRailIcon>(*decoded);
++			change.imageSource = (flags & WINDOW_ORDER_ICON) ? IconSource::inlineBitmap : IconSource::cache;
++			change.depth = decoded->depth;
++		}
++	}
++	WLog_DBG(TAG, "NotifyIcon order window=%" PRIu32 " icon=%" PRIu32 " source=%s decoded=%d",
++	         order->windowId, order->notifyIconId,
++	         (flags & WINDOW_ORDER_ICON) ? "inline" : ((flags & WINDOW_ORDER_CACHED_ICON) ? "cache" : "none"),
++	         !!change.image);
++	auto& state = *rail->_tray._state;
++	bool requestIdentity = false;
++	if (create)
++	{
++		const std::lock_guard lock(state.mutex);
++		if (state.enabled && state.ownerIDs.size() < 128)
++			requestIdentity = state.ownerIDs.try_emplace(order->windowId).second;
+ 	}
+-	rail->_tray._state->changed(key(order->windowId, order->notifyIconId), create, std::move(change));
++	if (requestIdentity)
++	{
++		const std::lock_guard lock(rail->_windowsLock);
++		if (rail->_rail && rail->_rail->ClientGetAppIdRequest)
++		{
++			const RAIL_GET_APPID_REQ_ORDER request = { order->windowId };
++			(void)rail->_rail->ClientGetAppIdRequest(rail->_rail, &request);
++		}
++	}
++	state.changed(key(order->windowId, order->notifyIconId), create, std::move(change));
+ 	return TRUE;
+ }
+ 
++std::pair<std::string, SdlRailIcon> Tray::windowIdentity(SdlRail& rail, uint32_t id)
++{
++	const std::lock_guard lock(rail._windowsLock);
++	auto* owner = rail.getWindow(id);
++	for (size_t depth = 0; owner && owner->owner() != 0; ++depth)
++	{
++		if (depth >= 32)
++			return {};
++		owner = rail.getWindow(owner->owner());
++	}
++	if (!owner)
++		return {};
++	return { groupLabel(owner->appId()), owner->trayIcon() };
++}
++
+ bool Tray::sendClick(SdlRail& rail, Key id, uint32_t version, Click click, int x, int y)
+ {
+ 	const std::lock_guard lock(rail._windowsLock);
+diff --git a/client/SDL/SDL3/test/TestSoleilTray.cpp b/client/SDL/SDL3/test/TestSoleilTray.cpp
+index 42952ae1f9ab..7c54bd0d9693 100644
+--- a/client/SDL/SDL3/test/TestSoleilTray.cpp
++++ b/client/SDL/SDL3/test/TestSoleilTray.cpp
+@@ -156,6 +156,23 @@ void testMenuClickChoice()
+ 	check(menuClick(true, true) == Click::right, "Option and submenu still send one right click");
+ }
+ 
++void testTrayBitmapSourceSurvivesTooltipUpdates()
++{
++	Model model;
++	const auto id = key(32, 4);
++	Update initial;
++	initial.image = std::make_shared<SdlRailIcon>(SdlRailIcon{ 1, 1, { 0, 0, 0, 255 }, 32 });
++	initial.imageSource = IconSource::cache;
++	initial.depth = 32;
++	check(model.apply(id, true, initial), "tray create with bitmap");
++	Update tooltip;
++	tooltip.tooltip = "Ready";
++	check(model.apply(id, false, tooltip), "tray tooltip update");
++	const auto row = model.menuEntries().front().second;
++	check(row.image != nullptr && row.imageSource == IconSource::cache && row.depth == 32,
++	      "tooltip-only update must retain the bitmap and its source");
++}
++
+ void testDecodeIcon()
+ {
+ 	using soleil::decodeRailIcon;
+@@ -197,6 +214,7 @@ int main()
+ 	testMenuFollowsServerOrderAndUpdates();
+ 	testStaleMenuSelectionIsRejected();
+ 	testMenuClickChoice();
++	testTrayBitmapSourceSurvivesTooltipUpdates();
+ 	testDecodeIcon();
+ 	return 0;
+ }

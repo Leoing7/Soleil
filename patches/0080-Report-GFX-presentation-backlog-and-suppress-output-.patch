@@ -1,0 +1,372 @@
+From 8c635aa42835fca35aa62562cfb3edc0a3cd1922 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:57:38 +0800
+Subject: [PATCH 080/100] Report GFX presentation backlog and suppress output
+ for hidden desktops
+
+RdpgfxClientContext gets an optional GetQueueDepth callback. The SDL3
+client returns the paint batches still waiting behind the frame being
+acknowledged, so a server can lower its frame rate when the Mac falls
+behind; with no backlog the acknowledgement still says "unavailable".
+
+Desktop sessions now also send Suppress Output when every session
+window is hidden, minimized or fully occluded (another Space, covered,
+display asleep), and allow it again with a full refresh when one shows
+up. RemoteApp keeps its own visibility handling. A new or reconnected
+connection starts with output allowed.
+---
+ channels/rdpgfx/client/rdpgfx_main.c          |  7 ++
+ client/SDL/SDL3/sdl_context.cpp               | 91 +++++++++++++++++++
+ client/SDL/SDL3/sdl_context.hpp               |  4 +
+ client/SDL/SDL3/sdl_update.cpp                | 23 +++++
+ client/SDL/SDL3/sdl_update.hpp                |  9 ++
+ .../SDL3/test/TestSoleilSdlPaintUpdates.cpp   | 47 +++++++++-
+ include/freerdp/client/rdpgfx.h               |  8 ++
+ 7 files changed, 188 insertions(+), 1 deletion(-)
+
+diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
+index 13fa8c817bf2..6ac9a6c457e5 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -1442,6 +1442,13 @@ static UINT rdpgfx_recv_end_frame_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStrea
+ 	else
+ 	{
+ 		ack.queueDepth = QUEUE_DEPTH_UNAVAILABLE;
++		if (context && context->GetQueueDepth)
++		{
++			/* Report the presentation backlog so the server can throttle its frame rate.
++			 * 0xFFFFFFFF is reserved for SUSPEND_FRAME_ACKNOWLEDGEMENT. */
++			const UINT32 depth = context->GetQueueDepth(context);
++			ack.queueDepth = (depth == SUSPEND_FRAME_ACKNOWLEDGEMENT) ? depth - 1 : depth;
++		}
+ 
+ 		if ((error = rdpgfx_send_frame_acknowledge_pdu(context, &ack)))
+ 			WLog_Print(gfx->base.log, WLOG_ERROR,
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index c6d080dc5d04..3e5b4d0b9cf1 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -51,6 +51,8 @@
+ #include "dialogs/sdl_dialogs.hpp"
+ #include <freerdp/client/aad_helper.h>
+ #include <freerdp/channels/disp.h>
++#include <freerdp/channels/rdpgfx.h>
++#include <freerdp/client/rdpgfx.h>
+ #include <freerdp/log.h>
+ 
+ #define DESKTOP_STARTUP_TAG CLIENT_TAG("sdl.desktop-startup")
+@@ -300,6 +302,39 @@ BOOL SdlContext::authenticateEx(freerdp* instance, char** username, char** passw
+ 
+ /* Called before a connection is established.
+  * Set all configuration options to support and load channels here. */
++static UINT32 sdl_gfx_queue_depth(RdpgfxClientContext* gfx)
++{
++	WINPR_ASSERT(gfx);
++	auto gdi = static_cast<rdpGdi*>(gfx->custom);
++	if (!gdi || !gdi->context)
++		return QUEUE_DEPTH_UNAVAILABLE;
++	auto sdl = get_context(gdi->context);
++	if (!sdl)
++		return QUEUE_DEPTH_UNAVAILABLE;
++	/* EndFrame has already posted the frame being acknowledged; only frames queued
++	 * behind it are a backlog. Nothing behind it reports "unavailable", as before. */
++	const auto pending = sdl->gfxQueueDepth();
++	return (pending > 1) ? pending - 1 : QUEUE_DEPTH_UNAVAILABLE;
++}
++
++/* Runs in addition to sdl_OnChannelConnectedEventHandler and only adds the optional
++ * queue depth hook, so the frame acknowledgement reports the presentation backlog. */
++static void sdl_OnGfxQueueDepthChannelConnected(void* context, const ChannelConnectedEventArgs* e)
++{
++	WINPR_UNUSED(context);
++	WINPR_ASSERT(e);
++	if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) != 0)
++		return;
++	auto gfx = static_cast<RdpgfxClientContext*>(e->pInterface);
++	if (gfx)
++		gfx->GetQueueDepth = sdl_gfx_queue_depth;
++}
++
++uint32_t SdlContext::gfxQueueDepth() const
++{
++	return _paintUpdates.backlog();
++}
++
+ BOOL SdlContext::preConnect(freerdp* instance)
+ {
+ 	WINPR_ASSERT(instance);
+@@ -338,6 +373,9 @@ BOOL SdlContext::preConnect(freerdp* instance)
+ 	if (PubSub_SubscribeChannelConnected(instance->context->pubSub,
+ 	                                     sdl_OnChannelConnectedEventHandler) < 0)
+ 		return FALSE;
++	if (PubSub_SubscribeChannelConnected(instance->context->pubSub,
++	                                     sdl_OnGfxQueueDepthChannelConnected) < 0)
++		return FALSE;
+ 	if (PubSub_SubscribeChannelDisconnected(instance->context->pubSub,
+ 	                                        sdl_OnChannelDisconnectedEventHandler) < 0)
+ 		return FALSE;
+@@ -572,6 +610,8 @@ void SdlContext::postFinalDisconnect(freerdp* instance)
+ 
+ 	PubSub_UnsubscribeChannelConnected(instance->context->pubSub,
+ 	                                   sdl_OnChannelConnectedEventHandler);
++	PubSub_UnsubscribeChannelConnected(instance->context->pubSub,
++	                                   sdl_OnGfxQueueDepthChannelConnected);
+ 	PubSub_UnsubscribeChannelDisconnected(instance->context->pubSub,
+ 	                                      sdl_OnChannelDisconnectedEventHandler);
+ 	PubSub_UnsubscribeUserNotification(instance->context->pubSub,
+@@ -1669,6 +1709,44 @@ bool SdlContext::allWindowsHidden() const
+ 	                   });
+ }
+ 
++void SdlContext::updateOutputSuppression()
++{
++	if (!_connected)
++		return;
++	auto ctx = context();
++	/* RemoteApp handles its own visibility (sdl_rail_visibility.hpp). */
++	if (freerdp_settings_get_bool(ctx->settings, FreeRDP_RemoteApplicationMode))
++		return;
++	/* Without server support nothing would repaint us after a resume. */
++	if (!freerdp_settings_get_bool(ctx->settings, FreeRDP_SuppressOutput) ||
++	    !ctx->update || !ctx->update->SuppressOutput)
++		return;
++	auto gdi = ctx->gdi;
++	if (!gdi)
++		return;
++
++	std::vector<SDL_WindowFlags> flags;
++	flags.reserve(_windows.size());
++	for (const auto& entry : _windows)
++		flags.push_back(SDL_GetWindowFlags(entry.second.window()));
++	const bool visible = sdl::desktopOutputVisible(flags);
++
++	/* gdi->suppressOutput is the single source of truth (also used by sdl_disp),
++	 * so allow/suppress PDUs are never sent twice. */
++	if (!visible && !gdi->suppressOutput)
++	{
++		if (!redraw(true))
++			WLog_Print(getWLog(), WLOG_WARN, "Failed to send Suppress Output (allow=0)");
++	}
++	else if (visible && gdi->suppressOutput)
++	{
++		if (!redraw(false))
++			WLog_Print(getWLog(), WLOG_WARN, "Failed to send Suppress Output (allow=1)");
++		else if (!requestDesktopRefresh())
++			WLog_Print(getWLog(), WLOG_DEBUG, "Desktop refresh after resume not sent");
++	}
++}
++
+ SdlWindow* SdlContext::getFirstWindow()
+ {
+ 	if (_windows.empty())
+@@ -1934,6 +2012,11 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+ 		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+ 			updateWindowMetrics();
++			updateOutputSuppression();
++			break;
++		case SDL_EVENT_WINDOW_OCCLUDED:
++		case SDL_EVENT_WINDOW_EXPOSED:
++			updateOutputSuppression();
+ 			break;
+ 		case SDL_EVENT_WINDOW_MOUSE_ENTER:
+ 			return restoreCursor();
+@@ -3077,6 +3160,14 @@ void SdlContext::setConnected(bool val)
+ 	}
+ #endif
+ 	_connected = val;
++	if (val)
++	{
++		/* A new or reconnected session starts with display updates allowed on the server. */
++		auto gdi = context()->gdi;
++		if (gdi)
++			gdi->suppressOutput = FALSE;
++		/* Called from the RDP thread; window events re-evaluate visibility on the main thread. */
++	}
+ }
+ 
+ bool SdlContext::isConnected() const
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index d0b0bdb556f5..dbe1d107a89c 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -142,6 +142,10 @@ class SdlContext
+ 	[[nodiscard]] const SdlWindow* getWindowForId(SDL_WindowID id) const;
+ 	[[nodiscard]] SdlWindow* getWindowForId(SDL_WindowID id);
+ 	[[nodiscard]] bool allWindowsHidden() const;
++	/* Suppress/resume server output from desktop (non-RemoteApp) window visibility. */
++	void updateOutputSuppression();
++	/* Decoded frames not yet presented; read from the rdpgfx channel thread. */
++	[[nodiscard]] uint32_t gfxQueueDepth() const;
+ 	[[nodiscard]] SdlWindow* getFirstWindow();
+ 
+ 	[[nodiscard]] bool addDisplayWindow(SDL_DisplayID id);
+diff --git a/client/SDL/SDL3/sdl_update.cpp b/client/SDL/SDL3/sdl_update.cpp
+index b7a703e73c9a..1bbd7d5d1e5e 100644
+--- a/client/SDL/SDL3/sdl_update.cpp
++++ b/client/SDL/SDL3/sdl_update.cpp
+@@ -18,6 +18,9 @@ bool sdl::PaintUpdates::post(const std::vector<SDL_Rect>& rectangles, SDL_Rect d
+ 			_paintTime = 0;
+ 		}
+ 
++		if (_backlog.load(std::memory_order_relaxed) < UINT32_MAX - 1)
++			_backlog.fetch_add(1, std::memory_order_relaxed);
++
+ 		/* All rectangles refer to the latest GDI buffer. Keep their union in a single
+ 		 * batch, even when the main thread is temporarily unable to service events. */
+ 		for (const auto& rect : rectangles)
+@@ -60,6 +63,7 @@ sdl::PaintDamage sdl::PaintUpdates::take(const std::atomic_uint64_t& generation)
+ 		full = std::exchange(_fullDamage, SDL_Rect{});
+ 		damage.generation = _generation;
+ 		damage.paintTime = std::exchange(_paintTime, 0);
++		_backlog.store(0, std::memory_order_relaxed);
+ 	}
+ 	if (damage.generation != generation.load())
+ 		return {};
+@@ -80,3 +84,22 @@ sdl::PaintDamage sdl::PaintUpdates::take(const std::atomic_uint64_t& generation)
+ 	}
+ 	return damage;
+ }
++
++uint32_t sdl::PaintUpdates::backlog() const
++{
++	return _backlog.load(std::memory_order_relaxed);
++}
++
++bool sdl::desktopOutputVisible(const std::vector<SDL_WindowFlags>& windows)
++{
++	if (windows.empty())
++		return true;
++	constexpr SDL_WindowFlags invisible =
++	    SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED;
++	for (const auto flags : windows)
++	{
++		if ((flags & invisible) == 0)
++			return true;
++	}
++	return false;
++}
+diff --git a/client/SDL/SDL3/sdl_update.hpp b/client/SDL/SDL3/sdl_update.hpp
+index a81d249f82b4..a1a413a3e389 100644
+--- a/client/SDL/SDL3/sdl_update.hpp
++++ b/client/SDL/SDL3/sdl_update.hpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ #include <SDL3/SDL_rect.h>
++#include <SDL3/SDL_video.h>
+ #include <freerdp/codec/region.h>
+ 
+ #include "sdl_utils.hpp"
+@@ -26,6 +27,9 @@ namespace sdl
+ 		[[nodiscard]] bool post(const std::vector<SDL_Rect>& rectangles, SDL_Rect desktop,
+ 		                        uint64_t generation, uint64_t paintTime);
+ 
++		/* Number of posts not yet consumed by take(). Safe to call from any thread. */
++		[[nodiscard]] uint32_t backlog() const;
++
+ 		template <class Draw>
+ 		[[nodiscard]] bool handle(const std::atomic_uint64_t& generation, Draw draw)
+ 		{
+@@ -51,5 +55,10 @@ namespace sdl
+ 		SDL_Rect _fullDamage{};
+ 		uint64_t _generation = 0;
+ 		uint64_t _paintTime = 0;
++		std::atomic_uint32_t _backlog{ 0 };
+ 	};
++
++	/* Output may be suppressed only when no desktop window can be seen:
++	 * every window is hidden, minimized or fully occluded. No windows means visible. */
++	[[nodiscard]] bool desktopOutputVisible(const std::vector<SDL_WindowFlags>& windows);
+ }
+diff --git a/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp b/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+index f71401661bd9..63ab5605c7e4 100644
+--- a/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
++++ b/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+@@ -145,6 +145,50 @@ namespace
+ 		       expect(presentations > 0 && presentations < frames,
+ 		              "70 fps was not coalesced with a 16.7 ms presentation delay");
+ 	}
++
++	bool testBacklog()
++	{
++		sdl::PaintUpdates updates;
++		std::atomic_uint64_t generation{ 1 };
++		if (!expect(updates.backlog() == 0, "new backlog was not empty"))
++			return false;
++		/* Frames posted faster than they are presented accumulate. */
++		for (uint32_t frame = 1; frame <= 3; ++frame)
++		{
++			if (!updates.post({ { 0, 0, 4, 4 } }, desktop, 1, frame) ||
++			    !expect(updates.backlog() == frame, "backlog did not rise with posted frames"))
++				return false;
++		}
++		/* Stale-generation posts are dropped and must not count. */
++		if (!updates.post({ { 0, 0, 4, 4 } }, desktop, 0, 9) ||
++		    !expect(updates.backlog() == 3, "stale post was counted"))
++			return false;
++		const bool drawn =
++		    updates.handle(generation, [](const sdl::PaintDamage&) { return true; });
++		(void)queuedUpdates(SDL_GETEVENT);
++		return expect(drawn, "draw failed") &&
++		       expect(updates.backlog() == 0, "backlog was not cleared by take()");
++	}
++
++	bool testOutputVisibility()
++	{
++		constexpr SDL_WindowFlags shown = 0;
++		const bool minimizeRestore = !sdl::desktopOutputVisible({ SDL_WINDOW_MINIMIZED }) &&
++		                             sdl::desktopOutputVisible({ shown });
++		const bool occludeExpose = !sdl::desktopOutputVisible({ SDL_WINDOW_OCCLUDED }) &&
++		                           sdl::desktopOutputVisible({ shown });
++		const bool hidden = !sdl::desktopOutputVisible({ SDL_WINDOW_HIDDEN });
++		const bool oneOfTwo = sdl::desktopOutputVisible({ SDL_WINDOW_MINIMIZED, shown });
++		const bool bothGone =
++		    !sdl::desktopOutputVisible({ SDL_WINDOW_MINIMIZED, SDL_WINDOW_OCCLUDED });
++		const bool none = sdl::desktopOutputVisible({});
++		return expect(minimizeRestore, "minimize/restore visibility incorrect") &&
++		       expect(occludeExpose, "occlude/expose visibility incorrect") &&
++		       expect(hidden, "hidden window counted as visible") &&
++		       expect(oneOfTwo, "one visible window of two must keep output allowed") &&
++		       expect(bothGone, "all windows invisible must suppress") &&
++		       expect(none, "no windows must not suppress");
++	}
+ }
+ 
+ int main()
+@@ -155,7 +199,8 @@ int main()
+ 		std::fprintf(stderr, "Cannot initialize SDL events (%s)\n", SDL_GetError());
+ 		return EXIT_FAILURE;
+ 	}
+-	const bool success = testBatch() && testOverload();
++	const bool success = testBatch() && testOverload() && testBacklog() &&
++	                     testOutputVisibility();
+ 	SDL_Quit();
+ 	return success ? EXIT_SUCCESS : EXIT_FAILURE;
+ }
+diff --git a/include/freerdp/client/rdpgfx.h b/include/freerdp/client/rdpgfx.h
+index 3bcbea7722dd..e8ec0b7dba4f 100644
+--- a/include/freerdp/client/rdpgfx.h
++++ b/include/freerdp/client/rdpgfx.h
+@@ -115,6 +115,11 @@ extern "C"
+ 	typedef UINT (*pcRdpgfxQoeFrameAcknowledge)(
+ 	    RdpgfxClientContext* context, const RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU* qoeFrameAcknowledge);
+ 
++	/** @brief Optional: number of decoded frames that are not yet presented.
++	 *  Reported as queueDepth in RDPGFX_FRAME_ACKNOWLEDGE_PDU (MS-RDPEGFX 2.2.3.3).
++	 *  Called from the channel thread; must be thread-safe. Return 0 if unknown. */
++	typedef UINT32 (*pcRdpgfxGetQueueDepth)(RdpgfxClientContext* context);
++
+ 	typedef UINT (*pcRdpgfxMapWindowForSurface)(RdpgfxClientContext* context, UINT16 surfaceID,
+ 	                                            UINT64 windowID);
+ 	typedef UINT (*pcRdpgfxUnmapWindowForSurface)(RdpgfxClientContext* context, UINT64 windowID);
+@@ -175,6 +180,9 @@ extern "C"
+ 		CRITICAL_SECTION mux;
+ 		rdpCodecs* codecs;
+ 		PROFILER_DEFINE(SurfaceProfiler)
++
++		/* Optional, no locking required. NULL keeps QUEUE_DEPTH_UNAVAILABLE. */
++		WINPR_ATTR_NODISCARD pcRdpgfxGetQueueDepth GetQueueDepth;
+ 	};
+ 
+ 	FREERDP_API void rdpgfx_client_context_free(RdpgfxClientContext* context);

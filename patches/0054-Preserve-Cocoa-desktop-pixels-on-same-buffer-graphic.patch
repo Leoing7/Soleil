@@ -1,0 +1,327 @@
+From d210fbe86e502863cf276dcfa79a1077eb9ed2df Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:27:13 +0800
+Subject: [PATCH 054/100] Preserve Cocoa desktop pixels on same-buffer graphics
+ resets
+
+---
+ client/SDL/SDL3/sdl_context.cpp               | 118 ++++++++++++++++--
+ client/SDL/SDL3/sdl_context.hpp               |  20 +++
+ client/SDL/SDL3/sdl_desktop_startup.hpp       |  33 +++++
+ .../SDL3/test/TestSoleilDesktopStartup.cpp    |  36 ++++++
+ 4 files changed, 200 insertions(+), 7 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 4e33a18048c4..8dc0091030f5 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -49,6 +49,9 @@
+ #include "dialogs/sdl_dialogs.hpp"
+ #include <freerdp/client/aad_helper.h>
+ #include <freerdp/channels/disp.h>
++#include <freerdp/log.h>
++
++#define DESKTOP_STARTUP_TAG CLIENT_TAG("sdl.desktop-startup")
+ 
+ static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
+ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
+@@ -579,7 +582,11 @@ bool SdlContext::createPrimary()
+ 	SDL_Rect surfaceRect = { 0, 0, gdi->width, gdi->height };
+ 	SDL_FillSurfaceRect(_primary.get(), &surfaceRect,
+ 	                    SDL_MapSurfaceRGBA(_primary.get(), 0, 0, 0, 0xff));
+-	++_primaryGeneration;
++	const auto generation = ++_primaryGeneration;
++	WLog_DBG(DESKTOP_STARTUP_TAG,
++	         "Desktop primary rebuilt: generation=%" PRIu64 " size=%dx%d pitch=%" PRIu32
++	         " format=%" PRIu32,
++	         generation, gdi->width, gdi->height, gdi->stride, gdi->dstFormat);
+ 
+ 	soleil::statsResolution(gdi->width, gdi->height);
+ 	return true;
+@@ -595,6 +602,10 @@ bool SdlContext::createWindows()
+ 	const UINT32 windowCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
+ 	const bool cocoa = sdl::utils::isCocoaDriver();
+ 	const bool multimon = freerdp_settings_get_bool(settings, FreeRDP_UseMultimon);
++	_desktopStartupDamage.reset();
++	if (cocoa && !desktopPlaceholder() &&
++	    WLog_IsLevelActive(WLog_Get(DESKTOP_STARTUP_TAG), WLOG_DEBUG))
++		_desktopStartupDamage.emplace();
+ 	_desktopDisplaySlots.clear();
+ 	_desktopSlotMonitors.clear();
+ 	WLog_Print(getWLog(), WLOG_DEBUG,
+@@ -1311,6 +1322,60 @@ void SdlContext::updateMonitorDataFromOffsets()
+ 	}
+ }
+ 
++void SdlContext::recordDesktopStartupDamage(const PaintDamage& damage)
++{
++	auto& startup = *_desktopStartupDamage;
++	if (startup.generation != damage.generation)
++	{
++		startup.generation = damage.generation;
++		startup.complete = true;
++		region16_clear(&startup.region);
++	}
++	const SDL_Rect limits{ 0, 0, UINT16_MAX, UINT16_MAX };
++	for (const auto& rect : damage.rectangles)
++	{
++		SDL_Rect clipped{};
++		if (!SDL_GetRectIntersection(&rect, &limits, &clipped))
++			continue;
++		const RECTANGLE_16 box{ static_cast<UINT16>(clipped.x), static_cast<UINT16>(clipped.y),
++			                    static_cast<UINT16>(clipped.x + clipped.w),
++			                    static_cast<UINT16>(clipped.y + clipped.h) };
++		if (!region16_union_rect(&startup.region, &startup.region, &box))
++		{
++			startup.complete = false;
++			break;
++		}
++	}
++}
++
++void SdlContext::logDesktopStartupDamage(SDL_WindowID id, uint64_t generation, SDL_Rect viewport) const
++{
++	const auto& startup = *_desktopStartupDamage;
++	bool known = startup.complete && startup.generation == generation && viewport.w > 0 &&
++	             viewport.h > 0 && viewport.x + viewport.w <= UINT16_MAX &&
++	             viewport.y + viewport.h <= UINT16_MAX;
++	uint64_t covered = 0;
++	if (known)
++	{
++		REGION16 visible{};
++		region16_init(&visible);
++		const RECTANGLE_16 box{ static_cast<UINT16>(viewport.x), static_cast<UINT16>(viewport.y),
++			                    static_cast<UINT16>(viewport.x + viewport.w),
++			                    static_cast<UINT16>(viewport.y + viewport.h) };
++		known = region16_intersect_rect(&visible, &startup.region, &box);
++		UINT32 count = 0;
++		const auto* rects = region16_rects(&visible, &count);
++		for (UINT32 i = 0; known && i < count; ++i)
++			covered += uint64_t(rects[i].right - rects[i].left) * (rects[i].bottom - rects[i].top);
++		region16_uninit(&visible);
++	}
++	WLog_DBG(DESKTOP_STARTUP_TAG,
++	         "Desktop first frame damage: window=%" PRIu32 " generation=%" PRIu64
++	         " viewport=%d,%d %dx%d covered=%" PRIu64 "/%" PRIu64 " known=%d",
++	         id, generation, viewport.x, viewport.y, viewport.w, viewport.h, covered,
++	         uint64_t(viewport.w) * viewport.h, known);
++}
++
+ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects,
+                               uint64_t stagedGeneration)
+ {
+@@ -1327,7 +1392,19 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 		return true;
+ 	auto surface = _primary.get();
+ 
+-	if (useLocalScale())
++	const bool scaled = useLocalScale();
++	SDL_Point offset{};
++	if (!scaled && freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
++		offset = { window.offsetX(), window.offsetY() };
++	if (stagedGeneration != 0 && _desktopStartupDamage && window.waitingForDesktopFrame())
++	{
++		const auto viewport =
++		    soleil::desktopSourceViewport({ surface->w, surface->h }, { size.w, size.h }, offset,
++		                                  scaled);
++		logDesktopStartupDamage(window.id(), stagedGeneration, viewport);
++	}
++
++	if (scaled)
+ 	{
+ 		window.setOffsetX(0);
+ 		window.setOffsetY(0);
+@@ -1347,9 +1424,6 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	}
+ 	else
+ 	{
+-		SDL_Point offset{ 0, 0 };
+-		if (freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+-			offset = { window.offsetX(), window.offsetY() };
+ 		if (!window.drawRects(surface, offset, rects))
+ 			return false;
+ 	}
+@@ -2517,6 +2591,15 @@ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ 	const bool currentDamage = damage.generation == generation && !rects.empty();
+ 	if (cocoa && currentDamage)
+ 	{
++		if (_desktopStartupDamage)
++		{
++			if (std::any_of(_windows.begin(), _windows.end(), [](const auto& entry)
++			                { return entry.second.waitingForDesktopFrame(); }))
++				recordDesktopStartupDamage(damage);
++			else
++				_desktopStartupDamage.reset();
++		}
++
+ 		const bool multimon = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon);
+ 		for (auto& [id, window] : _windows)
+ 		{
+@@ -2609,9 +2692,30 @@ BOOL SdlContext::desktopResize(rdpContext* context)
+ 
+ 	std::unique_lock lock(sdl->_critical);
+ 	gdi = context->gdi;
+-	if (!gdi_resize(gdi, freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
+-	                freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight)))
++	const auto width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
++	const auto height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
++	const bool sameSize = gdi && width == static_cast<uint32_t>(gdi->width) &&
++	                      height == static_cast<uint32_t>(gdi->height);
++	if (!gdi_resize(gdi, width, height))
+ 		return FALSE;
++	const auto* surface = sdl->_primary.get();
++	const bool ordinaryCocoaDesktop = sdl::utils::isCocoaDriver() && !sdl->desktopPlaceholder();
++	/* ResetGraphics can announce the same size without reallocating the GDI primary. */
++	if (sameSize && surface && gdi->dstFormat == PIXEL_FORMAT_BGRA32 &&
++	    soleil::canReuseDesktopPrimary(
++	        ordinaryCocoaDesktop,
++	        { surface->pixels, surface->w, surface->h, surface->pitch, surface->format },
++	        { gdi->primary_buffer, gdi->width, gdi->height, static_cast<int>(gdi->stride),
++	          sdl->pixelFormat() }))
++	{
++		WLog_DBG(DESKTOP_STARTUP_TAG,
++		         "Desktop primary reused: generation=%" PRIu64 " size=%dx%d pitch=%" PRIu32
++		         " format=%" PRIu32,
++		         sdl->_primaryGeneration.load(), gdi->width, gdi->height, gdi->stride,
++		         gdi->dstFormat);
++		soleil::statsResolution(gdi->width, gdi->height);
++		return TRUE;
++	}
+ 	return sdl->createPrimary();
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index cf0370afd3b9..fb0956679d77 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -31,6 +31,7 @@
+ #include <atomic>
+ 
+ #include <freerdp/freerdp.h>
++#include <freerdp/codec/region.h>
+ 
+ #include <SDL3/SDL.h>
+ 
+@@ -233,6 +234,8 @@ class SdlContext
+ 	void deleteDisplay(SDL_DisplayID id);
+ 
+ 	[[nodiscard]] bool createPrimary();
++	void recordDesktopStartupDamage(const PaintDamage& damage);
++	void logDesktopStartupDamage(SDL_WindowID id, uint64_t generation, SDL_Rect viewport) const;
+ 	[[nodiscard]] std::string windowTitle() const;
+ 	[[nodiscard]] bool waitForWindowsCreated();
+ 
+@@ -263,6 +266,23 @@ class SdlContext
+ 	std::mutex _queue_mux;
+ 	std::queue<std::tuple<std::vector<SDL_Rect>, uint64_t, uint64_t>> _queue;
+ 	std::atomic<uint64_t> _primaryGeneration = 0;
++	struct StartupDamage
++	{
++		REGION16 region{};
++		uint64_t generation = 0;
++		bool complete = true;
++		StartupDamage()
++		{
++			region16_init(&region);
++		}
++		StartupDamage(const StartupDamage&) = delete;
++		StartupDamage& operator=(const StartupDamage&) = delete;
++		~StartupDamage()
++		{
++			region16_uninit(&region);
++		}
++	};
++	std::optional<StartupDamage> _desktopStartupDamage; /* SDL thread, debug only */
+ 	/* SDL */
+ 	bool _fullscreen = false;
+ 	bool _resizeable = false;
+diff --git a/client/SDL/SDL3/sdl_desktop_startup.hpp b/client/SDL/SDL3/sdl_desktop_startup.hpp
+index 8b8e64539c6b..b1a753d92278 100644
+--- a/client/SDL/SDL3/sdl_desktop_startup.hpp
++++ b/client/SDL/SDL3/sdl_desktop_startup.hpp
+@@ -8,6 +8,39 @@
+ 
+ namespace soleil
+ {
++struct DesktopPrimaryIdentity
++{
++	const void* pixels;
++	int width;
++	int height;
++	int pitch;
++	SDL_PixelFormat format;
++};
++
++inline bool canReuseDesktopPrimary(bool ordinaryCocoaDesktop, const DesktopPrimaryIdentity& current,
++                                  const DesktopPrimaryIdentity& requested)
++{
++	return ordinaryCocoaDesktop && current.pixels && current.pixels == requested.pixels &&
++	       current.width == requested.width && current.height == requested.height &&
++	       current.pitch == requested.pitch && current.format == requested.format;
++}
++
++inline SDL_Rect desktopSourceViewport(SDL_Point primary, SDL_Point window, SDL_Point offset,
++                                      bool scaled)
++{
++	if (scaled)
++		return { 0, 0, primary.x, primary.y };
++
++	const auto left = std::max<int64_t>(0, -int64_t{ offset.x });
++	const auto top = std::max<int64_t>(0, -int64_t{ offset.y });
++	const auto right = std::min<int64_t>(primary.x, int64_t{ window.x } - offset.x);
++	const auto bottom = std::min<int64_t>(primary.y, int64_t{ window.y } - offset.y);
++	if (right <= left || bottom <= top)
++		return {};
++	return { static_cast<int>(left), static_cast<int>(top), static_cast<int>(right - left),
++		     static_cast<int>(bottom - top) };
++}
++
+ struct DesktopDisplaySlot
+ {
+ 	SDL_DisplayID display;
+diff --git a/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp b/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+index d7d60fadfdd9..96ab39c0b47e 100644
+--- a/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
++++ b/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+@@ -48,5 +48,41 @@ int main()
+ 	require(primaryFrame.ready(2), "damage to the new primary enables display");
+ 	primaryFrame.observe(0);
+ 	require(!primaryFrame.ready(2), "entering RAIL invalidates the desktop frame");
++
++	int oldBuffer = 0;
++	int replacementBuffer = 0;
++	const soleil::DesktopPrimaryIdentity current{ &oldBuffer, 1000, 500, 4000,
++		                                          SDL_PIXELFORMAT_BGRA32 };
++	require(soleil::canReuseDesktopPrimary(true, current, current),
++	        "same-size ordinary Cocoa desktop reset may preserve decoded pixels");
++	require(!soleil::canReuseDesktopPrimary(false, current, current),
++	        "RemoteApp, crop, and non-Cocoa mode retain the rebuild path");
++	auto changed = current;
++	changed.pixels = &replacementBuffer;
++	require(!soleil::canReuseDesktopPrimary(true, current, changed),
++	        "same-size replacement buffer has no retained pixels");
++	changed = current;
++	changed.width = 999;
++	require(!soleil::canReuseDesktopPrimary(true, current, changed),
++	        "a resized primary rebuilds its wrapper even with the same address");
++	changed = current;
++	changed.pitch = 4032;
++	require(!soleil::canReuseDesktopPrimary(true, current, changed),
++	        "a changed pitch invalidates the old SDL surface");
++	changed = current;
++	changed.format = SDL_PIXELFORMAT_RGBA32;
++	require(!soleil::canReuseDesktopPrimary(true, current, changed),
++	        "a changed pixel format invalidates the old SDL surface");
++
++	const auto windowed = soleil::desktopSourceViewport({ 2000, 1200 }, { 960, 600 }, {}, false);
++	require(windowed.x == 0 && windowed.y == 0 && windowed.w == 960 && windowed.h == 600,
++	        "a windowed one-to-one desktop need not show the full source");
++	const auto scaled = soleil::desktopSourceViewport({ 2000, 1200 }, { 960, 600 }, {}, true);
++	require(scaled.x == 0 && scaled.y == 0 && scaled.w == 2000 && scaled.h == 1200,
++	        "smart sizing samples the whole desktop");
++	const auto right = soleil::desktopSourceViewport({ 2000, 1200 }, { 1100, 800 }, { -1000, -500 },
++	                                                 false);
++	require(right.x == 1000 && right.y == 500 && right.w == 1000 && right.h == 700,
++	        "a multimon viewport is offset and clipped to the GDI bounds");
+ 	return EXIT_SUCCESS;
+ }

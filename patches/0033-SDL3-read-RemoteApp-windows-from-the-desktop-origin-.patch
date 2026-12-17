@@ -1,0 +1,80 @@
+From 369cf0543e463898f7521aff492154c6baceb323 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:39:57 +0800
+Subject: [PATCH 033/100] SDL3: read RemoteApp windows from the desktop origin,
+ not the primary's
+
+With a monitor above or left of the primary, the GFX primary surface
+starts at the desktop's top left while RAIL window rects are relative to
+the primary monitor. Windows without a mapped surface copied another
+monitor's area and showed black. Offset the legacy copy by the origin.
+---
+ client/SDL/SDL3/sdl_rail.cpp        |  1 +
+ client/SDL/SDL3/sdl_rail_window.cpp | 11 +++++++++++
+ client/SDL/SDL3/sdl_rail_window.hpp |  5 +++++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index cb372fda444b..cb9367ff290e 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -466,6 +466,7 @@ SdlRailWindow* SdlRail::addWindow(uint64_t id, const SDL_Rect& rect)
+ 	auto res = _windows.emplace(std::piecewise_construct, std::forward_as_tuple(id),
+ 	                            std::forward_as_tuple(id, rect));
+ 	res.first->second.setLocalShift(_localShift);
++	res.first->second.setDesktopOrigin(_inputOrigin);
+ 	return &res.first->second;
+ }
+ 
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index e58bafee018f..005910e519b0 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -548,6 +548,12 @@ void SdlRailWindow::setLocalShift(const SDL_Point& shift)
+ 	_localShift = shift;
+ }
+ 
++void SdlRailWindow::setDesktopOrigin(const SDL_Point& origin)
++{
++	std::unique_lock lock(_gfxLock);
++	_desktopOrigin = origin;
++}
++
+ /* Surface blit offset within the local window (content anchor when maximized). */
+ SDL_Point SdlRailWindow::blitOffset() const
+ {
+@@ -1687,6 +1693,11 @@ bool SdlRailWindow::paintLegacy(SDL_Surface* primary, const std::vector<SDL_Rect
+ 		rect = _windowRect;
+ 		bi = _appliedInsets;
+ 		vis = _visRects;
++		/* The primary surface starts at the desktop's top left, not at the primary monitor:
++		 * with a display above or left of it, reading at the window rect alone would copy
++		 * another monitor's area (black). */
++		rect.x -= _desktopOrigin.x;
++		rect.y -= _desktopOrigin.y;
+ 	}
+ 
+ 	if (vis.empty())
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 6dc65ccaa97e..9a808511c58b 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -146,6 +146,10 @@ class SdlRailWindow
+ 	/* Inverse of outerRect(): strip insets() off a local outer rect to recover the server rect. */
+ 	[[nodiscard]] SDL_Rect serverRect(const SDL_Rect& outer) const;
+ 	void setLocalShift(const SDL_Point& shift);
++	/* Top left of the remote desktop in window coordinates (<= 0 with a monitor left of or
++	 * above the primary). The shared primary surface starts there, window rects at the
++	 * primary monitor's origin. */
++	void setDesktopOrigin(const SDL_Point& origin);
+ 
+ 	void setStyle(uint32_t style, uint32_t exStyle);
+ 	void setTitle(const std::string& title);
+@@ -284,6 +288,7 @@ class SdlRailWindow
+ 	std::unique_ptr<SdlWindow> _win; /* local window+renderer (lazy, main thread) */
+ 	SDL_Rect _windowRect;            /* server offset/size */
+ 	SDL_Point _localShift = { 0, 0 }; /* Offset applied to local window coordinates */
++	SDL_Point _desktopOrigin = { 0, 0 }; /* see setDesktopOrigin */
+ 	uint32_t _style = 0;
+ 	uint32_t _exStyle = 0;
+ 	/* The shadow-rule suppression report in reconcile is once per window. */

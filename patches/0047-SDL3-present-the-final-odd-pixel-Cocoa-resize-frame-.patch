@@ -1,0 +1,245 @@
+From b95ed5c974ac22083542b96e590d4733d9419157 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:55:15 +0800
+Subject: [PATCH 047/100] SDL3: present the final odd-pixel Cocoa resize frame
+ immediately
+
+(cherry picked from commit b0ea6e2f2f3cfd133a7320f73940b5ce4226ba82)
+---
+ client/SDL/SDL3/sdl_rail_platform.cpp         |  3 +-
+ .../SDL/SDL3/sdl_rail_platform_geometry.hpp   | 23 ++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp           | 59 ++++++++++++-------
+ client/SDL/SDL3/sdl_rail_window.hpp           |  4 +-
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  | 24 ++++++++
+ 5 files changed, 90 insertions(+), 23 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index f1684c365dcc..e44ea3bf1605 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -112,8 +112,7 @@ float railScale()
+ 
+ int railLengthToLocal(int server)
+ {
+-	const double s = railScale();
+-	return static_cast<int>(std::ceil(static_cast<double>(server) / s));
++	return railLengthToLocalAtScale(server, railScale());
+ }
+ 
+ SDL_Rect railToLocal(const SDL_Rect& server)
+diff --git a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+index 291f0a77affe..42431cd5d373 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ #include <limits>
+ #include <optional>
+@@ -27,6 +28,28 @@
+ 		     previous.h + (current.h - roundedPrevious.h) };
+ }
+ 
++[[nodiscard]] inline int railLengthToLocalAtScale(int server, double scale)
++{
++	return static_cast<int>(std::ceil(static_cast<double>(server) / scale));
++}
++
++/* Match the final RAIL extent before allowing Cocoa's backing-pixel rounding. */
++[[nodiscard]] inline bool railCocoaResizeFrameMatches(const SDL_Point& target,
++                                                      const SDL_Point& frame,
++                                                      const SDL_Point& backing, double scale,
++                                                      double density)
++{
++	if (frame.x <= 0 || frame.y <= 0 || frame.x != target.x || frame.y != target.y)
++		return false;
++	if (frame.x == backing.x && frame.y == backing.y)
++		return true;
++	if (scale <= 1.0 || scale != density)
++		return false;
++	const auto quantized = [scale](int length)
++	{ return std::round(railLengthToLocalAtScale(length, scale) * scale); };
++	return quantized(target.x) == backing.x && quantized(target.y) == backing.y;
++}
++
+ [[nodiscard]] inline bool railCocoaResizePriorEcho(const SDL_Rect& prior, const SDL_Rect& current,
+                                                    const SDL_Rect& received, uint64_t now,
+                                                    uint64_t deadline)
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index d1a5a182a583..f4fac822dd88 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -222,7 +222,15 @@ void SdlRailWindow::updateWindowRect(const SDL_Rect& rect)
+ 	_cocoaResizeEchoUntil = 0;
+ 	/* A resize recreates the render target, so the content needs a full re-copy. */
+ 	if ((rect.w != _windowRect.w) || (rect.h != _windowRect.h))
++	{
+ 		_painted = false;
++		if (_cocoaResizeFrameTarget)
++		{
++			/* An accepted window order replaces our native resize target. */
++			clearResizeFrameWait();
++			_needsFullBlit = true;
++		}
++	}
+ 	_windowRect = rect;
+ 	/* Mark dirty even if frozen/maximized so pending restore rect applies upon unfreeze. */
+ 	_geometryDirty = true;
+@@ -298,7 +306,9 @@ void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect, bool cocoaNativeRes
+ 	/* A resize drag ends here; the server surface still has the pre-drag size. */
+ 	_awaitingFrameUntil =
+ 	    (_localMoveActive && _localMoveIsResize) ? (SDL_GetTicks() + kAwaitServerFrameMs) : 0;
+-	_cocoaResizeFramePending = cocoaNativeResize && changed && _awaitingFrameUntil != 0;
++	_cocoaResizeFrameTarget.reset();
++	if (cocoaNativeResize && changed && _awaitingFrameUntil != 0)
++		_cocoaResizeFrameTarget = SDL_Point{ rect.w, rect.h };
+ 	_localMoveActive = false;
+ 	_needsFullBlit = true;
+ 	/* Repaint real content (clear placeholder). */
+@@ -1366,13 +1376,8 @@ void SdlRailWindow::setServerState(StateSync& s, bool m)
+ 	if (m != s.server)
+ 	{
+ 		_cocoaResizeEchoUntil = 0;
+-		if (_cocoaResizeFramePending)
+-		{
+-			_cocoaResizeFramePending = false;
+-			_awaitingFrameUntil = 0;
+-			_resizeAnchorRight = false;
+-			_resizeAnchorBottom = false;
+-		}
++		if (_cocoaResizeFrameTarget)
++			clearResizeFrameWait();
+ 		s.server = m;
+ 		s.dirty = true;
+ 	}
+@@ -1513,6 +1518,14 @@ bool SdlRailWindow::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	return ok;
+ }
+ 
++void SdlRailWindow::clearResizeFrameWait()
++{
++	_resizeAnchorRight = false;
++	_resizeAnchorBottom = false;
++	_awaitingFrameUntil = 0;
++	_cocoaResizeFrameTarget.reset();
++}
++
+ /* Caller holds _gfxLock. Blits the window-mapped GFX surface via the shared SdlWindow path. */
+ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ {
+@@ -1532,13 +1545,21 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	if ((_visRects.size() == 1) && (_visRects.at(0).w == gw) && (_visRects.at(0).h == gh))
+ 		_gfxVisOrigin = { _visRects.at(0).x, _visRects.at(0).y };
+ 	/* Server surface caught up with the content area: the drag is fully settled. */
+-	if (!_localMoveActive && (cw == gw) && (ch == gh))
++	const bool exactBacking = cw == gw && ch == gh;
++	bool frameMatches = exactBacking;
++	if (!_localMoveActive && _cocoaResizeFrameTarget)
+ 	{
+-		_resizeAnchorRight = false;
+-		_resizeAnchorBottom = false;
+-		_awaitingFrameUntil = 0;
+-		_cocoaResizeFramePending = false;
++		frameMatches =
++		    railCocoaResizeFrameMatches(*_cocoaResizeFrameTarget, { gw, gh }, { cw, ch },
++		                                railScale(), SDL_GetWindowPixelDensity(_win->window()));
++		if (frameMatches && !exactBacking)
++		{
++			WLog_DBG(TAG, "Cocoa resize frame matched id=0x%08" PRIx64 " gfx=%dx%d backing=%dx%d",
++			         _id, gw, gh, cw, ch);
++		}
+ 	}
++	if (!_localMoveActive && frameMatches)
++		clearResizeFrameWait();
+ 	/* Timeout safety net for server resize frame anchoring. */
+ 	if ((_awaitingFrameUntil != 0) && (SDL_GetTicks() > _awaitingFrameUntil))
+ 	{
+@@ -1546,13 +1567,11 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		         static_cast<uint32_t>(_id), cw, ch, gw, gh);
+ 		_awaitingFrameUntil = 0;
+ 		/* Adopt server surface dimensions if resize was clamped. */
+-		if (_cocoaResizeFramePending)
++		if (_cocoaResizeFrameTarget)
+ 		{
+ 			/* An old surface is not a resize rejection. Only a window order can
+ 			 * supersede the last native Cocoa geometry. */
+-			_cocoaResizeFramePending = false;
+-			_resizeAnchorRight = false;
+-			_resizeAnchorBottom = false;
++			clearResizeFrameWait();
+ 			_needsFullBlit = true;
+ 		}
+ 		else if ((cw != gw) || (ch != gh))
+@@ -1571,9 +1590,9 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	}
+ 
+ 	/* Keep stale frame anchored while awaiting server GFX surface. */
+-	const bool awaitingServerResize = (_awaitingFrameUntil != 0) && ((cw != gw) || (ch != gh));
+-	const bool localResize = awaitingServerResize ||
+-	                         (_localMoveActive && (_localMoveIsResize || (cw != gw) || (ch != gh)));
++	const bool awaitingServerResize = _awaitingFrameUntil != 0 && !frameMatches;
++	const bool localResize =
++	    awaitingServerResize || (_localMoveActive && (_localMoveIsResize || !exactBacking));
+ 
+ 	/* Window or surface size changed outside a drag: repaint once even without damage. */
+ 	const bool winResized = (ww != _lastWinW) || (wh != _lastWinH);
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 6775c1aa10c9..1077115b0011 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -287,6 +287,7 @@ class SdlRailWindow
+ 	[[nodiscard]] SDL_Rect bandInsets() const;      /* caller holds _gfxLock */
+ 	[[nodiscard]] SDL_Point blitOffset() const;     /* caller holds _gfxLock */
+ 	[[nodiscard]] SDL_Rect targetOuterRect() const; /* caller holds _gfxLock */
++	void clearResizeFrameWait();                    /* caller holds _gfxLock */
+ 	bool create(SDL_Window* parent, const SDL_Rect& parentRect);
+ 	bool paintGfx(SDL_PixelFormat format);
+ 	bool paintLegacy(SDL_Surface* primary, const std::vector<SDL_Rect>& damage);
+@@ -362,7 +363,8 @@ class SdlRailWindow
+ 	bool _resizeAnchorBottom = false; /* anchor stale frame to the bottom edge (top-side resize) */
+ 	/* Timeout deadline for anchored frames during resize completion. */
+ 	uint64_t _awaitingFrameUntil = 0;
+-	bool _cocoaResizeFramePending = false;
++	std::optional<SDL_Point>
++	    _cocoaResizeFrameTarget; /* final server content size reported locally */
+ 	SDL_Rect _cocoaResizePriorRect{};
+ 	uint64_t _cocoaResizeEchoUntil = 0;
+ 	/* Deadline for the server's post-restore rect; 0 when none is awaited. */
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index f76f582321f7..f246f106def7 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -51,6 +51,30 @@ int main()
+ 	       railCocoaNativeResizeRect({ -181, 479, 941, 853 }, { -182, 480, 942, 854 },
+ 	                                 { -202, 450, 962, 884 }),
+ 	       { -201, 449, 961, 883 });
++	constexpr SDL_Point firstFrame{ 2748, 1659 };
++	constexpr SDL_Point firstBacking{ 2748, 1660 };
++	constexpr SDL_Point secondFrame{ 2640, 1585 };
++	constexpr SDL_Point secondBacking{ 2640, 1586 };
++	expect("the final 1659-pixel RAIL frame rounds to 830 logical points",
++	       railCocoaResizeFrameMatches(firstFrame, firstFrame, firstBacking, 2, 2));
++	expect("the final 1585-pixel RAIL frame rounds to 793 logical points",
++	       railCocoaResizeFrameMatches(secondFrame, secondFrame, secondBacking, 2, 2));
++	expect("the same quantization applies on both axes",
++	       railCocoaResizeFrameMatches({ 2747, 1659 }, { 2747, 1659 }, firstBacking, 2, 2));
++	expect("the actual prior frame stays stale when a new final size was reported",
++	       !railCocoaResizeFrameMatches(secondFrame, firstFrame, secondBacking, 2, 2));
++	expect("matching backing size does not make an unexpected server frame current",
++	       !railCocoaResizeFrameMatches(firstFrame, firstBacking, firstBacking, 2, 2));
++	expect("an arbitrary one-pixel difference does not qualify for Retina rounding",
++	       !railCocoaResizeFrameMatches(firstBacking, firstBacking, firstFrame, 2, 2));
++	expect("the physical backing must agree with the session scale",
++	       !railCocoaResizeFrameMatches(firstFrame, firstFrame, firstBacking, 2, 1));
++	expect("no size adjustment when the session negotiated one pixel per point",
++	       !railCocoaResizeFrameMatches(firstFrame, firstFrame, firstBacking, 1, 2));
++	expect("an exact reported frame works in a one-pixel-per-point session",
++	       railCocoaResizeFrameMatches(firstFrame, firstFrame, firstFrame, 1, 1));
++	expect("invalid surface dimensions cannot settle a Cocoa resize",
++	       !railCocoaResizeFrameMatches({ 0, 0 }, { 0, 0 }, { 0, 0 }, 2, 2));
+ 	expect("a late copy of the starting rect cannot override the completed resize",
+ 	       railCocoaResizePriorEcho(lastReported, nativeFinal, lastReported, 100, 1000));
+ 	expect("the final resize acknowledgement must be accepted",

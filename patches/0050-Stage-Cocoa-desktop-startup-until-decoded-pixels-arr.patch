@@ -1,0 +1,860 @@
+From aa93810f1cdece70f8dac6f87b5080b9eb67ac1a Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:03:52 +0800
+Subject: [PATCH 050/100] Stage Cocoa desktop startup until decoded pixels
+ arrive
+
+(cherry picked from commit f096bd7ec49b65037a7f82852484d3a1b05ec182)
+---
+ client/SDL/SDL3/CMakeLists.txt                |   3 +
+ client/SDL/SDL3/sdl_context.cpp               | 217 +++++++++++++++---
+ client/SDL/SDL3/sdl_context.hpp               |  11 +-
+ client/SDL/SDL3/sdl_desktop_startup.hpp       |  68 ++++++
+ client/SDL/SDL3/sdl_disp.cpp                  |  17 ++
+ client/SDL/SDL3/sdl_freerdp.cpp               |   4 +-
+ client/SDL/SDL3/sdl_utils.cpp                 |   9 +-
+ client/SDL/SDL3/sdl_utils.hpp                 |   1 +
+ client/SDL/SDL3/sdl_window.cpp                |  80 ++++++-
+ client/SDL/SDL3/sdl_window.hpp                |  14 ++
+ .../SDL3/test/TestSoleilDesktopStartup.cpp    |  52 +++++
+ 11 files changed, 434 insertions(+), 42 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_desktop_startup.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 52d8051f7faf..b8cd41b3a446 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -243,4 +243,7 @@ if(BUILD_TESTING)
+   add_executable(TestSoleilRailDragGeometry test/TestSoleilRailDragGeometry.cpp)
+   target_link_libraries(TestSoleilRailDragGeometry PRIVATE SDL3::Headers)
+   add_test(NAME TestSoleilRailDragGeometry COMMAND TestSoleilRailDragGeometry)
++  add_executable(TestSoleilDesktopStartup test/TestSoleilDesktopStartup.cpp)
++  target_link_libraries(TestSoleilDesktopStartup PRIVATE SDL3::Headers)
++  add_test(NAME TestSoleilDesktopStartup COMMAND TestSoleilDesktopStartup)
+ endif()
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index e1fcc223c9c2..e228449b4e71 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -511,9 +511,11 @@ BOOL SdlContext::postConnect(freerdp* instance)
+ 
+ 	if (!sdl->setResizeable(false))
+ 		return FALSE;
+-	if (!sdl->setFullscreen(freerdp_settings_get_bool(context->settings, FreeRDP_Fullscreen) ||
+-	                            freerdp_settings_get_bool(context->settings, FreeRDP_UseMultimon),
+-	                        true))
++	const bool fullscreen = freerdp_settings_get_bool(context->settings, FreeRDP_Fullscreen) ||
++	                        freerdp_settings_get_bool(context->settings, FreeRDP_UseMultimon);
++	const bool showFullscreen = fullscreen &&
++	                            (!sdl::utils::isCocoaDriver() || !sdl->desktopPlaceholder());
++	if (!sdl->setFullscreen(showFullscreen, true))
+ 		return FALSE;
+ 	sdl->setConnected(true);
+ 	soleil::emit(
+@@ -577,6 +579,7 @@ bool SdlContext::createPrimary()
+ 	SDL_Rect surfaceRect = { 0, 0, gdi->width, gdi->height };
+ 	SDL_FillSurfaceRect(_primary.get(), &surfaceRect,
+ 	                    SDL_MapSurfaceRGBA(_primary.get(), 0, 0, 0, 0xff));
++	++_primaryGeneration;
+ 
+ 	soleil::statsResolution(gdi->width, gdi->height);
+ 	return true;
+@@ -590,6 +593,10 @@ bool SdlContext::createWindows()
+ 	ScopeGuard guard1([&]() { _windowsCreatedEvent.set(); });
+ 
+ 	const UINT32 windowCount = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
++	const bool cocoa = sdl::utils::isCocoaDriver();
++	const bool multimon = freerdp_settings_get_bool(settings, FreeRDP_UseMultimon);
++	_desktopDisplaySlots.clear();
++	_desktopSlotMonitors.clear();
+ 	WLog_Print(getWLog(), WLOG_DEBUG,
+ 	           "Creating desktop windows: monitor count=%" PRIu32 ", window count=%" PRIuz,
+ 	           windowCount, _windows.size());
+@@ -633,8 +640,7 @@ bool SdlContext::createWindows()
+ 
+ 		Uint32 w = WINPR_ASSERTING_INT_CAST(Uint32, monitor->width);
+ 		Uint32 h = WINPR_ASSERTING_INT_CAST(Uint32, monitor->height);
+-		if (!(freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) ||
+-		      freerdp_settings_get_bool(settings, FreeRDP_Fullscreen)))
++		if (!(multimon || freerdp_settings_get_bool(settings, FreeRDP_Fullscreen)))
+ 		{
+ 			if (_windowWidth > 0)
+ 				w = _windowWidth;
+@@ -649,13 +655,12 @@ bool SdlContext::createWindows()
+ 
+ 		Uint32 flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+ 
+-		if (freerdp_settings_get_bool(settings, FreeRDP_Fullscreen) &&
+-		    !freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
++		if (!cocoa && !multimon && freerdp_settings_get_bool(settings, FreeRDP_Fullscreen))
+ 		{
+ 			flags |= SDL_WINDOW_FULLSCREEN;
+ 		}
+ 
+-		if (freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
++		if (multimon)
+ 		{
+ 			flags |= SDL_WINDOW_BORDERLESS;
+ 		}
+@@ -663,19 +668,29 @@ bool SdlContext::createWindows()
+ 		if (!freerdp_settings_get_bool(settings, FreeRDP_Decorations))
+ 			flags |= SDL_WINDOW_BORDERLESS;
+ 
+-		/* RemoteApp: the desktop only shows when needed (drawToWindows). */
+-		if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
++		/* Native fullscreen on Cocoa enters a Space, even for an unpainted window. */
++		if (cocoa || desktopPlaceholder())
+ 			flags |= SDL_WINDOW_HIDDEN;
+-#if defined(WITH_SOLEIL_CROP)
+-		/* Crop mode never shows the desktop window. */
+-		if (soleil::crop::enabled())
+-			flags |= SDL_WINDOW_HIDDEN;
+-#endif
+ 
+ 		auto did = WINPR_ASSERTING_INT_CAST(SDL_DisplayID, id);
+ 		auto window = SdlWindow::create(did, title, flags, w, h);
++		if (cocoa)
++		{
++			window.stageDesktopFrame();
++			if (multimon)
++			{
++				window.setMonitor(*monitor);
++				if (!desktopPlaceholder())
++				{
++					SDL_Rect bounds{};
++					std::ignore = SDL_GetDisplayBounds(did, &bounds);
++					_desktopDisplaySlots.push_back({ did, bounds });
++					_desktopSlotMonitors.push_back(*monitor);
++				}
++			}
++		}
+ 
+-		if (freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
++		if (multimon)
+ 		{
+ 			window.setOffsetX(originX - monitor->x);
+ 			window.setOffsetY(originY - monitor->y);
+@@ -1296,7 +1311,7 @@ void SdlContext::updateMonitorDataFromOffsets()
+ 	}
+ }
+ 
+-bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects)
++bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects, bool present)
+ {
+ 	if (!isConnected())
+ 		return true;
+@@ -1336,7 +1351,8 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 			return false;
+ 	}
+ 
+-	window.updateSurface();
++	if (present)
++		window.updateSurface();
+ 	return true;
+ }
+ 
+@@ -1371,6 +1387,108 @@ bool SdlContext::addDisplayWindow(SDL_DisplayID id)
+ 	return true;
+ }
+ 
++bool SdlContext::desktopPlaceholder() const
++{
++#if defined(WITH_SOLEIL_CROP)
++	if (soleil::crop::enabled())
++		return true;
++#endif
++	return freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode);
++}
++
++bool SdlContext::syncCocoaDisplayWindows()
++{
++	int count = 0;
++	std::unique_ptr<SDL_DisplayID, decltype(&SDL_free)> displays(SDL_GetDisplays(&count), SDL_free);
++	if (!displays || _desktopDisplaySlots.empty())
++		return true;
++
++	std::vector<soleil::DesktopDisplaySlot> attached;
++	for (int i = 0; i < count; ++i)
++	{
++		const auto id = displays.get()[i];
++		SDL_Rect bounds{};
++		if (SDL_GetDisplayBounds(id, &bounds) && bounds.w > 0 && bounds.h > 0)
++			attached.push_back({ id, bounds });
++	}
++	const auto matches = soleil::matchDesktopDisplays(_desktopDisplaySlots, attached);
++	auto lookup = [&](SDL_DisplayID id)
++	{
++		return std::find_if(_windows.begin(), _windows.end(),
++		                    [id](const auto& w) { return w.second.initialDisplay() == id; });
++	};
++
++	/* Keep the negotiated layout if SDL briefly reports no valid displays. */
++	if (std::none_of(matches.begin(), matches.end(), [](auto id) { return id != 0; }))
++		return true;
++
++	for (size_t i = 0; i < matches.size(); ++i)
++	{
++		const auto id = matches[i];
++		if (id == 0)
++			continue;
++		auto monitor = _desktopSlotMonitors[i];
++		monitor.orig_screen = id;
++		if (lookup(id) == _windows.end())
++		{
++			const auto flags =
++			    SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS;
++			auto window = SdlWindow::create(id, windowTitle(), flags,
++			                                WINPR_ASSERTING_INT_CAST(Uint32, monitor.width),
++			                                WINPR_ASSERTING_INT_CAST(Uint32, monitor.height));
++			if (!window.window())
++				continue;
++			window.stageDesktopFrame();
++			window.fullscreen(_fullscreen, true);
++			window.setMonitor(monitor);
++			const auto windowId = window.id();
++			_windows.emplace(windowId, std::move(window));
++			WLog_Print(getWLog(), WLOG_DEBUG,
++			           "Restored negotiated desktop window %" PRIu32 " for display %" PRIu32,
++			           windowId, id);
++		}
++		const auto display = std::find_if(attached.begin(), attached.end(),
++		                                  [id](const auto& entry) { return entry.display == id; });
++		_desktopDisplaySlots[i] = *display;
++	}
++
++	const auto matched = [&matches](SDL_DisplayID id)
++	{ return std::find(matches.begin(), matches.end(), id) != matches.end(); };
++	/* If creating the only replacement failed, preserve the existing layout. */
++	if (std::none_of(_windows.begin(), _windows.end(),
++	                 [&](const auto& w) { return matched(w.second.initialDisplay()); }))
++		return true;
++
++	for (auto it = _windows.begin(); it != _windows.end();)
++	{
++		if (matched(it->second.initialDisplay()))
++		{
++			++it;
++			continue;
++		}
++		WLog_Print(getWLog(), WLOG_DEBUG, "Removed detached desktop window %" PRIu32
++		           " for display %" PRIu32, it->first, it->second.initialDisplay());
++		it = _windows.erase(it);
++	}
++
++	Sint32 originX = 0;
++	Sint32 originY = 0;
++	for (const auto& [id, window] : _windows)
++	{
++		const auto monitor = window.monitor(false);
++		originX = std::min(originX, monitor.x);
++		originY = std::min(originY, monitor.y);
++	}
++	const bool single = _windows.size() == 1;
++	for (auto& [id, window] : _windows)
++	{
++		const auto monitor = window.monitor(single);
++		window.setOffsetX(single ? 0 : originX - monitor.x);
++		window.setOffsetY(single ? 0 : originY - monitor.y);
++	}
++	return updateWindowList();
++}
++
+ bool SdlContext::removeDisplayWindow(SDL_DisplayID id)
+ {
+ 	for (auto it = _windows.begin(); it != _windows.end();)
+@@ -2366,6 +2484,7 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 	{
+ 		for (auto& window : _windows)
+ 		{
++			window.second.noteDesktopFrame(0);
+ 			if ((SDL_GetWindowFlags(window.second.window()) & SDL_WINDOW_HIDDEN) == 0)
+ 				SDL_HideWindow(window.second.window());
+ 		}
+@@ -2387,11 +2506,48 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 	}
+ #endif
+ 
++	/* Record real damage before considering the RemoteApp logon fallback. Its wake-up event
++	 * may have no damage of its own, and an initialized black GDI primary is not a frame. */
++	const bool cocoa = sdl::utils::isCocoaDriver();
++	const auto generation = _primaryGeneration.load();
++	if (cocoa && !rects.empty())
++	{
++		const bool multimon = freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon);
++		for (auto& [id, window] : _windows)
++		{
++			const auto size = window.rect();
++			const SDL_Rect source{ -window.offsetX(), -window.offsetY(), size.w, size.h };
++			if (!multimon || std::any_of(rects.begin(), rects.end(), [&source](const SDL_Rect& damage)
++			                             { return SDL_HasRectIntersection(&source, &damage); }))
++				window.noteDesktopFrame(generation);
++		}
++	}
++
+ 	/* Non-RAIL mode (e.g. Non-Monitored Desktop during UAC / Consent UI): show the desktop window.
+ 	 * Before the RemoteApp starts, only when the logon needs the user. */
+ 	if (freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode) &&
+ 	    !_rail.desktopMayShow())
+ 		return true;
++
++	if (cocoa)
++	{
++		for (auto& [id, window] : _windows)
++		{
++			const bool hidden = (SDL_GetWindowFlags(window.window()) & SDL_WINDOW_HIDDEN) != 0;
++			if (hidden)
++			{
++				if (!isConnected() || !window.desktopFrameReady(generation))
++					continue;
++				if (!drawToWindow(window, {}, false) || !window.showDesktopFrame())
++					return false;
++				WLog_Print(getWLog(), WLOG_DEBUG, "Desktop first frame shown: window %" PRIu32, id);
++			}
++			else if (!rects.empty() && !drawToWindow(window, rects))
++				return false;
++		}
++		return true;
++	}
++
+ 	bool firstShow = false;
+ 	for (auto& window : _windows)
+ 	{
+@@ -2484,6 +2640,10 @@ bool SdlContext::redraw(bool suppress) const
+ 	if (suppress && freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode))
+ 		return true;
+ 
++	if (suppress && std::any_of(_windows.begin(), _windows.end(), [](const auto& entry)
++	                            { return entry.second.waitingForDesktopFrame(); }))
++		return true;
++
+ 	auto gdi = context()->gdi;
+ 	WINPR_ASSERT(gdi);
+ 	return gdi_send_suppress_output(gdi, suppress);
+@@ -2620,27 +2780,30 @@ int64_t SdlContext::monitorId(uint32_t index) const
+ void SdlContext::push(std::vector<SDL_Rect>&& rects)
+ {
+ 	std::unique_lock lock(_queue_mux);
+-	_queue.emplace(std::move(rects), soleil::statsPaintTime());
++	_queue.emplace(std::move(rects), soleil::statsPaintTime(), _primaryGeneration.load());
+ }
+ 
+ std::vector<SDL_Rect> SdlContext::pop()
+ {
+ 	std::unique_lock lock(_queue_mux);
+-	if (_queue.empty())
++	while (!_queue.empty())
+ 	{
+-		return {};
++		auto [rects, paintTime, generation] = std::move(_queue.front());
++		_queue.pop();
++		if (generation == _primaryGeneration.load())
++		{
++			soleil::statsUsePaintTime(paintTime);
++			return rects;
++		}
+ 	}
+-	auto [rects, paintTime] = std::move(_queue.front());
+-	_queue.pop();
+-	soleil::statsUsePaintTime(paintTime);
+-	return rects;
++	return {};
+ }
+ 
+ bool SdlContext::setFullscreen(bool enter, bool forceOriginalDisplay)
+ {
+ 	for (const auto& window : _windows)
+ 	{
+-		if (!sdl_push_user_event(SDL_EVENT_USER_WINDOW_FULLSCREEN, &window.second, enter,
++		if (!sdl_push_user_event(SDL_EVENT_USER_WINDOW_FULLSCREEN, window.first, enter,
+ 		                         forceOriginalDisplay))
+ 			return false;
+ 	}
+@@ -2695,7 +2858,7 @@ bool SdlContext::setResizeable(bool enable)
+ 
+ 	for (const auto& window : _windows)
+ 	{
+-		if (!sdl_push_user_event(SDL_EVENT_USER_WINDOW_RESIZEABLE, &window.second, use))
++		if (!sdl_push_user_event(SDL_EVENT_USER_WINDOW_RESIZEABLE, window.first, use))
+ 			return false;
+ 	}
+ 	_resizeable = use;
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 8bc42c3fff35..c8c2aeb106f2 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -27,6 +27,7 @@
+ #include <queue>
+ #include <string>
+ #include <thread>
++#include <tuple>
+ #include <atomic>
+ 
+ #include <freerdp/freerdp.h>
+@@ -131,7 +132,8 @@ class SdlContext
+ 	[[nodiscard]] bool updateWindow(SDL_WindowID id);
+ 
+ 	[[nodiscard]] bool drawToWindows(const std::vector<SDL_Rect>& rects = {});
+-	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {});
++	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {},
++	                                bool present = true);
+ 	[[nodiscard]] bool minimizeAllWindows();
+ 	[[nodiscard]] int exitCode() const;
+ 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
+@@ -143,6 +145,8 @@ class SdlContext
+ 
+ 	[[nodiscard]] bool addDisplayWindow(SDL_DisplayID id);
+ 	[[nodiscard]] bool removeDisplayWindow(SDL_DisplayID id);
++	[[nodiscard]] bool syncCocoaDisplayWindows();
++	[[nodiscard]] bool desktopPlaceholder() const;
+ 	[[nodiscard]] bool detectDisplays();
+ 	[[nodiscard]] rdpMonitor getDisplay(SDL_DisplayID id) const;
+ 	[[nodiscard]] std::vector<SDL_DisplayID> getDisplayIds() const;
+@@ -249,8 +253,11 @@ class SdlContext
+ 	std::unique_ptr<rdpPointer, void (*)(rdpPointer*)> _cursor;
+ 	CursorType _cursorType = CURSOR_NULL;
+ 	std::vector<SDL_DisplayID> _monitorIds;
++	std::vector<soleil::DesktopDisplaySlot> _desktopDisplaySlots;
++	std::vector<rdpMonitor> _desktopSlotMonitors;
+ 	std::mutex _queue_mux;
+-	std::queue<std::pair<std::vector<SDL_Rect>, uint64_t>> _queue;
++	std::queue<std::tuple<std::vector<SDL_Rect>, uint64_t, uint64_t>> _queue;
++	std::atomic<uint64_t> _primaryGeneration = 0;
+ 	/* SDL */
+ 	bool _fullscreen = false;
+ 	bool _resizeable = false;
+diff --git a/client/SDL/SDL3/sdl_desktop_startup.hpp b/client/SDL/SDL3/sdl_desktop_startup.hpp
+new file mode 100644
+index 000000000000..8b8e64539c6b
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_desktop_startup.hpp
+@@ -0,0 +1,68 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++#include <SDL3/SDL.h>
++
++namespace soleil
++{
++struct DesktopDisplaySlot
++{
++	SDL_DisplayID display;
++	SDL_Rect bounds;
++};
++
++inline std::vector<SDL_DisplayID>
++matchDesktopDisplays(const std::vector<DesktopDisplaySlot>& negotiated,
++                     const std::vector<DesktopDisplaySlot>& attached)
++{
++	std::vector<SDL_DisplayID> matches(negotiated.size(), 0);
++	const auto available = [&matches](SDL_DisplayID id)
++	{ return id != 0 && std::find(matches.begin(), matches.end(), id) == matches.end(); };
++	/* Claim stable IDs first. A replacement can fill a negotiated slot only after
++	 * its old ID disappears, and only at the same logical desktop bounds. */
++	for (size_t i = 0; i < negotiated.size(); ++i)
++	{
++		const auto id = negotiated[i].display;
++		if (available(id) && std::any_of(attached.begin(), attached.end(), [id](const auto& entry)
++		                                 { return entry.display == id; }))
++			matches[i] = id;
++	}
++	for (size_t i = 0; i < negotiated.size(); ++i)
++	{
++		if (matches[i] != 0)
++			continue;
++		const auto bounds = negotiated[i].bounds;
++		if (bounds.w <= 0 || bounds.h <= 0)
++			continue;
++		const auto entry = std::find_if(attached.begin(), attached.end(), [&](const auto& display)
++		{
++			const auto& rect = display.bounds;
++			return available(display.display) && rect.x == bounds.x && rect.y == bounds.y &&
++			       rect.w == bounds.w && rect.h == bounds.h;
++		});
++		if (entry != attached.end())
++			matches[i] = entry->display;
++	}
++	return matches;
++}
++
++class DesktopFrameGate
++{
++  public:
++	void observe(uint64_t generation)
++	{
++		_generation = generation;
++	}
++
++	[[nodiscard]] bool ready(uint64_t generation) const
++	{
++		return generation != 0 && _generation == generation;
++	}
++
++  private:
++	uint64_t _generation = 0;
++};
++} // namespace soleil
+diff --git a/client/SDL/SDL3/sdl_disp.cpp b/client/SDL/SDL3/sdl_disp.cpp
+index 86ea80b75663..2bc00dd6feaf 100644
+--- a/client/SDL/SDL3/sdl_disp.cpp
++++ b/client/SDL/SDL3/sdl_disp.cpp
+@@ -28,6 +28,7 @@
+ #include "sdl_disp.hpp"
+ #include "sdl_input.hpp"
+ #include "sdl_context.hpp"
++#include "sdl_utils.hpp"
+ 
+ #include <freerdp/log.h>
+ #define TAG CLIENT_TAG("sdl.disp")
+@@ -309,6 +310,14 @@ bool sdlDispContext::updateMonitor(SDL_WindowID id)
+ 	if (!freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_DynamicResolutionUpdate))
+ 		return true;
+ 
++	if (sdl::utils::isCocoaDriver())
++	{
++		const auto* window = _sdl->getWindowForId(id);
++		if (!_sdl->isConnected() || !window ||
++		    (SDL_GetWindowFlags(window->window()) & SDL_WINDOW_HIDDEN) != 0)
++			return true;
++	}
++
+ 	if (!_sdl->updateWindow(id))
+ 		return false;
+ 
+@@ -351,6 +360,14 @@ bool sdlDispContext::updateMonitors(SDL_EventType type, SDL_DisplayID displayID)
+ 		return true;
+ 	}
+ 
++	if (sdl::utils::isCocoaDriver())
++	{
++		/* RemoteApp and crop share an invisible primary as a graphics backing store. */
++		if (_sdl->desktopPlaceholder())
++			return true;
++		return _sdl->syncCocoaDisplayWindows() && addTimer();
++	}
++
+ 	switch (type)
+ 	{
+ 		case SDL_EVENT_DISPLAY_ADDED:
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 15e79ae879a0..f506f4f75f0e 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -274,7 +274,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 					break;
+ 					case SDL_EVENT_USER_WINDOW_RESIZEABLE:
+ 					{
+-						auto window = static_cast<SdlWindow*>(windowEvent.user.data1);
++						auto window = sdl->getWindowForId(windowEvent.user.windowID);
+ 						const bool use = windowEvent.user.code != 0;
+ 						if (window)
+ 							window->resizeable(use);
+@@ -282,7 +282,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 					break;
+ 					case SDL_EVENT_USER_WINDOW_FULLSCREEN:
+ 					{
+-						auto window = static_cast<SdlWindow*>(windowEvent.user.data1);
++						auto window = sdl->getWindowForId(windowEvent.user.windowID);
+ 						const bool enter = windowEvent.user.code != 0;
+ 						const bool forceOriginalDisplay = windowEvent.user.data2 != nullptr;
+ 						if (window)
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 8449918dc5a5..7c5bfe350b84 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -142,12 +142,12 @@ bool sdl_push_user_event(Uint32 type, ...)
+ 			event->data1 = va_arg(ap, void*);
+ 			break;
+ 		case SDL_EVENT_USER_WINDOW_FULLSCREEN:
+-			event->data1 = va_arg(ap, void*);
++			event->windowID = va_arg(ap, SDL_WindowID);
+ 			event->code = va_arg(ap, int);
+ 			event->data2 = reinterpret_cast<void*>(static_cast<uintptr_t>(va_arg(ap, int)));
+ 			break;
+ 		case SDL_EVENT_USER_WINDOW_RESIZEABLE:
+-			event->data1 = va_arg(ap, void*);
++			event->windowID = va_arg(ap, SDL_WindowID);
+ 			event->code = va_arg(ap, int);
+ 			break;
+ 		case SDL_EVENT_USER_RAIL_MOVE:
+@@ -507,6 +507,11 @@ namespace sdl::utils
+ 		return isVideoDriver("windows");
+ 	}
+ 
++	bool isCocoaDriver()
++	{
++		return isVideoDriver("cocoa");
++	}
++
+ 	std::string windowTitle(const rdpSettings* settings)
+ 	{
+ 		const char* prefix = "FreeRDP:";
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index 094086175b06..6db2e14e32ff 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -116,6 +116,7 @@ namespace sdl::utils
+ 	/* True on the X11 backend. */
+ 	[[nodiscard]] bool isX11Driver();
+ 	[[nodiscard]] bool isWindowsDriver();
++	[[nodiscard]] bool isCocoaDriver();
+ 
+ 	[[nodiscard]] std::string windowTitle(const rdpSettings* settings);
+ 
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index a8fdd49f023b..069490cdb374 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -58,7 +58,7 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
+ 	if (flags & SDL_WINDOW_TRANSPARENT)
+ 		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_TRANSPARENT_BOOLEAN, true);
+ 
+-	/* RAIL windows are created hidden until first paint to avoid black flash. */
++	/* RAIL and staged desktop windows stay hidden until their first frame. */
+ 	if (flags & SDL_WINDOW_HIDDEN)
+ 		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+ 
+@@ -79,7 +79,10 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
+       _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
+       _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
+       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+-      _monitor(other._monitor)
++      _monitor(other._monitor), _desktopFrame(other._desktopFrame),
++      _stagedDesktop(other._stagedDesktop), _desktopFrameShown(other._desktopFrameShown),
++      _pendingFullscreen(other._pendingFullscreen),
++      _pendingFullscreenOnOriginalDisplay(other._pendingFullscreenOnOriginalDisplay)
+ {
+ 	other._window = nullptr;
+ 	other._renderer = nullptr;
+@@ -113,6 +116,11 @@ SDL_DisplayID SdlWindow::displayIndex() const
+ 	return SDL_GetDisplayForWindow(_window);
+ }
+ 
++SDL_DisplayID SdlWindow::initialDisplay() const
++{
++	return _displayID;
++}
++
+ SDL_Rect SdlWindow::rect() const
+ {
+ 	return rect(_window);
+@@ -232,6 +240,12 @@ void SdlWindow::resizeable(bool use)
+ 
+ void SdlWindow::fullscreen(bool enter, bool forceOriginalDisplay)
+ {
++	if (_stagedDesktop && (SDL_GetWindowFlags(_window) & SDL_WINDOW_HIDDEN) != 0)
++	{
++		_pendingFullscreen = enter;
++		_pendingFullscreenOnOriginalDisplay = forceOriginalDisplay;
++		return;
++	}
+ 	if (enter && forceOriginalDisplay && _displayID != 0)
+ 	{
+ 		/* Move the window to the desired display. We should not wait
+@@ -246,6 +260,46 @@ void SdlWindow::fullscreen(bool enter, bool forceOriginalDisplay)
+ 	std::ignore = SDL_SyncWindow(_window);
+ }
+ 
++void SdlWindow::stageDesktopFrame()
++{
++	_stagedDesktop = true;
++}
++
++void SdlWindow::noteDesktopFrame(uint64_t generation)
++{
++	_desktopFrame.observe(generation);
++}
++
++bool SdlWindow::desktopFrameReady(uint64_t generation) const
++{
++	return _desktopFrame.ready(generation);
++}
++
++bool SdlWindow::waitingForDesktopFrame() const
++{
++	return _stagedDesktop && !_desktopFrameShown;
++}
++
++bool SdlWindow::showDesktopFrame()
++{
++	/* The decoded frame has been drawn into the persistent render target. Put it in
++	 * the back buffer before mapping, and present again in case Cocoa did not have a
++	 * drawable while hidden. Only request a native Space after it has real content. */
++	if (!copyToBackBuffer())
++		return false;
++	std::ignore = SDL_RenderPresent(_renderer);
++	if (!SDL_ShowWindow(_window))
++		return false;
++	updateSurface();
++	_desktopFrameShown = true;
++	if (_pendingFullscreen)
++	{
++		_pendingFullscreen = false;
++		fullscreen(true, _pendingFullscreenOnOriginalDisplay);
++	}
++	return true;
++}
++
+ void SdlWindow::minimize()
+ {
+ 	SDL_MinimizeWindow(_window);
+@@ -723,17 +777,18 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
+ 	return true;
+ }
+ 
++bool SdlWindow::copyToBackBuffer()
++{
++	return _renderer && _renderTarget && SDL_SetRenderTarget(_renderer, nullptr) &&
++	       SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
++}
++
+ void SdlWindow::updateSurface()
+ {
+ 	if (!_renderer)
+ 		return;
+-
+ 	ensureRenderTarget();
+-
+-	/* Copy accumulated render target to screen and present */
+-	if (!SDL_SetRenderTarget(_renderer, nullptr))
+-		return;
+-	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
++	if (!copyToBackBuffer())
+ 		return;
+ 	const auto flags = SDL_GetWindowFlags(window());
+ 	const bool visible = (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) == 0;
+@@ -954,7 +1009,9 @@ static void destroyDummy(SDL_Window* window)
+ 
+ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ {
+-	if (sdl::utils::isWaylandDriver() || sdl::utils::isX11Driver())
++	/* Entering a Space just to measure it exposes a black fullscreen window.
++	 * Cocoa's logical display bounds and desktop-mode pixel density give the same size. */
++	if (sdl::utils::isCocoaDriver() || sdl::utils::isWaylandDriver() || sdl::utils::isX11Driver())
+ 		return queryDisplay(id, forceAsPrimary);
+ 
+ 	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), destroyDummy);
+@@ -983,6 +1040,11 @@ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ 
+ SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
+ {
++	if (sdl::utils::isCocoaDriver())
++	{
++		const auto monitor = queryDisplay(id, forceAsPrimary);
++		return { monitor.x, monitor.y, monitor.width, monitor.height };
++	}
+ 	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), destroyDummy);
+ 	if (!window)
+ 		return {};
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index 2e19d1aaa903..db14dd03ad96 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -26,6 +26,8 @@
+ 
+ #include <freerdp/settings_types.h>
+ 
++#include "sdl_desktop_startup.hpp"
++
+ class SdlWindow
+ {
+   public:
+@@ -49,6 +51,7 @@ class SdlWindow
+ 
+ 	[[nodiscard]] SDL_WindowID id() const;
+ 	[[nodiscard]] SDL_DisplayID displayIndex() const;
++	[[nodiscard]] SDL_DisplayID initialDisplay() const;
+ 	[[nodiscard]] SDL_Rect rect() const;
+ 	[[nodiscard]] SDL_Rect bounds() const;
+ 	[[nodiscard]] SDL_Window* window() const;
+@@ -73,6 +76,11 @@ class SdlWindow
+ 	void raise();
+ 	void resizeable(bool use);
+ 	void fullscreen(bool enter, bool forceOriginalDisplay);
++	void stageDesktopFrame();
++	void noteDesktopFrame(uint64_t generation);
++	[[nodiscard]] bool desktopFrameReady(uint64_t generation) const;
++	[[nodiscard]] bool waitingForDesktopFrame() const;
++	[[nodiscard]] bool showDesktopFrame();
+ 	void minimize();
+ 
+ 	[[nodiscard]] bool resizeToScale();
+@@ -125,6 +133,7 @@ class SdlWindow
+ 	[[nodiscard]] static enum HighDPIMode isHighDPIWindowsMode(SDL_Window* window);
+ 
+   private:
++	[[nodiscard]] bool copyToBackBuffer();
+ 	void ensureRenderTarget();
+ 	bool ensureGdiTexture(SDL_Surface* surface);
+ 
+@@ -140,4 +149,9 @@ class SdlWindow
+ 	Sint32 _offset_x = 0;
+ 	Sint32 _offset_y = 0;
+ 	rdpMonitor _monitor{};
++	soleil::DesktopFrameGate _desktopFrame;
++	bool _stagedDesktop = false;
++	bool _desktopFrameShown = false;
++	bool _pendingFullscreen = false;
++	bool _pendingFullscreenOnOriginalDisplay = false;
+ };
+diff --git a/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp b/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+new file mode 100644
+index 000000000000..d7d60fadfdd9
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+@@ -0,0 +1,52 @@
++#include "../sdl_desktop_startup.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++static void require(bool condition, const char* message)
++{
++	if (!condition)
++	{
++		std::fprintf(stderr, "%s\n", message);
++		std::exit(EXIT_FAILURE);
++	}
++}
++
++int main()
++{
++	using soleil::DesktopDisplaySlot;
++	using soleil::matchDesktopDisplays;
++	const SDL_Rect primary{ 0, 0, 1500, 900 };
++	const SDL_Rect secondary{ -1200, 0, 1200, 900 };
++	const SDL_Rect outside{ 1500, 0, 900, 900 };
++	const std::vector<DesktopDisplaySlot> slots{ { 1, primary }, { 2, secondary } };
++
++	require(matchDesktopDisplays(slots, { { 1, primary }, { 2, secondary },
++	                                       { 304, secondary }, { 1044, outside },
++	                                       { 1574, secondary } }) ==
++	            std::vector<SDL_DisplayID>{ 1, 2 },
++	        "add events cannot duplicate or extend the negotiated layout");
++	require(matchDesktopDisplays(slots, { { 1, primary }, { 1044, outside } }) ==
++	            std::vector<SDL_DisplayID>{ 1, 0 },
++	        "remove a missing negotiated display");
++	require(matchDesktopDisplays(slots, { { 1, primary }, { 1574, secondary },
++	                                       { 1574, secondary }, { 1044, outside } }) ==
++	            std::vector<SDL_DisplayID>{ 1, 1574 },
++	        "a recreated display restores a slot exactly once");
++	require(matchDesktopDisplays(slots, {}) == std::vector<SDL_DisplayID>{ 0, 0 },
++	        "an empty display snapshot yields no match");
++
++	soleil::DesktopFrameGate primaryFrame;
++	soleil::DesktopFrameGate secondaryFrame;
++	require(!primaryFrame.ready(0) && !primaryFrame.ready(1),
++	        "initialization and a wake-up without damage leave the window hidden");
++	primaryFrame.observe(1);
++	require(primaryFrame.ready(1) && !secondaryFrame.ready(1),
++	        "damage to the primary cannot show the secondary");
++	require(!primaryFrame.ready(2), "a frame from the prior primary is stale after resize");
++	primaryFrame.observe(2);
++	require(primaryFrame.ready(2), "damage to the new primary enables display");
++	primaryFrame.observe(0);
++	require(!primaryFrame.ready(2), "entering RAIL invalidates the desktop frame");
++	return EXIT_SUCCESS;
++}

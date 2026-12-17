@@ -1,0 +1,221 @@
+From a8d2365b1c857281f2767edf14bff633dcf2be53 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:44:02 +0800
+Subject: [PATCH 099/100] Let one Cmd key translate Mac shortcuts and keep the
+ other a Win key
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+SOLEIL_MAC_SHORTCUTS=left or right translates ⌘C, ⌘V... with that Cmd only;
+the other Cmd passes through as a plain Win key (Win+E and friends). While
+that Win key is down the translating Cmd is Win too, and a pending
+translating Cmd turns into Win when the other one is pressed, so Ctrl and
+Win never mix. 1 keeps both, 0 none. TestSoleilMacShortcuts covers both
+sides, both pressed and focus loss.
+---
+ client/SDL/SDL3/sdl_input.cpp                 |  7 ++-
+ client/SDL/SDL3/soleil_mac_shortcuts.hpp      | 60 +++++++++++++++++++
+ .../SDL/SDL3/test/TestSoleilMacShortcuts.cpp  | 55 +++++++++++++++++
+ 3 files changed, 121 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index becf7003388e..4e0da08b495c 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -877,10 +877,15 @@ sdlInput::sdlInput(SdlContext* sdl)
+ 	_hotkeyGrab = prefKeyValue("SDL_Grab", SDL_SCANCODE_G);
+ 	_hotkeyDisconnect = prefKeyValue("SDL_Disconnect", SDL_SCANCODE_D);
+ 	_hotkeyMinimize = prefKeyValue("SDL_Minimize", SDL_SCANCODE_M);
+-	/* SOLEIL_MAC_SHORTCUTS=0 keeps Cmd as a plain Win key. Default: on. */
++	/* SOLEIL_MAC_SHORTCUTS=0 keeps Cmd as a plain Win key; left / right translate with that Cmd
++	 * only and keep the other one a Win key; 1 (default) uses both. */
+ 	const char* macShortcuts = std::getenv("SOLEIL_MAC_SHORTCUTS");
+ 	_macShortcuts.setEnabled(!macShortcuts || (strcmp(macShortcuts, "0") != 0 &&
+ 	                                           strcmp(macShortcuts, "off") != 0));
++	if (macShortcuts && strcmp(macShortcuts, "left") == 0)
++		_macShortcuts.setSide(soleil::MacShortcuts::Side::left);
++	else if (macShortcuts && strcmp(macShortcuts, "right") == 0)
++		_macShortcuts.setSide(soleil::MacShortcuts::Side::right);
+ }
+ 
+ sdlInput::~sdlInput()
+diff --git a/client/SDL/SDL3/soleil_mac_shortcuts.hpp b/client/SDL/SDL3/soleil_mac_shortcuts.hpp
+index 496bf005a229..1ad1ea08e1b0 100644
+--- a/client/SDL/SDL3/soleil_mac_shortcuts.hpp
++++ b/client/SDL/SDL3/soleil_mac_shortcuts.hpp
+@@ -48,10 +48,36 @@ namespace soleil
+ 		static constexpr uint32_t ScanY = 0x0015;
+ 		static constexpr uint32_t ScanZ = 0x002C;
+ 
++		/* Which Cmd keys translate shortcuts; the other one stays a plain Win key. */
++		enum class Side
++		{
++			both,
++			left,
++			right
++		};
++
+ 		void setEnabled(bool enabled)
+ 		{
+ 			_enabled = enabled;
+ 		}
++		void setSide(Side side)
++		{
++			_side = side;
++		}
++		/* Whether this Cmd key translates shortcuts. */
++		[[nodiscard]] bool translates(uint32_t scancode) const
++		{
++			switch (_side)
++			{
++				case Side::left:
++					return scancode == ScanLWin;
++				case Side::right:
++					return scancode == ScanRWin;
++				case Side::both:
++				default:
++					return isCmd(scancode);
++			}
++		}
+ 		[[nodiscard]] bool enabled() const
+ 		{
+ 			return _enabled;
+@@ -105,6 +131,19 @@ namespace soleil
+ 					r.passthrough = true;
+ 					return r;
+ 				}
++				r.passthrough = true;
++				if (!translates(scancode))
++				{
++					/* The other Cmd is a plain Win key; a pending translating Cmd held with it
++					 * becomes Win too, so the two never mix Ctrl and Win. */
++					if (!repeat && !holdsPlainCmd(id))
++						_plainCmds.push_back(id);
++					flushWin(r.emits);
++					return r;
++				}
++				if (!_plainCmds.empty())
++					return r; /* the plain Win key is down: this Cmd is Win as well */
++				r.passthrough = false;
+ 				_cmds.push_back({ id, scancode, false });
+ 				return r;
+ 			}
+@@ -180,6 +219,15 @@ namespace soleil
+ 				return r;
+ 			}
+ 
++			for (auto it = _plainCmds.begin(); it != _plainCmds.end(); ++it)
++			{
++				if (*it == id)
++				{
++					_plainCmds.erase(it);
++					return r;
++				}
++			}
++
+ 			for (auto it = _swallowUps.begin(); it != _swallowUps.end(); ++it)
+ 			{
+ 				if (*it == id)
+@@ -273,6 +321,7 @@ namespace soleil
+ 					out.push_back({ c.scancode, false, false });
+ 			}
+ 			_cmds.clear();
++			_plainCmds.clear();
+ 			_mapped.clear();
+ 			_swallowUps.clear();
+ 			_ctrlSent = false;
+@@ -397,9 +446,20 @@ namespace soleil
+ 		}
+ 
+ 		bool _enabled = true;
++		Side _side = Side::both;
+ 		bool _ctrlSent = false;
+ 		uint32_t _heldShifts = 0;
+ 		std::vector<Cmd> _cmds;
++		/* Cmd keys held as plain Win keys (the side that does not translate). */
++		std::vector<uint32_t> _plainCmds;
++
++		[[nodiscard]] bool holdsPlainCmd(uint32_t id) const
++		{
++			for (uint32_t held : _plainCmds)
++				if (held == id)
++					return true;
++			return false;
++		}
+ 		std::vector<Mapped> _mapped;
+ 		std::vector<uint32_t> _swallowUps;
+ 	};
+diff --git a/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp b/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp
+index 6d8d160c2bed..36fb95357ca9 100644
+--- a/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp
++++ b/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp
+@@ -136,6 +136,60 @@ namespace
+ 		CHECK(!m.active());
+ 	}
+ 
++	void sides()
++	{
++		/* Left Cmd translates, right Cmd is Win. */
++		M m;
++		m.setSide(M::Side::left);
++		auto r = m.keyDown(rcmd, M::ScanRWin, false, false, false, false);
++		CHECK(r.passthrough && r.emits.empty()); // the caller sends Win down
++		CHECK(!m.wants(M::ScanC));               // Win+E, Win+C reach Windows as they are
++		r = m.keyUp(rcmd, M::ScanRWin, false);
++		CHECK(r.passthrough && r.emits.empty());
++		cmdC(lcmd, M::ScanLWin);
++		r = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		CHECK(!r.passthrough);
++		r = m.keyDown(keyC, M::ScanC, false, false, false, false);
++		CHECK(same(r.emits, { { M::ScanLCtrl, true }, { M::ScanC, true } }));
++		std::ignore = m.keyUp(keyC, M::ScanC, false);
++		std::ignore = m.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(!m.active());
++
++		/* Both pressed: the pending left Cmd turns into Win, C stays Win+C. */
++		r = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		r = m.keyDown(rcmd, M::ScanRWin, false, false, false, false);
++		CHECK(r.passthrough && same(r.emits, { { M::ScanLWin, true } }));
++		r = m.keyDown(keyC, M::ScanC, false, false, false, false);
++		CHECK(r.passthrough && r.emits.empty());
++		std::ignore = m.keyUp(keyC, M::ScanC, false);
++		r = m.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(same(r.emits, { { M::ScanLWin, false } }));
++		r = m.keyUp(rcmd, M::ScanRWin, false);
++		CHECK(r.passthrough && r.emits.empty());
++		CHECK(!m.active());
++
++		/* Right Cmd held first: the left one is Win as well while it is down. */
++		std::ignore = m.keyDown(rcmd, M::ScanRWin, false, false, false, false);
++		r = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		CHECK(r.passthrough && r.emits.empty());
++		std::ignore = m.keyUp(lcmd, M::ScanLWin, false);
++		std::ignore = m.keyUp(rcmd, M::ScanRWin, false);
++
++		/* Focus loss with the plain Cmd held forgets it. */
++		std::ignore = m.keyDown(rcmd, M::ScanRWin, false, false, false, false);
++		CHECK(m.release().empty());
++		r = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		CHECK(!r.passthrough);
++		m.discardPending();
++
++		/* Right only: mirrored. */
++		M right;
++		right.setSide(M::Side::right);
++		CHECK(right.keyDown(lcmd, M::ScanLWin, false, false, false, false).passthrough);
++		std::ignore = right.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(!right.keyDown(rcmd, M::ScanRWin, false, false, false, false).passthrough);
++	}
++
+ 	void hotkeyAndDisabled()
+ 	{
+ 		M m;
+@@ -161,6 +215,7 @@ int main()
+ 	focusLoss();
+ 	cmdReleasedFirst();
+ 	hotkeyAndDisabled();
++	sides();
+ 	std::puts("TestSoleilMacShortcuts: ok");
+ 	return EXIT_SUCCESS;
+ }

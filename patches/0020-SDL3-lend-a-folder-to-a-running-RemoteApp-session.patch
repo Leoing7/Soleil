@@ -1,0 +1,275 @@
+From ba37119350a62a90be9a48e6f85c2648612c1ce9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:33:07 +0800
+Subject: [PATCH 020/100] SDL3: lend a folder to a running RemoteApp session
+
+RemoteApp sessions keep the rdpdr channel (DeviceRedirection), and the
+Soleil control socket gains drive-add (name, path) and drive-remove
+(name). They register or unregister a drive through
+RdpdrRegisterDevice/RdpdrUnregisterDevice while the session runs. Only
+a 0700 folder owned by the user directly inside the control directory
+is accepted (no links), with a name of 1-7 ASCII letters or digits.
+
+Soleil uses it to scan the Windows Start menu without SSH.
+---
+ client/SDL/SDL3/CMakeLists.txt     |   2 +
+ client/SDL/SDL3/sdl_freerdp.cpp    |   5 +
+ client/SDL/SDL3/soleil_control.cpp |  10 +-
+ client/SDL/SDL3/soleil_drive.cpp   | 143 +++++++++++++++++++++++++++++
+ client/SDL/SDL3/soleil_drive.hpp   |  26 ++++++
+ 5 files changed, 185 insertions(+), 1 deletion(-)
+ create mode 100644 client/SDL/SDL3/soleil_drive.cpp
+ create mode 100644 client/SDL/SDL3/soleil_drive.hpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index ce118a890ee5..a9a499c5533f 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -47,6 +47,8 @@ set(SRCS
+     soleil_stats.cpp
+     soleil_rail.hpp
+     soleil_rail.cpp
++    soleil_drive.hpp
++    soleil_drive.cpp
+     sdl_window.hpp
+     sdl_window.cpp
+     sdl_clip.hpp
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 9abafd147ba6..15e79ae879a0 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -78,6 +78,7 @@
+ #if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
+ #include "soleil_shortcuts_mac.hpp"
+ #endif
++#include "soleil_drive.hpp"
+ #include "sdl_monitor.hpp"
+ #include "sdl_pointer.hpp"
+ #include "sdl_prefs.hpp"
+@@ -699,6 +700,10 @@ int main(int argc, char* argv[])
+ 		return rc;
+ 	}
+ 
++	/* Soleil: RemoteApp sessions can be lent a folder later (drive-add). */
++	if (!soleil::prepareSessionDrives(settings))
++		return -1;
++
+ 	if (!SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0"))
+ 		return -1;
+ 	if (!SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0"))
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 694f0cad979d..e189bbdf3696 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -32,6 +32,7 @@
+ #include "sdl_private_input.hpp"
+ #include "sdl_input.hpp"
+ #include "sdl_rail.hpp"
++#include "soleil_drive.hpp"
+ 
+ #if __has_include("soleil_stats.hpp")
+ #include "soleil_stats.hpp"
+@@ -312,7 +313,8 @@ namespace soleil
+ 		const std::string_view name(command);
+ 		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
+ 		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
+-		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec")
++		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec" &&
++		    name != "drive-add" && name != "drive-remove")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -362,6 +364,12 @@ namespace soleil
+ 		}
+ 		else if (name == "rail-exec")
+ 			error = executeRemoteApp(context, body.get());
++		else if (name == "drive-add")
++			error = addSessionDrive(context, _directory, _directoryPrefix,
++			                        json_string_value(json_object_get(body.get(), "name")),
++			                        json_string_value(json_object_get(body.get(), "path")));
++		else if (name == "drive-remove")
++			error = removeSessionDrive(context, json_string_value(json_object_get(body.get(), "name")));
+ 		else if (name == "screenshot")
+ 			error = saveScreenshot(surface, json_string_value(json_object_get(body.get(), "path")));
+ 		else if (name == "keyboard-mode")
+diff --git a/client/SDL/SDL3/soleil_drive.cpp b/client/SDL/SDL3/soleil_drive.cpp
+new file mode 100644
+index 000000000000..c7d5f4d3beed
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_drive.cpp
+@@ -0,0 +1,143 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_drive.hpp"
++
++#include <cinttypes>
++#include <cstring>
++#include <map>
++
++#if !defined(_WIN32)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++#include <freerdp/channels/channels.h>
++#include <freerdp/channels/rdpdr.h>
++#include <freerdp/client/rdpdr.h>
++#include <freerdp/log.h>
++#include <freerdp/settings.h>
++#include <winpr/string.h>
++
++#define TAG CLIENT_TAG("SDL.soleil.drive")
++
++namespace
++{
++	/* Names to device ids, touched only by the control channel on the main thread. */
++	std::map<std::string, uint32_t>& lentDrives()
++	{
++		static std::map<std::string, uint32_t> drives;
++		return drives;
++	}
++
++	/* Up to 7 ASCII letters or digits: the share name and the 8-byte DOS name stay the same. */
++	bool validName(const char* name)
++	{
++		if (!name)
++			return false;
++		const size_t length = strlen(name);
++		if (length == 0 || length > 7)
++			return false;
++		for (size_t index = 0; index < length; ++index)
++		{
++			const char c = name[index];
++			if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
++				return false;
++		}
++		return true;
++	}
++
++	bool privateFolder(int directory, const std::string& prefix, const char* path)
++	{
++#if defined(_WIN32)
++		return false;
++#else
++		if (!path || directory < 0 || prefix.empty())
++			return false;
++		const std::string full(path);
++		if (full.size() <= prefix.size() || full.compare(0, prefix.size(), prefix) != 0)
++			return false;
++		const auto leaf = full.substr(prefix.size());
++		if (leaf.find('/') != std::string::npos || leaf == "." || leaf == "..")
++			return false;
++		struct stat info{};
++		return (fstatat(directory, leaf.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) &&
++		       S_ISDIR(info.st_mode) && (info.st_uid == geteuid()) && ((info.st_mode & 0777) == 0700);
++#endif
++	}
++
++	RdpdrClientContext* rdpdr(rdpContext* context)
++	{
++		if (!context || !context->channels)
++			return nullptr;
++		return static_cast<RdpdrClientContext*>(
++		    freerdp_channels_get_static_channel_interface(context->channels, RDPDR_SVC_CHANNEL_NAME));
++	}
++} // namespace
++
++namespace soleil
++{
++	bool prepareSessionDrives(rdpSettings* settings)
++	{
++		if (!freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
++			return true;
++		return freerdp_settings_set_bool(settings, FreeRDP_DeviceRedirection, TRUE);
++	}
++
++	const char* addSessionDrive(rdpContext* context, int directory, const std::string& prefix,
++	                            const char* name, const char* path)
++	{
++		if (!validName(name) || !privateFolder(directory, prefix, path))
++			return "invalid-argument";
++		if (!freerdp_settings_get_bool(context->settings, FreeRDP_RemoteApplicationMode))
++			return "unsupported";
++		for (const auto& [lent, id] : lentDrives())
++		{
++			if (_stricmp(lent.c_str(), name) == 0)
++				return "invalid-argument";
++		}
++
++		auto* channel = rdpdr(context);
++		if (!channel || !channel->handle || !channel->RdpdrRegisterDevice)
++			return "unsupported";
++
++		const char* args[] = { name, path };
++		RDPDR_DEVICE* device = freerdp_device_new(RDPDR_DTYP_FILESYSTEM, 2, args);
++		if (!device)
++			return "operation-failed";
++		uint32_t id = 0;
++		const UINT rc = channel->RdpdrRegisterDevice(channel, device, &id);
++		freerdp_device_free(device);
++		if (rc != CHANNEL_RC_OK)
++		{
++			WLog_WARN(TAG, "drive-add failed: 0x%08" PRIx32, rc);
++			return "operation-failed";
++		}
++		lentDrives()[name] = id;
++		WLog_DBG(TAG, "lent drive %s as device %" PRIu32, name, id);
++		return nullptr;
++	}
++
++	const char* removeSessionDrive(rdpContext* context, const char* name)
++	{
++		if (!validName(name))
++			return "invalid-argument";
++		auto& drives = lentDrives();
++		const auto it = drives.find(name);
++		if (it == drives.end())
++			return nullptr;
++		const uint32_t id = it->second;
++		drives.erase(it);
++
++		auto* channel = rdpdr(context);
++		if (!channel || !channel->handle || !channel->RdpdrUnregisterDevice)
++			return nullptr; /* the channel and its devices are gone already */
++		const UINT rc = channel->RdpdrUnregisterDevice(channel, 1, &id);
++		if (rc != CHANNEL_RC_OK)
++		{
++			WLog_WARN(TAG, "drive-remove failed: 0x%08" PRIx32, rc);
++			return "operation-failed";
++		}
++		WLog_DBG(TAG, "took drive %s (device %" PRIu32 ") back", name, id);
++		return nullptr;
++	}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_drive.hpp b/client/SDL/SDL3/soleil_drive.hpp
+new file mode 100644
+index 000000000000..e5d9e1f1a153
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_drive.hpp
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef SDL3_SOLEIL_DRIVE_HPP
++#define SDL3_SOLEIL_DRIVE_HPP
++
++#include <string>
++
++#include <freerdp/freerdp.h>
++
++namespace soleil
++{
++	/* RemoteApp sessions keep the device redirection channel, so Soleil can lend the session a
++	 * folder later (drive-add), e.g. to read the Windows Start menu. */
++	[[nodiscard]] bool prepareSessionDrives(rdpSettings* settings);
++
++	/* drive-add: shares `path` as \\tsclient\<name> while the session runs. `path` must be a
++	 * private folder (ours, 0700, not a link) directly inside the control directory
++	 * (`directory`, `prefix` ending in '/'). Returns nullptr or a control error. */
++	[[nodiscard]] const char* addSessionDrive(rdpContext* context, int directory,
++	                                          const std::string& prefix, const char* name,
++	                                          const char* path);
++
++	/* drive-remove: takes a folder from drive-add away again; unknown names are no error. */
++	[[nodiscard]] const char* removeSessionDrive(rdpContext* context, const char* name);
++} // namespace soleil
++
++#endif

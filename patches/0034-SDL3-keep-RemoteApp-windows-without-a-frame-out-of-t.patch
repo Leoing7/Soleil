@@ -1,0 +1,54 @@
+From a146528857b63c6fb709b0f864fe1eeddb9c94b9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:46:49 +0800
+Subject: [PATCH 034/100] SDL3: keep RemoteApp windows without a frame out of
+ the Dock
+
+A RAIL window the server never maps a surface to stays unpainted. Dock activation
+showed it anyway, so it came up black, and the Dock listed it with its own icon.
+Only presented windows are Dock-visible or Dock-activatable now.
+---
+ client/SDL/SDL3/sdl_rail.cpp        | 5 +++--
+ client/SDL/SDL3/sdl_rail_window.hpp | 6 ++++++
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index cb9367ff290e..fd5b7662fc3d 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -646,7 +646,8 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	{
+ 		auto& activation = _dockActivation;
+ 		auto result = soleil::dock::Activation::rejected;
+-		if (auto* window = getWindow(activation.id); window && window->visible() && window->activatable() &&
++		if (auto* window = getWindow(activation.id); window && window->visible() && window->presented() &&
++		                                                 window->activatable() &&
+ 		                                                 dockGroupMatches(*window, activation.group))
+ 			result = soleil::dock::activate(window->window(), activation.pid, activation.deadlineNS,
+ 			                                activation.requested);
+@@ -1398,7 +1399,7 @@ void SdlRail::publishDockWindows()
+ 		                         "appID", app.size() <= 1024 ? app.c_str() : "",
+ 		                         "image", image.size() <= 1024 ? image.c_str() : "",
+ 		                         "title", title.size() <= 2048 ? title.c_str() : "",
+-		                         "visible", window.visible());
++		                         "visible", window.visible() && window.presented());
+ 		if (!event)
+ 			continue;
+ 		char* json = json_dumps(event, JSON_COMPACT);
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 9a808511c58b..56de3b0d8962 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -165,6 +165,12 @@ class SdlRailWindow
+ 	[[nodiscard]] std::string appId() const; /* empty until the server answers */
+ 	void setVisible(bool visible);
+ 	[[nodiscard]] bool visible() const; /* server show state is not SW_HIDE */
++	/* Main thread. The window has shown a frame of its own. A window the server never
++	 * gives content to stays unmapped; showing it from the Dock would only show black. */
++	[[nodiscard]] bool presented() const
++	{
++		return _mapped;
++	}
+ 	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. */
+ 	void setIcon(const SdlRailIcon& icon);
+ #if defined(WITH_SOLEIL_RAIL_TRAY)

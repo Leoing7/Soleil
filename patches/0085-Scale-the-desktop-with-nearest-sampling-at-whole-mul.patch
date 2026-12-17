@@ -1,0 +1,70 @@
+From 249965cbbeb0e51533f70dd6dd10320319fc8cfe Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:53:55 +0800
+Subject: [PATCH 085/100] Scale the desktop with nearest sampling at whole
+ multiples
+
+With smart sizing a Retina window shows a session at point size at
+exactly 2x, and linear filtering spread every text and line edge over
+neighbouring pixels. At whole multiples on both axes each remote pixel
+now becomes a square of window pixels; other ratios keep linear
+filtering. Unscaled drawing is 1:1 either way.
+---
+ client/SDL/SDL3/sdl_window.cpp | 13 +++++++++++++
+ client/SDL/SDL3/sdl_window.hpp |  2 ++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 32108e88a5e6..e159dce6731d 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -521,9 +521,20 @@ static SDL_Rect scaledDstRect(const SDL_FPoint& scale, const SDL_Rect& srcRect)
+ 	return dstRect;
+ }
+ 
++/* A whole multiple (a Retina window over a session at point size is exactly 2x) turns every
++ * remote pixel into a square of window pixels, as sharp as the source. Linear filtering would
++ * spread each edge over the neighbouring pixels; other ratios still need it. */
++static SDL_ScaleMode gdiScaleModeFor(const SDL_FPoint& scale)
++{
++	const auto whole = [](float v)
++	{ return (v >= 1.0F) && (std::fabs(v - std::round(v)) < 1e-4F); };
++	return (whole(scale.x) && whole(scale.y)) ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR;
++}
++
+ bool SdlWindow::drawScaledRect(SDL_Surface* surface, const SDL_FPoint& scale,
+                                const SDL_Rect& srcRect)
+ {
++	_gdiScaleMode = gdiScaleModeFor(scale);
+ 	auto dstRect = scaledDstRect(scale, srcRect);
+ 	return blit(surface, srcRect, dstRect);
+ }
+@@ -535,6 +546,7 @@ bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+ 	{
+ 		return drawScaledRect(surface, scale, { 0, 0, surface->w, surface->h });
+ 	}
++	_gdiScaleMode = gdiScaleModeFor(scale);
+ 
+ 	/* Upload every dirty rect before drawing any of them: scaling filters linearly, so the
+ 	 * edge of each drawn rect also samples the texels just outside it. Drawn one by one,
+@@ -821,6 +833,7 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
+ 	/* Render onto persistent render target to accumulate dirty rects */
+ 	if (!SDL_SetRenderTarget(_renderer, _renderTarget))
+ 		return false;
++	std::ignore = SDL_SetTextureScaleMode(_gdiTexture, _gdiScaleMode);
+ 
+ 	SDL_FRect fsrc = { static_cast<float>(srcRect.x), static_cast<float>(srcRect.y),
+ 		               static_cast<float>(srcRect.w), static_cast<float>(srcRect.h) };
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index 943d769b142f..c68de47f7985 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -158,6 +158,8 @@ class SdlWindow
+ 	int _gdiTextureW = 0;
+ 	int _gdiTextureH = 0;
+ 	SDL_PixelFormat _gdiTextureFormat = SDL_PIXELFORMAT_UNKNOWN;
++	/* How render() samples the desktop texture: set by the scaled draws */
++	SDL_ScaleMode _gdiScaleMode = SDL_SCALEMODE_LINEAR;
+ 	int _initialW = 0;
+ 	int _initialH = 0;
+ 	SDL_DisplayID _displayID = 0;

@@ -1,0 +1,168 @@
+# XcodeGen spec. Never edit Soleil.xcodeproj by hand: change this file and run
+# scripts/generate_xcodeproj.sh.
+name: Soleil
+options:
+  bundleIdPrefix: io.github.leoing7
+  deploymentTarget:
+    macOS: "15.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ARCHS: arm64
+    # Ad-hoc signing: works over SSH without keychain prompts (design §5.1).
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_APP_SANDBOX: NO
+    # Ad-hoc signatures have no Team ID; library validation would reject the
+    # embedded dylibs if the hardened runtime were on.
+    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEAD_CODE_STRIPPING: YES
+
+packages:
+  SoleilCore:
+    path: Packages/SoleilCore
+  # MIT, vendored from github.com/migueldeicaza/SwiftTerm v1.99.6 (see Vendor/SwiftTerm/README.md).
+  SwiftTerm:
+    path: Vendor/SwiftTerm
+
+targets:
+  # Hostless logic tests. Running these must not launch Soleil or open a session.
+  SessionDockTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/SessionDockTests.swift
+      - path: App/Theme/SessionDockIconCatalog.swift
+      - path: App/ViewModels/DockBundleSupport.swift
+      - path: App/ViewModels/DockProxyBinary.swift
+      - path: App/ViewModels/SessionDockIconStore.swift
+      - path: App/ViewModels/SessionAppBundles.swift
+      - path: App/ViewModels/DeviceListViewModel.swift
+      - path: App/Resources/Assets.xcassets
+      - path: build/engine.noindex
+        type: folder
+        optional: true
+        buildPhase: resources
+    dependencies:
+      - package: SoleilCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: ""
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.leoing7.soleil.SessionDockTests
+  SoleilDockProxy:
+    type: tool
+    platform: macOS
+    sources:
+      - path: DockProxy
+      - path: DockSupport
+    settings:
+      base:
+        PRODUCT_NAME: SoleilDockProxy
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.leoing7.soleil.DockProxy
+  SoleilMCPBridge:
+    type: tool
+    platform: macOS
+    sources:
+      - path: MCPBridge
+    settings:
+      base:
+        PRODUCT_NAME: soleil-mcp
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.leoing7.soleil.MCPBridge
+  Soleil:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+      - path: DockSupport
+    dependencies:
+      - target: SoleilDockProxy
+      - target: SoleilMCPBridge
+      - package: SoleilCore
+      - package: SwiftTerm
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleName: Soleil
+        CFBundleDisplayName: Soleil
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        SoleilCommit: $(SOLEIL_APP_COMMIT)
+        LSApplicationCategoryType: public.app-category.utilities
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSHumanReadableCopyright: 会话引擎基于 FreeRDP 3.33.1（Apache License 2.0）
+        # The engine is a child process, so macOS asks on behalf of Soleil.
+        NSMicrophoneUsageDescription: 在远程会话中使用这台 Mac 的麦克风（连接配置里打开“麦克风”时）。
+        NSCameraUsageDescription: 在远程会话中使用这台 Mac 的摄像头（连接配置里打开“摄像头”时）。
+        NSLocalNetworkUsageDescription: 用于检测局域网内的设备是否在线、唤醒设备，以及连接局域网里的远程桌面。
+        # Browsed by "发现附近的设备" (_rdp._tcp is not standard; ProRDP does not announce it).
+        NSBonjourServices: [_rdp._tcp, _ssh._tcp, _sftp-ssh._tcp, _rfb._tcp, _smb._tcp, _device-info._tcp]
+        CFBundleURLTypes:
+          - CFBundleURLName: io.github.leoing7.soleil.link
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes: [soleil, leordp]
+        # .rdp files ("Alternate", so Soleil only becomes their default app when the user asks).
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.microsoft.rdp
+            UTTypeDescription: 远程桌面连接
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [rdp]
+              public.mime-type: [application/x-rdp]
+        # Rows dragged between Soleil file windows (window, path, kind), offered before the file promise.
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: io.github.leoing7.soleil.remote-file
+            UTTypeDescription: Soleil 远程文件
+            UTTypeConformsTo: [public.data]
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: 远程桌面连接
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.microsoft.rdp]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.leoing7.soleil
+        PRODUCT_NAME: Soleil
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_PREVIEWS: YES
+        GENERATE_INFOPLIST_FILE: NO
+    postBuildScripts:
+      - name: Embed FreeRDP engine
+        script: '"${SRCROOT}/scripts/embed_engine.sh"'
+        basedOnDependencyAnalysis: false
+      - name: Embed Dock proxy
+        script: '"${SRCROOT}/scripts/embed_dock_proxy.sh"'
+        basedOnDependencyAnalysis: false
+      - name: Embed MCP bridge
+        script: '"${SRCROOT}/scripts/embed_mcp_bridge.sh"'
+        basedOnDependencyAnalysis: false
+      - name: Embed Mac agent
+        script: '"${SRCROOT}/scripts/embed_mac_agent.sh"'
+        basedOnDependencyAnalysis: false
+
+schemes:
+  SessionDockTests:
+    build:
+      targets:
+        SessionDockTests: [test]
+    test:
+      targets: [SessionDockTests]
+  Soleil:
+    build:
+      targets:
+        Soleil: all
+    run:
+      config: Debug
+    archive:
+      config: Release

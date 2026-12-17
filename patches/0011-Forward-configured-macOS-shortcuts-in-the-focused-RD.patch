@@ -1,0 +1,661 @@
+From 40e065b4e3dae789214baa63bebbbc4d7a5dde75 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:54:17 +0800
+Subject: [PATCH 011/100] Forward configured macOS shortcuts in the focused RDP
+ session
+
+---
+ client/SDL/SDL3/CMakeLists.txt           |   8 +
+ client/SDL/SDL3/sdl_freerdp.cpp          |  25 ++
+ client/SDL/SDL3/sdl_input.cpp            |   8 +
+ client/SDL/SDL3/sdl_input.hpp            |   3 +
+ client/SDL/SDL3/sdl_utils.hpp            |   1 +
+ client/SDL/SDL3/soleil_shortcut_keys.hpp |  97 ++++++
+ client/SDL/SDL3/soleil_shortcuts_mac.hpp |  31 ++
+ client/SDL/SDL3/soleil_shortcuts_mac.mm  | 376 +++++++++++++++++++++++
+ 8 files changed, 549 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_shortcut_keys.hpp
+ create mode 100644 client/SDL/SDL3/soleil_shortcuts_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_shortcuts_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index cd1a35135860..6c29e041fd80 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -170,6 +170,14 @@ if(APPLE AND TARGET jansson::jansson)
+   target_link_libraries(${MODULE_NAME} PRIVATE jansson::jansson)
+ endif()
+ 
++if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
++  target_sources(${MODULE_NAME} PRIVATE soleil_shortcuts_mac.mm soleil_shortcuts_mac.hpp soleil_shortcut_keys.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_SYSTEM_SHORTCUTS)
++  # The parent SDL project enables CXX. Select Apple's Objective-C++ dialect for this source alone.
++  set_source_files_properties(soleil_shortcuts_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework ApplicationServices")
++endif()
++
+ if(EMSCRIPTEN)
+   # JavaScript side of the browser clipboard in sdl_clip.cpp and of the page's monitors in
+   # sdl_context.cpp
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index f3eb0555fdbf..9abafd147ba6 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -70,7 +70,14 @@
+ #include "scoped_guard.hpp"
+ #include "sdl_channels.hpp"
+ #include "sdl_freerdp.hpp"
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++#include <string_view>
++#endif
++
+ #include "sdl_context.hpp"
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++#include "soleil_shortcuts_mac.hpp"
++#endif
+ #include "sdl_monitor.hpp"
+ #include "sdl_pointer.hpp"
+ #include "sdl_prefs.hpp"
+@@ -162,6 +169,9 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ {
+ 	int rc = -1;
+ 	WINPR_ASSERT(sdl);
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++	soleil::SystemShortcuts shortcuts(*sdl);
++#endif
+ 
+ 	try
+ 	{
+@@ -181,6 +191,14 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 						continue;
+ 				}
+ 
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++				shortcuts.releaseIfInactive();
++				if (windowEvent.type == SDL_EVENT_USER_SYSTEM_SHORTCUT)
++				{
++					shortcuts.dispatch();
++					continue;
++				}
++#endif
+ 				WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
+ 				           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
+ 				/* The connection dialog paints on window events, so let it see them even
+@@ -608,6 +626,13 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
+ 
+ int main(int argc, char* argv[])
+ {
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++	if (argc == 2 && std::string_view(argv[1]) == "--soleil-shortcut-permission")
++	{
++		puts(soleil::shortcutPermission() ? "trusted" : "untrusted");
++		return 0;
++	}
++#endif
+ #if defined(_WIN32)
+ 	sdl::win32::release_transient_console();
+ #endif
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 404a7a9405f8..acf4f60ba0ac 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -849,3 +849,11 @@ bool sdlInput::initialize()
+ 	}
+ 	return true;
+ }
++
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++bool sdlInput::sendSystemShortcut(UINT32 scancode, bool down, bool repeat)
++{
++	const auto remapped = freerdp_keyboard_remap_key(_remapTable, scancode);
++	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input, down, repeat, remapped);
++}
++#endif
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index 739ed38ed4dc..0b57644f84c8 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -61,6 +61,9 @@ class sdlInput
+ 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
+ 	void handleTextEditing(const SDL_TextEditingEvent& ev);
+ 	void handleTextInput(const SDL_TextInputEvent& ev);
++#if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
++	[[nodiscard]] bool sendSystemShortcut(UINT32 scancode, bool down, bool repeat);
++#endif
+ 
+ 	[[nodiscard]] bool keyboard_grab(Uint32 windowID, bool enable);
+ 	[[nodiscard]] bool mouse_focus(Uint32 windowID);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index c6b0f448ef57..094086175b06 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -55,6 +55,7 @@ enum
+ 	SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN,
+ 	SDL_EVENT_USER_SOLEIL_KEYBOARD_READY,
+ 	SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE,
++	SDL_EVENT_USER_SYSTEM_SHORTCUT,
+ 	SDL_EVENT_USER_RETRY_DIALOG,
+ 
+ 	SDL_EVENT_USER_CERT_RESULT,
+diff --git a/client/SDL/SDL3/soleil_shortcut_keys.hpp b/client/SDL/SDL3/soleil_shortcut_keys.hpp
+new file mode 100644
+index 000000000000..25b0d97920b2
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_shortcut_keys.hpp
+@@ -0,0 +1,97 @@
++/**
++ * Soleil's macOS shortcut allowlist.
++ * Licensed under the Apache License, Version 2.0.
++ */
++#pragma once
++
++#include <Carbon/Carbon.h>
++#include <IOKit/hidsystem/ev_keymap.h>
++#include <freerdp/scancode.h>
++
++namespace soleil
++{
++	enum ShortcutGroup : unsigned
++	{
++		AppSwitcher = 1,
++		Spotlight = 2,
++		AppMenu = 4,
++		MissionControl = 8,
++		Screenshot = 16,
++		Media = 32,
++		MediaVolume = 64
++	};
++
++	inline constexpr CGEventFlags ShortcutModifiers = kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
++	                                                   kCGEventFlagMaskShift | kCGEventFlagMaskAlternate |
++	                                                   kCGEventFlagMaskSecondaryFn;
++
++	struct ShortcutKey
++	{
++		CGKeyCode key;
++		CGEventFlags modifiers;
++		unsigned group;
++		UINT32 scancode;
++	};
++
++	inline constexpr UINT32 systemShortcutKey(CGKeyCode key, CGEventFlags flags, unsigned groups)
++	{
++		constexpr ShortcutKey keys[] = {
++			{ kVK_Tab, kCGEventFlagMaskCommand, AppSwitcher, RDP_SCANCODE_TAB },
++			{ kVK_ANSI_Grave, kCGEventFlagMaskCommand, AppSwitcher, RDP_SCANCODE_OEM_3 },
++			{ kVK_Space, kCGEventFlagMaskCommand, Spotlight, RDP_SCANCODE_SPACE },
++			{ kVK_ANSI_Q, kCGEventFlagMaskCommand, AppMenu, RDP_SCANCODE_KEY_Q },
++			{ kVK_ANSI_H, kCGEventFlagMaskCommand, AppMenu, RDP_SCANCODE_KEY_H },
++			{ kVK_ANSI_M, kCGEventFlagMaskCommand, AppMenu, RDP_SCANCODE_KEY_M },
++			{ kVK_ANSI_W, kCGEventFlagMaskCommand, AppMenu, RDP_SCANCODE_KEY_W },
++			{ kVK_ANSI_Comma, kCGEventFlagMaskCommand, AppMenu, RDP_SCANCODE_OEM_COMMA },
++			{ kVK_UpArrow, kCGEventFlagMaskControl, MissionControl, RDP_SCANCODE_UP },
++			{ kVK_DownArrow, kCGEventFlagMaskControl, MissionControl, RDP_SCANCODE_DOWN },
++			{ kVK_LeftArrow, kCGEventFlagMaskControl, MissionControl, RDP_SCANCODE_LEFT },
++			{ kVK_RightArrow, kCGEventFlagMaskControl, MissionControl, RDP_SCANCODE_RIGHT },
++			{ kVK_F3, 0, MissionControl, RDP_SCANCODE_F3 },
++			{ kVK_ANSI_3, kCGEventFlagMaskCommand | kCGEventFlagMaskShift, Screenshot, RDP_SCANCODE_KEY_3 },
++			{ kVK_ANSI_4, kCGEventFlagMaskCommand | kCGEventFlagMaskShift, Screenshot, RDP_SCANCODE_KEY_4 },
++			{ kVK_ANSI_5, kCGEventFlagMaskCommand | kCGEventFlagMaskShift, Screenshot, RDP_SCANCODE_KEY_5 },
++		};
++
++		for (const auto& candidate : keys)
++		{
++			if ((candidate.key == key) && ((flags & ShortcutModifiers) == candidate.modifiers) &&
++			    (groups & candidate.group))
++				return candidate.scancode;
++		}
++		return RDP_SCANCODE_UNKNOWN;
++	}
++
++	inline constexpr UINT32 systemMediaKey(unsigned key, unsigned groups)
++	{
++		if (!(groups & Media))
++			return RDP_SCANCODE_UNKNOWN;
++
++		switch (key)
++		{
++			case NX_KEYTYPE_PLAY: return RDP_SCANCODE_MEDIA_PLAY_PAUSE;
++			case NX_KEYTYPE_NEXT:
++			case NX_KEYTYPE_FAST: return RDP_SCANCODE_MEDIA_NEXT_TRACK;
++			case NX_KEYTYPE_PREVIOUS:
++			case NX_KEYTYPE_REWIND: return RDP_SCANCODE_MEDIA_PREV_TRACK;
++			case NX_KEYTYPE_SOUND_UP: return (groups & MediaVolume) ? RDP_SCANCODE_VOLUME_UP : RDP_SCANCODE_UNKNOWN;
++			case NX_KEYTYPE_SOUND_DOWN: return (groups & MediaVolume) ? RDP_SCANCODE_VOLUME_DOWN : RDP_SCANCODE_UNKNOWN;
++			case NX_KEYTYPE_MUTE: return (groups & MediaVolume) ? RDP_SCANCODE_VOLUME_MUTE : RDP_SCANCODE_UNKNOWN;
++			// RDP has no standard brightness scancode. Keep those keys local.
++			default: return RDP_SCANCODE_UNKNOWN;
++		}
++	}
++	// Always compile-check the local-only escape chords and media policy.
++	static_assert(systemShortcutKey(kVK_Tab, kCGEventFlagMaskCommand, AppSwitcher) == RDP_SCANCODE_TAB);
++	static_assert(systemShortcutKey(kVK_Tab, kCGEventFlagMaskCommand, 0) == RDP_SCANCODE_UNKNOWN);
++	static_assert(systemShortcutKey(kVK_ANSI_Q, kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
++	                               kCGEventFlagMaskAlternate, AppMenu) == RDP_SCANCODE_UNKNOWN);
++	static_assert(systemShortcutKey(kVK_Space, kCGEventFlagMaskControl, Spotlight) == RDP_SCANCODE_UNKNOWN);
++	static_assert(systemShortcutKey(kVK_Space, kCGEventFlagMaskControl | kCGEventFlagMaskAlternate,
++	                               Spotlight) == RDP_SCANCODE_UNKNOWN);
++	static_assert(systemMediaKey(NX_KEYTYPE_SOUND_UP, Media) == RDP_SCANCODE_UNKNOWN);
++	static_assert(systemMediaKey(NX_KEYTYPE_SOUND_UP, Media | MediaVolume) == RDP_SCANCODE_VOLUME_UP);
++	static_assert(systemMediaKey(NX_KEYTYPE_BRIGHTNESS_UP, Media | MediaVolume) == RDP_SCANCODE_UNKNOWN);
++
++}
+diff --git a/client/SDL/SDL3/soleil_shortcuts_mac.hpp b/client/SDL/SDL3/soleil_shortcuts_mac.hpp
+new file mode 100644
+index 000000000000..2821be0443c5
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_shortcuts_mac.hpp
+@@ -0,0 +1,31 @@
++/**
++ * Soleil macOS system shortcut forwarding.
++ * Licensed under the Apache License, Version 2.0.
++ */
++#pragma once
++
++#include <memory>
++
++class SdlContext;
++
++namespace soleil
++{
++	[[nodiscard]] bool shortcutPermission();
++
++	class SystemShortcuts
++	{
++	  public:
++		explicit SystemShortcuts(SdlContext& session);
++		~SystemShortcuts();
++		SystemShortcuts(const SystemShortcuts&) = delete;
++		SystemShortcuts& operator=(const SystemShortcuts&) = delete;
++
++		// Runs on the same thread as Cocoa's tap callback and SDL dispatch.
++		void dispatch();
++		void releaseIfInactive();
++
++	  private:
++		struct State;
++		std::unique_ptr<State> _state;
++	};
++}
+diff --git a/client/SDL/SDL3/soleil_shortcuts_mac.mm b/client/SDL/SDL3/soleil_shortcuts_mac.mm
+new file mode 100644
+index 000000000000..308bb144f01e
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_shortcuts_mac.mm
+@@ -0,0 +1,376 @@
++/**
++ * Soleil macOS system shortcut forwarding.
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++#import <AppKit/AppKit.h>
++#include <ApplicationServices/ApplicationServices.h>
++#include <IOKit/hidsystem/IOLLEvent.h>
++
++#include <array>
++#include <bitset>
++#include <cstdlib>
++#include <string_view>
++#include <tuple>
++#include <unistd.h>
++
++#include "soleil_shortcut_keys.hpp"
++#include "soleil_shortcuts_mac.hpp"
++#include "sdl_context.hpp"
++#include "sdl_utils.hpp"
++
++namespace soleil
++{
++	namespace
++	{
++		enum class Mode { Off, Fullscreen, Focused };
++
++		struct Modifier
++		{
++			CGEventFlags generic;
++			CGEventFlags side;
++			UINT32 scan;
++		};
++		constexpr Modifier modifiers[] = {
++			{ kCGEventFlagMaskCommand, NX_DEVICELCMDKEYMASK, RDP_SCANCODE_LWIN },
++			{ kCGEventFlagMaskCommand, NX_DEVICERCMDKEYMASK, RDP_SCANCODE_RWIN },
++			{ kCGEventFlagMaskControl, NX_DEVICELCTLKEYMASK, RDP_SCANCODE_LCONTROL },
++			{ kCGEventFlagMaskControl, NX_DEVICERCTLKEYMASK, RDP_SCANCODE_RCONTROL },
++			{ kCGEventFlagMaskShift, NX_DEVICELSHIFTKEYMASK, RDP_SCANCODE_LSHIFT },
++			{ kCGEventFlagMaskShift, NX_DEVICERSHIFTKEYMASK, RDP_SCANCODE_RSHIFT },
++		};
++
++		unsigned activeModifiers(CGEventFlags flags)
++		{
++			unsigned result = 0;
++			for (size_t index = 0; index < std::size(modifiers); index += 2)
++			{
++				const auto& left = modifiers[index];
++				const auto& right = modifiers[index + 1];
++				if (!(flags & left.generic))
++					continue;
++				if ((flags & left.side) || !(flags & right.side))
++					result |= 1u << index;
++				if (flags & right.side)
++					result |= 1u << (index + 1);
++			}
++			return result;
++		}
++
++		unsigned configuredGroups()
++		{
++			const char* value = std::getenv("SOLEIL_SYSTEM_SHORTCUT_GROUPS");
++			if (!value)
++				return AppSwitcher | Spotlight | AppMenu;
++			constexpr std::pair<std::string_view, ShortcutGroup> options[] = {
++				{ "app-switcher", AppSwitcher }, { "spotlight", Spotlight }, { "app-menu", AppMenu },
++				{ "mission-control", MissionControl }, { "screenshot", Screenshot }, { "media", Media },
++				{ "media-volume", MediaVolume },
++			};
++			unsigned result = 0;
++			std::string_view text(value);
++			while (!text.empty())
++			{
++				const auto comma = text.find(',');
++				const auto token = text.substr(0, comma);
++				for (const auto& [name, group] : options)
++				{
++					if (token == name)
++						result |= group;
++				}
++				if (comma == std::string_view::npos)
++					break;
++				text.remove_prefix(comma + 1);
++			}
++			return result;
++		}
++	}
++
++	bool shortcutPermission()
++	{
++		return AXIsProcessTrusted();
++	}
++
++	struct SystemShortcuts::State
++	{
++		struct Key
++		{
++			UINT32 scan = RDP_SCANCODE_UNKNOWN;
++			unsigned mods = 0;
++			bool down = false;
++		};
++
++		explicit State(SdlContext& context, Mode mode) : session(context), mode(mode), groups(configuredGroups())
++		{
++			const bool authorized = shortcutPermission();
++			if (eventsEnabled())
++				emit(authorized ? "\"type\":\"system-shortcuts\",\"authorized\":true"
++				                : "\"type\":\"system-shortcuts\",\"authorized\":false");
++			if (!authorized || !groups)
++				return;
++
++			CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
++			                   CGEventMaskBit(kCGEventFlagsChanged);
++			if (groups & Media)
++				mask |= CGEventMaskBit(static_cast<CGEventType>(NSEventTypeSystemDefined));
++			tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask,
++			                       receive, this);
++			if (!tap)
++				return;
++
++			source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
++			if (!source)
++				return;
++			CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
++			CGEventTapEnable(tap, true);
++		}
++
++		~State()
++		{
++			if (tap)
++				CGEventTapEnable(tap, false);
++			if (source)
++			{
++				CFRunLoopRemoveSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
++				CFRelease(source);
++			}
++			if (tap)
++			{
++				CFMachPortInvalidate(tap);
++				CFRelease(tap);
++			}
++			release();
++		}
++
++		[[nodiscard]] SDL_WindowID focusedWindow() const
++		{
++			if (!session.isConnected() || !freerdp_is_active_state(session.context()) ||
++			    !!freerdp_settings_get_bool(session.context()->settings, FreeRDP_SuspendInput) || ![NSApp isActive])
++				return 0;
++			auto* window = SDL_GetKeyboardFocus();
++			if (!window)
++				return 0;
++			const auto id = SDL_GetWindowID(window);
++			if (!session.getWindowForId(id))
++				return 0;
++			if ((mode == Mode::Fullscreen) && !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN))
++				return 0;
++			auto* actual = (__bridge NSWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
++			                                                          SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++			return actual && [NSApp keyWindow] == actual && ![actual attachedSheet] ? id : 0;
++		}
++
++		static CGEventRef receive(CGEventTapProxy, CGEventType type, CGEventRef event, void* pointer)
++		{
++			auto& state = *static_cast<State*>(pointer);
++			if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput)
++			{
++				state.reset();
++				if (type == kCGEventTapDisabledByTimeout)
++					CGEventTapEnable(state.tap, true);
++				return event;
++			}
++			@autoreleasepool
++			{
++				return state.intercept(type, event) ? nullptr : event;
++			}
++		}
++
++		bool intercept(CGEventType type, CGEventRef event)
++		{
++			const auto id = focusedWindow();
++			if (id != window)
++				reset();
++			if (!id)
++				return false;
++			window = id;
++
++			const auto target = CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID);
++			if (target > 0 && target != getpid())
++				return false;
++			const auto flags = CGEventGetFlags(event);
++			if (type == kCGEventFlagsChanged)
++			{
++				const unsigned stillDown = activeModifiers(flags);
++				const unsigned released = scheduledModifiers & ~stillDown;
++				for (size_t index = 0; index < std::size(modifiers); ++index)
++				{
++					if ((released & (1u << index)) && !enqueue({ modifiers[index].scan, 0, false }))
++					{
++						reset();
++						break;
++					}
++				}
++				scheduledModifiers &= stillDown;
++				return false;
++			}
++
++			if (type == kCGEventKeyDown || type == kCGEventKeyUp)
++			{
++				const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
++				if (code < 0 || static_cast<size_t>(code) >= keys.size())
++					return false;
++				const auto index = static_cast<size_t>(code);
++				const bool down = type == kCGEventKeyDown;
++				if (down && keys[index] &&
++				    systemShortcutKey(static_cast<CGKeyCode>(code), flags, groups) != keys[index])
++				{
++					if (!enqueue({ keys[index], 0, false }))
++						reset();
++					keys[index] = 0;
++					return false;
++				}
++				// An already captured key still needs its matching release after a modifier lifts.
++				const auto scan = keys[index] ? keys[index]
++				                             : (down ? systemShortcutKey(static_cast<CGKeyCode>(code), flags, groups) : 0);
++				if (!scan)
++					return false;
++				const auto mods = down && !keys[index] ? activeModifiers(flags) : 0;
++				if (!enqueue({ scan, mods, down }))
++				{
++					reset();
++					return false;
++				}
++				keys[index] = down ? scan : 0;
++				scheduledModifiers |= mods;
++				return true;
++			}
++
++			if (type != static_cast<CGEventType>(NSEventTypeSystemDefined) || !(groups & Media))
++				return false;
++			NSEvent* native = [NSEvent eventWithCGEvent:event];
++			if (!native || [native subtype] != NX_SUBTYPE_AUX_CONTROL_BUTTONS)
++				return false;
++			const auto data = static_cast<unsigned>([native data1]);
++			const auto code = (data >> 16) & 0xFFFFu;
++			if (code >= mediaKeys.size())
++				return false;
++			const auto transition = (data >> 8) & 0xFFu;
++			const bool down = transition == NX_KEYDOWN;
++			if (!down && transition != NX_KEYUP)
++				return false;
++			const auto scan = mediaKeys[code] ? mediaKeys[code]
++			                                  : (down && !(flags & ShortcutModifiers) ? systemMediaKey(code, groups) : 0);
++			if (!scan)
++				return false;
++			if (!enqueue({ scan, 0, down }))
++			{
++				reset();
++				return false;
++			}
++			mediaKeys[code] = down ? scan : 0;
++			return true;
++		}
++
++		bool notify()
++		{
++			if (notified)
++				return true;
++			SDL_Event event = {};
++			event.type = SDL_EVENT_USER_SYSTEM_SHORTCUT;
++			notified = SDL_PushEvent(&event);
++			return notified;
++		}
++
++		bool enqueue(Key key)
++		{
++			if (used == queue.size() || !notify())
++				return false;
++			queue[used++] = key;
++			return true;
++		}
++
++		void reset()
++		{
++			keys.fill(0);
++			mediaKeys.fill(0);
++			scheduledModifiers = 0;
++			window = 0;
++			used = 0;
++			if (sent.any())
++			{
++				pendingRelease = true;
++				std::ignore = notify();
++			}
++		}
++
++		void send(UINT32 scan, bool down)
++		{
++			if (session.getInputChannelContext().sendSystemShortcut(scan, down, down && sent.test(scan)))
++				sent.set(scan, down);
++		}
++
++		void release()
++		{
++			for (size_t index = 0; index < sent.size(); ++index)
++			{
++				if (sent.test(index) && freerdp_is_active_state(session.context()))
++					send(static_cast<UINT32>(index), false);
++			}
++			sent.reset();
++			pendingRelease = false;
++		}
++
++		void releaseIfInactive()
++		{
++			if (window && focusedWindow() != window)
++				reset();
++			if (pendingRelease)
++				release();
++		}
++
++		void dispatch()
++		{
++			notified = false;
++			releaseIfInactive();
++			for (size_t index = 0; index < used; ++index)
++			{
++				const auto key = queue[index];
++				for (size_t modifier = 0; modifier < std::size(modifiers); ++modifier)
++				{
++					if ((key.mods & (1u << modifier)) && !sent.test(modifiers[modifier].scan))
++						send(modifiers[modifier].scan, true);
++				}
++				send(key.scan, key.down);
++			}
++			used = 0;
++		}
++
++		SdlContext& session;
++		const Mode mode;
++		const unsigned groups;
++		CFMachPortRef tap = nullptr;
++		CFRunLoopSourceRef source = nullptr;
++		SDL_WindowID window = 0;
++		bool notified = false;
++		bool pendingRelease = false;
++		size_t used = 0;
++		unsigned scheduledModifiers = 0;
++		std::array<UINT32, 128> keys{};
++		std::array<UINT32, 32> mediaKeys{};
++		std::array<Key, 32> queue{};
++		std::bitset<512> sent;
++	};
++
++	SystemShortcuts::SystemShortcuts(SdlContext& session)
++	{
++		const char* value = std::getenv("SOLEIL_SYSTEM_SHORTCUTS");
++		const std::string_view mode(value ? value : "");
++		if (mode == "fullscreen" || mode == "focused")
++			_state = std::make_unique<State>(session, mode == "fullscreen" ? Mode::Fullscreen : Mode::Focused);
++	}
++
++	SystemShortcuts::~SystemShortcuts() = default;
++
++	void SystemShortcuts::dispatch()
++	{
++		if (_state)
++			_state->dispatch();
++	}
++
++	void SystemShortcuts::releaseIfInactive()
++	{
++		if (_state)
++			_state->releaseIfInactive();
++	}
++}

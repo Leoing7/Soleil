@@ -1,0 +1,1438 @@
+From e4a7c2b7297916150f321f2aaa8853a5dfff1d6a Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:45:03 +0800
+Subject: [PATCH 083/100] Serve pasted server files from a pasteboard agent
+ process
+
+Pasting files copied on the server into Finder blocked the session: the
+pasteboard asks the item owner on its main thread, and the owner was the
+client's main thread, which then downloaded every byte before answering.
+No screen updates or input reached the session until the copy finished.
+
+The client now starts a copy of its own executable with
+--soleil-pasteboard-agent and a socket pair on descriptor 3. The agent
+owns the pasteboard items and forwards each request; the client answers
+file requests on a thread of its own and other types on its main thread
+with a bounded wait. The agent never creates an application object, so
+it gets no Dock icon, and it exits when the client closes the socket.
+SOLEIL_PASTEBOARD_AGENT=0 keeps the items in the client as before.
+
+The download works on a snapshot of the server file list taken under
+apple_lock, one paste at a time, and reuses a finished copy when the same
+item is pasted again. When the server supports it, each server format
+list is pinned with Lock Clipboard Data and file contents requests carry
+that clipDataId, so a paste that is still downloading keeps reading the
+list it started with after the user copies something else on the server.
+The previous lock is released once its download ends. A cancel at
+channel close is now checked together with the event reset, so it can
+not be missed between the check and the wait.
+
+TestClientCliprdrFileApple offers two files on a private pasteboard and
+pastes them from another thread: the file callback runs off the main
+thread, the main thread keeps running (longest gap ~15 ms while each
+download takes 600 ms), text and a private type round-trip, and a
+detached offer provides nothing.
+---
+ client/SDL/SDL3/sdl_freerdp.cpp               |   6 +
+ client/common/client_cliprdr_file.c           | 287 ++++++++--
+ client/common/client_cliprdr_file_apple.h     |  16 +-
+ client/common/client_cliprdr_file_apple.m     | 528 +++++++++++++++++-
+ client/common/test/CMakeLists.txt             |  11 +
+ .../common/test/TestClientCliprdrFileApple.m  | 193 +++++++
+ include/freerdp/client/client_cliprdr_file.h  |  16 +
+ 7 files changed, 1013 insertions(+), 44 deletions(-)
+ create mode 100644 client/common/test/TestClientCliprdrFileApple.m
+
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 04cf3d09d331..d8a8ab88a22d 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -47,6 +47,7 @@
+ #include <freerdp/client/channels.h>
+ #include <freerdp/client/cliprdr.h>
+ #include <freerdp/client/cmdline.h>
++#include <freerdp/client/client_cliprdr_file.h>
+ #include <freerdp/client/file.h>
+ 
+ #include <freerdp/log.h>
+@@ -628,6 +629,11 @@ static void SDLCALL rdp_file_cb(void* userdata, const char* const* filelist,
+ 
+ int main(int argc, char* argv[])
+ {
++#if defined(__APPLE__)
++	/* The clipboard starts this executable again to own pasted server files */
++	if (argc == 2 && std::string_view(argv[1]) == "--soleil-pasteboard-agent")
++		return cliprdr_file_context_apple_agent_main(3);
++#endif
+ #if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
+ 	if (argc == 2 && std::string_view(argv[1]) == "--soleil-shortcut-permission")
+ 	{
+diff --git a/client/common/client_cliprdr_file.c b/client/common/client_cliprdr_file.c
+index f7b363df4156..73c2f6ee21ca 100644
+--- a/client/common/client_cliprdr_file.c
++++ b/client/common/client_cliprdr_file.c
+@@ -189,12 +189,25 @@ struct cliprdr_file_context
+ #endif
+ 
+ #if defined(WITH_CLIPRDR_FILE_APPLE)
+-	/* Server files on the pasteboard, accessed on the main thread only */
++	/* Server files on the pasteboard. Replaced on the main thread, read by the paste download
++	 * (pasteboard agent thread) as a snapshot; both under apple_lock. */
+ 	FILEDESCRIPTORW* apple_files;
+ 	UINT32 apple_files_count;
+ 	size_t* apple_top_level;
+ 	size_t apple_top_level_count;
++	BYTE* apple_top_done;
+ 	char* apple_download_dir;
++	UINT32 apple_files_lock_id;
++
++	/* Lock Clipboard Data ids (0 = none): the newest server list, the one a download is
++	 * reading, and one whose unlock waits for that download to end. */
++	UINT32 apple_lock_id;
++	UINT32 apple_next_lock_id;
++	UINT32 apple_busy_lock_id;
++	UINT32 apple_deferred_unlock;
++	BOOL apple_cancel;
++	/* One paste download at a time */
++	CRITICAL_SECTION apple_download_lock;
+ 
+ 	/* The pending FILECONTENTS request, answered on the channel thread */
+ 	CRITICAL_SECTION apple_lock;
+@@ -654,6 +667,10 @@ static UINT prepare_clip_data_entry_without_id(CliprdrFileContext* file_context)
+ }
+ #endif
+ 
++#if defined(WITH_CLIPRDR_FILE_APPLE)
++static void apple_lock_new_server_list(CliprdrFileContext* file);
++#endif
++
+ UINT cliprdr_file_context_notify_new_server_format_list(CliprdrFileContext* file_context)
+ {
+ 	UINT rc = CHANNEL_RC_OK;
+@@ -672,6 +689,8 @@ UINT cliprdr_file_context_notify_new_server_format_list(CliprdrFileContext* file
+ 		rc = prepare_clip_data_entry_with_id(file_context);
+ 	else
+ 		rc = prepare_clip_data_entry_without_id(file_context);
++#elif defined(WITH_CLIPRDR_FILE_APPLE)
++	apple_lock_new_server_list(file_context);
+ #endif
+ 	return rc;
+ }
+@@ -1443,12 +1462,80 @@ static void apple_clear_server_files(CliprdrFileContext* file)
+ 	free(file->apple_top_level);
+ 	file->apple_top_level = nullptr;
+ 	file->apple_top_level_count = 0;
++	free(file->apple_top_done);
++	file->apple_top_done = nullptr;
+ 	free(file->apple_download_dir);
+ 	file->apple_download_dir = nullptr;
++	file->apple_files_lock_id = 0;
++}
++
++static void apple_send_unlock(CliprdrFileContext* file, UINT32 clipDataId)
++{
++	WINPR_ASSERT(file);
++
++	CliprdrClientContext* cliprdr = file->context;
++	if ((clipDataId == 0) || !cliprdr || !cliprdr->ClientUnlockClipboardData)
++		return;
++
++	CLIPRDR_UNLOCK_CLIPBOARD_DATA unlock = WINPR_C_ARRAY_INIT;
++	unlock.common.msgType = CB_UNLOCK_CLIPDATA;
++	unlock.clipDataId = clipDataId;
++	const UINT rc = cliprdr->ClientUnlockClipboardData(cliprdr, &unlock);
++	if (rc != CHANNEL_RC_OK)
++		WLog_Print(file->log, WLOG_DEBUG, "unlock of clipDataId %" PRIu32 " failed with %" PRIu32,
++		           clipDataId, rc);
+ }
+ 
+-static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listIndex, UINT32 flags,
+-                                        UINT64 offset, UINT32 size, BYTE** pdata, UINT32* plen)
++/* Channel thread, before the Format List Response: pin the new server clipboard, so a paste
++ * that downloads while the user copies something else on the server keeps reading the list
++ * it started with. The previous list is released, after its download if one runs. */
++static void apple_lock_new_server_list(CliprdrFileContext* file)
++{
++	WINPR_ASSERT(file);
++
++	CliprdrClientContext* cliprdr = file->context;
++	const UINT32 flags = cliprdr_file_context_remote_get_flags(file);
++	const BOOL canLock = cliprdr && cliprdr->ClientLockClipboardData &&
++	                     ((flags & CB_CAN_LOCK_CLIPDATA) != 0);
++	UINT32 unlock = 0;
++	UINT32 clipDataId = 0;
++
++	EnterCriticalSection(&file->apple_lock);
++	const UINT32 previous = file->apple_lock_id;
++	file->apple_lock_id = 0;
++	if (previous != 0)
++	{
++		if (previous == file->apple_busy_lock_id)
++			file->apple_deferred_unlock = previous;
++		else
++			unlock = previous;
++	}
++	if (canLock)
++	{
++		if (++file->apple_next_lock_id == 0)
++			++file->apple_next_lock_id;
++		clipDataId = file->apple_next_lock_id;
++	}
++	LeaveCriticalSection(&file->apple_lock);
++
++	apple_send_unlock(file, unlock);
++	if (clipDataId == 0)
++		return;
++
++	CLIPRDR_LOCK_CLIPBOARD_DATA lock = WINPR_C_ARRAY_INIT;
++	lock.common.msgType = CB_LOCK_CLIPDATA;
++	lock.clipDataId = clipDataId;
++	if (cliprdr->ClientLockClipboardData(cliprdr, &lock) != CHANNEL_RC_OK)
++		return;
++
++	EnterCriticalSection(&file->apple_lock);
++	file->apple_lock_id = clipDataId;
++	LeaveCriticalSection(&file->apple_lock);
++}
++
++static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 clipDataId,
++                                        UINT32 listIndex, UINT32 flags, UINT64 offset, UINT32 size,
++                                        BYTE** pdata, UINT32* plen)
+ {
+ 	WINPR_ASSERT(file);
+ 	WINPR_ASSERT(pdata);
+@@ -1463,13 +1550,18 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
+ 
+ 	CLIPRDR_FILE_CONTENTS_REQUEST request = WINPR_C_ARRAY_INIT;
+ 	request.common.msgType = CB_FILECONTENTS_REQUEST;
++	request.haveClipDataId = (clipDataId != 0);
++	request.clipDataId = clipDataId;
+ 	request.listIndex = listIndex;
+ 	request.dwFlags = flags;
+ 	request.nPositionLow = (UINT32)(offset & 0xFFFFFFFF);
+ 	request.nPositionHigh = (UINT32)(offset >> 32);
+ 	request.cbRequested = size;
+ 
++	/* Checked together with the reset: uninit() sets the flag and the event under this lock,
++	 * so a cancel is either seen here or ends the wait below. */
+ 	EnterCriticalSection(&file->apple_lock);
++	const BOOL cancelled = file->apple_cancel;
+ 	request.streamId = ++file->apple_stream_id;
+ 	file->apple_contents_success = FALSE;
+ 	free(file->apple_contents_data);
+@@ -1477,6 +1569,8 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
+ 	file->apple_contents_size = 0;
+ 	(void)ResetEvent(file->apple_contents_event);
+ 	LeaveCriticalSection(&file->apple_lock);
++	if (cancelled)
++		return FALSE;
+ 
+ 	if (cliprdr->ClientFileContentsRequest(cliprdr, &request) != CHANNEL_RC_OK)
+ 		return FALSE;
+@@ -1494,7 +1588,7 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
+ 	}
+ 
+ 	EnterCriticalSection(&file->apple_lock);
+-	const BOOL rc = file->apple_contents_success;
++	const BOOL rc = file->apple_contents_success && !file->apple_cancel;
+ 	if (rc)
+ 	{
+ 		*pdata = file->apple_contents_data;
+@@ -1546,7 +1640,7 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
+ 	return CHANNEL_RC_OK;
+ }
+ 
+-static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
++static BOOL apple_download_file(CliprdrFileContext* file, UINT32 clipDataId, UINT32 listIndex,
+                                 const FILEDESCRIPTORW* descriptor, const char* path)
+ {
+ 	WINPR_ASSERT(file);
+@@ -1560,8 +1654,9 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
+ 	{
+ 		BYTE* data = nullptr;
+ 		UINT32 len = 0;
+-		const BOOL rc = apple_request_file_contents(file, listIndex, FILECONTENTS_SIZE, 0,
+-		                                            sizeof(UINT64), &data, &len);
++		const BOOL rc = apple_request_file_contents(file, clipDataId, listIndex,
++		                                            FILECONTENTS_SIZE, 0, sizeof(UINT64), &data,
++		                                            &len);
+ 		if (rc && (len >= sizeof(UINT64)))
+ 			memcpy(&size, data, sizeof(size));
+ 		free(data);
+@@ -1580,8 +1675,8 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
+ 		const UINT32 requested = (size - offset < chunk) ? (UINT32)(size - offset) : chunk;
+ 		BYTE* data = nullptr;
+ 		UINT32 len = 0;
+-		if (!apple_request_file_contents(file, listIndex, FILECONTENTS_RANGE, offset, requested,
+-		                                 &data, &len) ||
++		if (!apple_request_file_contents(file, clipDataId, listIndex, FILECONTENTS_RANGE, offset,
++		                                 requested, &data, &len) ||
+ 		    (len == 0) || (fwrite(data, 1, len, fp) != len))
+ 		{
+ 			free(data);
+@@ -1599,10 +1694,23 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
+ 	return rc;
+ }
+ 
++/* What one paste reads, copied under apple_lock: the main thread may replace the server list
++ * while the download runs. */
++typedef struct
++{
++	FILEDESCRIPTORW* files;
++	UINT32 count;
++	size_t top;
++	char* dir;
++	UINT32 clipDataId;
++} AppleDownload;
++
+ /* Download the file, or the directory with everything below it */
+-static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, const char* name)
++static BOOL apple_download_entry(CliprdrFileContext* file, const AppleDownload* download,
++                                 UINT32 listIndex, const char* name)
+ {
+ 	WINPR_ASSERT(file);
++	WINPR_ASSERT(download);
+ 	WINPR_ASSERT(name);
+ 
+ 	char* relative = apple_local_relative_path(name);
+@@ -1613,10 +1721,10 @@ static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, con
+ 	}
+ 
+ 	BOOL rc = FALSE;
+-	const FILEDESCRIPTORW* descriptor = &file->apple_files[listIndex];
++	const FILEDESCRIPTORW* descriptor = &download->files[listIndex];
+ 	char* path = nullptr;
+ 	size_t pathlen = 0;
+-	if (winpr_asprintf(&path, &pathlen, "%s/%s", file->apple_download_dir, relative) < 0)
++	if (winpr_asprintf(&path, &pathlen, "%s/%s", download->dir, relative) < 0)
+ 		goto fail;
+ 
+ 	if ((descriptor->dwFlags & FD_ATTRIBUTES) &&
+@@ -1631,7 +1739,7 @@ static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, con
+ 		*slash = '/';
+ 		if (parent)
+ 		{
+-			rc = apple_download_file(file, listIndex, descriptor, path);
++			rc = apple_download_file(file, download->clipDataId, listIndex, descriptor, path);
+ 			if (!rc)
+ 				WLog_Print(file->log, WLOG_ERROR, "failed to download %s", name);
+ 		}
+@@ -1643,43 +1751,106 @@ fail:
+ 	return rc;
+ }
+ 
+-/* Called on the main thread when an application pastes top level item index */
++static BOOL apple_snapshot(CliprdrFileContext* file, size_t index, AppleDownload* download,
++                           BOOL* done)
++{
++	BOOL rc = FALSE;
++	EnterCriticalSection(&file->apple_lock);
++	if (file->context && !file->apple_cancel && (index < file->apple_top_level_count) &&
++	    file->apple_download_dir)
++	{
++		download->count = file->apple_files_count;
++		download->top = file->apple_top_level[index];
++		download->clipDataId = file->apple_files_lock_id;
++		download->dir = _strdup(file->apple_download_dir);
++		download->files = calloc(download->count, sizeof(FILEDESCRIPTORW));
++		if (download->dir && download->files)
++		{
++			memcpy(download->files, file->apple_files, download->count * sizeof(FILEDESCRIPTORW));
++			*done = file->apple_top_done && file->apple_top_done[index];
++			file->apple_busy_lock_id = download->clipDataId;
++			rc = TRUE;
++		}
++	}
++	LeaveCriticalSection(&file->apple_lock);
++	return rc;
++}
++
++/* Called when an application pastes top level item index: on the pasteboard agent thread, or
++ * on the main thread when the agent is not available. */
+ static char* apple_provide_file(void* userdata, size_t index)
+ {
+ 	CliprdrFileContext* file = userdata;
+ 	WINPR_ASSERT(file);
+ 
+-	if (!file->context || (index >= file->apple_top_level_count))
+-		return nullptr;
++	EnterCriticalSection(&file->apple_download_lock);
++	AppleDownload download = WINPR_C_ARRAY_INIT;
++	BOOL done = FALSE;
++	char* top = nullptr;
++	char* result = nullptr;
++	BOOL ok = FALSE;
++	if (!apple_snapshot(file, index, &download, &done))
++		goto fail;
+ 
+-	char* top = apple_descriptor_name(&file->apple_files[file->apple_top_level[index]]);
++	top = apple_descriptor_name(&download.files[download.top]);
+ 	if (!top)
+-		return nullptr;
+-	const size_t toplen = strlen(top);
++		goto fail;
+ 
+-	char* result = nullptr;
+-	for (UINT32 x = 0; x < file->apple_files_count; x++)
+ 	{
+-		char* name = apple_descriptor_name(&file->apple_files[x]);
+-		if (!name)
+-			continue;
+-
+-		const BOOL below =
+-		    (strncmp(name, top, toplen) == 0) && ((name[toplen] == '\0') || (name[toplen] == '\\'));
+-		const BOOL rc = !below || apple_download_entry(file, x, name);
+-		free(name);
+-		if (!rc)
++		size_t len = 0;
++		if (winpr_asprintf(&result, &len, "%s/%s", download.dir, top) < 0)
++		{
++			result = nullptr;
+ 			goto fail;
++		}
+ 	}
+ 
++	/* A second paste of the same item reuses the finished copy */
++	ok = done;
++	if (!ok)
+ 	{
+-		size_t len = 0;
+-		if (winpr_asprintf(&result, &len, "%s/%s", file->apple_download_dir, top) < 0)
+-			result = nullptr;
++		ok = TRUE;
++		const size_t toplen = strlen(top);
++		for (UINT32 x = 0; ok && (x < download.count); x++)
++		{
++			char* name = apple_descriptor_name(&download.files[x]);
++			if (!name)
++				continue;
++			const BOOL below = (strncmp(name, top, toplen) == 0) &&
++			                   ((name[toplen] == '\0') || (name[toplen] == '\\'));
++			ok = !below || apple_download_entry(file, &download, x, name);
++			free(name);
++		}
+ 	}
+ 
+ fail:
++	{
++		UINT32 unlock = 0;
++		EnterCriticalSection(&file->apple_lock);
++		file->apple_busy_lock_id = 0;
++		if ((download.clipDataId != 0) && (file->apple_deferred_unlock == download.clipDataId))
++		{
++			unlock = download.clipDataId;
++			file->apple_deferred_unlock = 0;
++		}
++		/* Mark it only if the list is still the one we downloaded */
++		if (ok && !done && file->apple_top_done && (index < file->apple_top_level_count) &&
++		    file->apple_download_dir && download.dir &&
++		    (strcmp(file->apple_download_dir, download.dir) == 0))
++			file->apple_top_done[index] = 1;
++		LeaveCriticalSection(&file->apple_lock);
++		apple_send_unlock(file, unlock);
++	}
++	LeaveCriticalSection(&file->apple_download_lock);
++
++	if (!ok)
++	{
++		free(result);
++		result = nullptr;
++	}
+ 	free(top);
++	free(download.files);
++	free(download.dir);
+ 	return result;
+ }
+ 
+@@ -1713,12 +1884,25 @@ static BOOL apple_set_server_files(CliprdrFileContext* file, const void* data, s
+ 		return FALSE;
+ 	}
+ 
++	BYTE* top_done = calloc(top_level_count, sizeof(BYTE));
++	if (!top_done)
++	{
++		free(dir);
++		free(top_level);
++		free(files);
++		return FALSE;
++	}
++
++	EnterCriticalSection(&file->apple_lock);
+ 	apple_clear_server_files(file);
+ 	file->apple_files = files;
+ 	file->apple_files_count = count;
+ 	file->apple_top_level = top_level;
+ 	file->apple_top_level_count = top_level_count;
++	file->apple_top_done = top_done;
+ 	file->apple_download_dir = dir;
++	file->apple_files_lock_id = file->apple_lock_id;
++	LeaveCriticalSection(&file->apple_lock);
+ 	return TRUE;
+ }
+ #endif
+@@ -2065,6 +2249,14 @@ BOOL cliprdr_file_context_init(CliprdrFileContext* file, CliprdrClientContext* c
+ 	return root_dir != nullptr;
+ #elif defined(WITH_CLIPRDR_FILE_APPLE)
+ 	cliprdr->ServerFileContentsResponse = cliprdr_file_context_apple_contents_response;
++	/* Lock ids belong to one connection */
++	EnterCriticalSection(&file->apple_lock);
++	file->apple_cancel = FALSE;
++	file->apple_lock_id = 0;
++	file->apple_busy_lock_id = 0;
++	file->apple_deferred_unlock = 0;
++	file->apple_files_lock_id = 0;
++	LeaveCriticalSection(&file->apple_lock);
+ 	return TRUE;
+ #else
+ 	return TRUE;
+@@ -2104,8 +2296,16 @@ BOOL cliprdr_file_context_uninit(CliprdrFileContext* file, CliprdrClientContext*
+ 	}
+ #endif
+ #if defined(WITH_CLIPRDR_FILE_APPLE)
+-	/* The file list stays until cliprdr_file_context_free(), a paste might still read it */
++	/* End a running paste download, then wait for it inside detach. The file list stays until
++	 * cliprdr_file_context_free(), a paste might still read it. */
++	EnterCriticalSection(&file->apple_lock);
++	file->apple_cancel = TRUE;
++	(void)SetEvent(file->apple_contents_event);
++	const UINT32 locked = file->apple_lock_id;
++	file->apple_lock_id = 0;
++	LeaveCriticalSection(&file->apple_lock);
+ 	cliprdr_file_apple_detach();
++	apple_send_unlock(file, locked);
+ #endif
+ 
+ 	HashTable_Clear(file->local_streams);
+@@ -2552,6 +2752,7 @@ void cliprdr_file_context_free(CliprdrFileContext* file)
+ 	{
+ 		(void)CloseHandle(file->apple_contents_event);
+ 		DeleteCriticalSection(&file->apple_lock);
++		DeleteCriticalSection(&file->apple_download_lock);
+ 	}
+ #endif
+ 	HashTable_Free(file->local_streams);
+@@ -2926,8 +3127,14 @@ CliprdrFileContext* cliprdr_file_context_new(void* context)
+ #if defined(WITH_CLIPRDR_FILE_APPLE)
+ 	if (!InitializeCriticalSectionAndSpinCount(&file->apple_lock, 4000))
+ 		goto fail;
++	if (!InitializeCriticalSectionAndSpinCount(&file->apple_download_lock, 4000))
++	{
++		DeleteCriticalSection(&file->apple_lock);
++		goto fail;
++	}
+ 	if (!(file->apple_contents_event = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
+ 	{
++		DeleteCriticalSection(&file->apple_download_lock);
+ 		DeleteCriticalSection(&file->apple_lock);
+ 		goto fail;
+ 	}
+@@ -3101,6 +3308,18 @@ BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
+ #endif
+ }
+ 
++#if defined(__APPLE__)
++int cliprdr_file_context_apple_agent_main(int fd)
++{
++#if defined(WITH_CLIPRDR_FILE_APPLE)
++	return cliprdr_file_apple_agent_main(fd);
++#else
++	(void)fd;
++	return -1;
++#endif
++}
++#endif
++
+ char* cliprdr_file_context_get_local_uri_list(CliprdrFileContext* file, size_t* size)
+ {
+ 	WINPR_ASSERT(file);
+diff --git a/client/common/client_cliprdr_file_apple.h b/client/common/client_cliprdr_file_apple.h
+index 1db0ec645e1e..79214894d109 100644
+--- a/client/common/client_cliprdr_file_apple.h
++++ b/client/common/client_cliprdr_file_apple.h
+@@ -33,7 +33,8 @@ extern "C"
+ {
+ #endif
+ 
+-	/** Called on the main thread when an application pastes file item \b index.
++	/** Called when an application pastes file item \b index: on the pasteboard agent thread,
++	 *  or on the main thread when the agent is not available. Must be thread safe.
+ 	 *  \return the absolute path of the local copy, or nullptr. Freed with free(). */
+ 	typedef char* (*cliprdr_file_apple_provide_file_fkt)(void* userdata, size_t index);
+ 
+@@ -42,9 +43,10 @@ extern "C"
+ 	WINPR_ATTR_NODISCARD
+ 	char* cliprdr_file_apple_get_uri_list(size_t* size);
+ 
+-	/** Put \b count file items on the general pasteboard. The first item also carries
+-	 *  \b mime_types: text as the native string, other types as they are. Contents are
+-	 *  only requested from the callbacks when an application pastes them. */
++	/** Put \b count file items on the general pasteboard, owned by the pasteboard agent when
++	 *  it runs. The first item also carries \b mime_types: text as the native string, other
++	 *  types as they are. Contents are only requested from the callbacks when an application
++	 *  pastes them. Call on the main thread. */
+ 	WINPR_ATTR_NODISCARD
+ 	BOOL cliprdr_file_apple_offer(size_t count, cliprdr_file_apple_provide_file_fkt file_fkt,
+ 	                              void* file_userdata, const char** mime_types, size_t mime_count,
+@@ -58,6 +60,12 @@ extern "C"
+ 	/** Stop answering for offered items and remove all downloaded files. */
+ 	void cliprdr_file_apple_detach(void);
+ 
++	/** Runs the pasteboard agent on descriptor \b fd until the client closes it.
++	 *  cliprdr_file_apple_offer() starts the agent as a copy of the running executable with
++	 *  the single argument "--soleil-pasteboard-agent" and the socket on descriptor 3; its
++	 *  main() calls this. Set SOLEIL_PASTEBOARD_AGENT=0 to keep the items in the client. */
++	int cliprdr_file_apple_agent_main(int fd);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/client/common/client_cliprdr_file_apple.m b/client/common/client_cliprdr_file_apple.m
+index 28d83f01293a..ee56e3566d9c 100644
+--- a/client/common/client_cliprdr_file_apple.m
++++ b/client/common/client_cliprdr_file_apple.m
+@@ -17,10 +17,22 @@
+  * limitations under the License.
+  */
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
+ #include <unistd.h>
+ 
++#include <mach-o/dyld.h>
++
+ #import <AppKit/AppKit.h>
+ #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+ 
+@@ -61,17 +73,103 @@
+ 	}
+ }
+ 
++/* Callbacks of the current offer. Written on the main thread; the agent thread reads the file
++ * callback under s_state_lock. */
+ static cliprdr_file_apple_provide_file_fkt s_file_fkt = NULL;
+ static void *s_file_userdata = NULL;
+ static cliprdr_file_context_data_fkt s_data_fkt = NULL;
+ static void *s_data_userdata = NULL;
+-static NSUInteger s_generation = 0;
++static uint32_t s_generation = 0;
+ static NSMutableArray *s_providers = nil;
+ static unsigned s_download_serial = 0;
++/* pasteboard type -> MIME type of the current offer, main thread only */
++static NSDictionary<NSPasteboardType, NSString *> *s_offer_mimes = nil;
++
++static pthread_mutex_t s_state_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_state_idle = PTHREAD_COND_INITIALIZER;
++static BOOL s_file_busy = NO;
++static int s_agent_fd = -1;
++static BOOL s_agent_unavailable = NO;
++static pthread_mutex_t s_write_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* Pasteboard agent.
++ *
++ * An application that pastes asks the pasteboard owner for the data and waits; the owner
++ * answers on its main thread. When this client's main thread owned the items, a paste of
++ * server files stopped the whole session (no screen updates, no input) until every byte had
++ * arrived. The client therefore starts a copy of itself as a small agent process that only
++ * owns the pasteboard items. On a paste the agent asks the client over a socket pair; the
++ * client downloads on its agent thread while the session keeps running, and the agent hands
++ * the finished file to the application. Messages are a fixed header and a payload, written in
++ * one piece under a lock. */
++enum
++{
++	AGENT_OFFER = 1,    /* client -> agent: index = item count, payload = first item's types */
++	AGENT_CLEAR = 2,    /* client -> agent: generation no longer answers */
++	AGENT_GET_FILE = 3, /* agent -> client: index = item */
++	AGENT_GET_DATA = 4, /* agent -> client: payload = pasteboard type */
++	AGENT_REPLY = 5,    /* client -> agent: payload = path or data */
++	AGENT_FAIL = 6
++};
++
++typedef struct
++{
++	uint32_t type;
++	uint32_t generation;
++	uint32_t index;
++	uint32_t length;
++} AgentHeader;
++
++#define AGENT_MAX_PAYLOAD (256u * 1024u * 1024u)
++#define AGENT_FD 3
++#define AGENT_DATA_TIMEOUT_NS (30ull * NSEC_PER_SEC)
++
++static BOOL agent_io(int fd, void *buffer, size_t size, BOOL writing)
++{
++	uint8_t *p = buffer;
++	while (size > 0)
++	{
++		const ssize_t n = writing ? write(fd, p, size) : read(fd, p, size);
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n <= 0)
++			return FALSE;
++		p += n;
++		size -= (size_t)n;
++	}
++	return TRUE;
++}
++
++static BOOL agent_send(int fd, uint32_t type, uint32_t generation, uint32_t index,
++                       const void *payload, size_t length)
++{
++	if ((fd < 0) || (length > AGENT_MAX_PAYLOAD))
++		return FALSE;
++	AgentHeader header = { type, generation, index, (uint32_t)length };
++	pthread_mutex_lock(&s_write_lock);
++	const BOOL rc = agent_io(fd, &header, sizeof(header), TRUE) &&
++	                ((length == 0) || agent_io(fd, (void *)payload, length, TRUE));
++	pthread_mutex_unlock(&s_write_lock);
++	return rc;
++}
++
++static BOOL agent_recv(int fd, AgentHeader *header, NSData **payload)
++{
++	*payload = nil;
++	if (!agent_io(fd, header, sizeof(*header), FALSE) || (header->length > AGENT_MAX_PAYLOAD))
++		return FALSE;
++	if (header->length == 0)
++		return TRUE;
++	NSMutableData *data = [NSMutableData dataWithLength:header->length];
++	if (!data || !agent_io(fd, data.mutableBytes, header->length, FALSE))
++		return FALSE;
++	*payload = data;
++	return TRUE;
++}
+ 
+ @interface CliprdrFileProvider : NSObject <NSPasteboardItemDataProvider>
+ @property(nonatomic) size_t index;
+-@property(nonatomic) NSUInteger generation;
++@property(nonatomic) uint32_t generation;
+ /* pasteboard type -> MIME type the data is requested with */
+ @property(nonatomic, strong) NSDictionary<NSPasteboardType, NSString *> *mimeTypes;
+ @end
+@@ -124,6 +222,406 @@ - (void)pasteboard:(NSPasteboard *)pasteboard
+ 
+ @end
+ 
++/* Client side: answer the agent on a thread of its own. */
++typedef struct
++{
++	int fd;
++	pid_t pid;
++} AgentLink;
++
++/* Main thread: the data of a non-file type, copied while the offer is still current. */
++static NSData *client_offer_data(uint32_t generation, NSString *pbtype)
++{
++	if ((generation != s_generation) || !s_data_fkt || !pbtype)
++		return nil;
++	NSString *mime = s_offer_mimes[pbtype];
++	if (!mime)
++		return nil;
++	size_t size = 0;
++	const void *data = s_data_fkt(s_data_userdata, [mime UTF8String], &size);
++	return data ? [NSData dataWithBytes:data length:size] : nil;
++}
++
++static void *client_agent_thread(void *arg)
++{
++	AgentLink link = *(AgentLink *)arg;
++	free(arg);
++	(void)pthread_setname_np("pasteboard-agent");
++
++	for (;;)
++	{
++		@autoreleasepool
++		{
++			AgentHeader header = { 0 };
++			NSData *payload = nil;
++			if (!agent_recv(link.fd, &header, &payload))
++				break;
++
++			if (header.type == AGENT_GET_FILE)
++			{
++				pthread_mutex_lock(&s_state_lock);
++				cliprdr_file_apple_provide_file_fkt fkt =
++				    (header.generation == s_generation) ? s_file_fkt : NULL;
++				void *userdata = s_file_userdata;
++				if (fkt)
++					s_file_busy = YES;
++				pthread_mutex_unlock(&s_state_lock);
++
++				/* The download runs here; the session's main thread stays free */
++				char *path = fkt ? fkt(userdata, header.index) : NULL;
++
++				pthread_mutex_lock(&s_state_lock);
++				s_file_busy = NO;
++				pthread_cond_broadcast(&s_state_idle);
++				pthread_mutex_unlock(&s_state_lock);
++
++				(void)agent_send(link.fd, path ? AGENT_REPLY : AGENT_FAIL, header.generation,
++				                 header.index, path, path ? strlen(path) + 1 : 0);
++				free(path);
++			}
++			else if (header.type == AGENT_GET_DATA)
++			{
++				NSString *pbtype =
++				    payload ? [[NSString alloc] initWithBytes:payload.bytes
++				                                       length:strnlen(payload.bytes, payload.length)
++				                                     encoding:NSUTF8StringEncoding]
++				            : nil;
++				/* Text and other small types come from the clipboard code, which runs on the
++				 * main thread. Wait a bounded time: should the main thread itself be reading
++				 * the pasteboard, it waits for this answer. */
++				__block NSData *data = nil;
++				const uint32_t generation = header.generation;
++				dispatch_semaphore_t done = dispatch_semaphore_create(0);
++				dispatch_async(dispatch_get_main_queue(), ^{
++					data = client_offer_data(generation, pbtype);
++					dispatch_semaphore_signal(done);
++				});
++				NSData *reply = nil;
++				if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW,
++				                                                AGENT_DATA_TIMEOUT_NS)) == 0)
++					reply = data;
++				(void)agent_send(link.fd, reply ? AGENT_REPLY : AGENT_FAIL, header.generation,
++				                 header.index, reply.bytes, reply.length);
++			}
++		}
++	}
++
++	pthread_mutex_lock(&s_state_lock);
++	if (s_agent_fd == link.fd)
++		s_agent_fd = -1;
++	pthread_mutex_unlock(&s_state_lock);
++	close(link.fd);
++	if (link.pid > 0)
++		(void)waitpid(link.pid, NULL, 0);
++	return NULL;
++}
++
++static int client_agent_fd(void)
++{
++	pthread_mutex_lock(&s_state_lock);
++	int fd = s_agent_fd;
++	const BOOL unavailable = s_agent_unavailable;
++	pthread_mutex_unlock(&s_state_lock);
++	if ((fd >= 0) || unavailable)
++		return fd;
++
++	const char *disabled = getenv("SOLEIL_PASTEBOARD_AGENT");
++	char exe[PATH_MAX] = { 0 };
++	uint32_t exesize = sizeof(exe);
++	int fds[2] = { -1, -1 };
++	pid_t pid = 0;
++	BOOL spawned = FALSE;
++	if ((disabled && ((strcmp(disabled, "0") == 0) || (strcmp(disabled, "off") == 0))) ||
++	    (_NSGetExecutablePath(exe, &exesize) != 0) ||
++	    (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0))
++		goto done;
++
++	{
++		const int on = 1;
++		for (size_t x = 0; x < 2; x++)
++		{
++			(void)setsockopt(fds[x], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
++			(void)fcntl(fds[x], F_SETFD, FD_CLOEXEC);
++		}
++
++		posix_spawn_file_actions_t actions;
++		posix_spawnattr_t attr;
++		posix_spawn_file_actions_init(&actions);
++		posix_spawnattr_init(&attr);
++		/* Only the descriptors named here reach the agent */
++		(void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
++		(void)posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
++		(void)posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
++		(void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
++		(void)posix_spawn_file_actions_adddup2(&actions, fds[1], AGENT_FD);
++		char *argv[] = { exe, "--soleil-pasteboard-agent", NULL };
++		extern char **environ;
++		spawned = posix_spawn(&pid, exe, &actions, &attr, argv, environ) == 0;
++		posix_spawn_file_actions_destroy(&actions);
++		posix_spawnattr_destroy(&attr);
++	}
++	close(fds[1]);
++	fds[1] = -1;
++	if (!spawned)
++		goto done;
++
++	{
++		AgentLink *link = calloc(1, sizeof(AgentLink));
++		pthread_t thread;
++		if (!link)
++			goto done;
++		link->fd = fds[0];
++		link->pid = pid;
++		if (pthread_create(&thread, NULL, client_agent_thread, link) != 0)
++		{
++			free(link);
++			goto done;
++		}
++		(void)pthread_detach(thread);
++		fd = fds[0];
++		fds[0] = -1;
++	}
++
++done:
++	if (fds[0] >= 0)
++		close(fds[0]);
++	pthread_mutex_lock(&s_state_lock);
++	if (fd >= 0)
++		s_agent_fd = fd;
++	else
++		s_agent_unavailable = YES;
++	pthread_mutex_unlock(&s_state_lock);
++	return fd;
++}
++
++static BOOL client_agent_offer(uint32_t generation, size_t count,
++                               NSDictionary<NSPasteboardType, NSString *> *mimeTypes)
++{
++	if (count > UINT32_MAX)
++		return FALSE;
++	const int fd = client_agent_fd();
++	if (fd < 0)
++		return FALSE;
++
++	NSMutableData *types = [NSMutableData data];
++	for (NSPasteboardType type in mimeTypes)
++	{
++		const char *name = [type UTF8String];
++		if (name)
++			[types appendBytes:name length:strlen(name) + 1];
++	}
++	return agent_send(fd, AGENT_OFFER, generation, (uint32_t)count, types.bytes, types.length);
++}
++
++/* Agent process side. */
++static int s_agent_io = -1;
++static uint32_t s_agent_generation = 0;
++static NSMutableArray *s_agent_providers = nil;
++static NSMutableArray<NSArray *> *s_agent_pending = nil;
++
++static NSPasteboard *offer_pasteboard(void)
++{
++	/* Tests use a private pasteboard instead of the user's clipboard */
++	const char *name = getenv("SOLEIL_PASTEBOARD_NAME");
++	return name ? [NSPasteboard pasteboardWithName:@(name)] : [NSPasteboard generalPasteboard];
++}
++
++static void agent_handle(const AgentHeader *header, NSData *payload);
++
++static void agent_drain_pending(void)
++{
++	while (s_agent_pending.count > 0)
++	{
++		NSArray *entry = s_agent_pending.firstObject;
++		[s_agent_pending removeObjectAtIndex:0];
++		AgentHeader header = { 0 };
++		[entry[0] getBytes:&header length:sizeof(header)];
++		agent_handle(&header, (entry.count > 1) ? entry[1] : nil);
++	}
++}
++
++/* Main thread of the agent, inside a pasteboard callback: ask the client and wait. Offers that
++ * arrive meanwhile are applied after the callback returns. */
++static NSData *agent_request(uint32_t type, uint32_t generation, uint32_t index,
++                             const void *payload, size_t length)
++{
++	if (!agent_send(s_agent_io, type, generation, index, payload, length))
++		exit(0);
++	for (;;)
++	{
++		AgentHeader header = { 0 };
++		NSData *data = nil;
++		if (!agent_recv(s_agent_io, &header, &data))
++			exit(0); /* the client is gone, and with it every promised item */
++
++		if ((header.type == AGENT_REPLY) || (header.type == AGENT_FAIL))
++		{
++			if ((header.generation == generation) && (header.index == index))
++				return (header.type == AGENT_REPLY) ? (data ? data : [NSData data]) : nil;
++			continue; /* a stale answer */
++		}
++
++		if (!s_agent_pending)
++			s_agent_pending = [NSMutableArray array];
++		NSData *raw = [NSData dataWithBytes:&header length:sizeof(header)];
++		[s_agent_pending addObject:data ? @[ raw, data ] : @[ raw ]];
++		dispatch_async(dispatch_get_main_queue(), ^{
++			agent_drain_pending();
++		});
++	}
++}
++
++@interface CliprdrAgentProvider : NSObject <NSPasteboardItemDataProvider>
++@property(nonatomic) uint32_t index;
++@property(nonatomic) uint32_t generation;
++@end
++
++@implementation CliprdrAgentProvider
++
++- (void)pasteboard:(NSPasteboard *)pasteboard
++                  item:(NSPasteboardItem *)item
++    provideDataForType:(NSPasteboardType)type
++{
++	if (self.generation != s_agent_generation)
++		return;
++
++	if ([type isEqualToString:NSPasteboardTypeFileURL])
++	{
++		NSData *path = agent_request(AGENT_GET_FILE, self.generation, self.index, NULL, 0);
++		if (path.length == 0)
++			return;
++		NSString *string = [[NSString alloc] initWithBytes:path.bytes
++		                                            length:strnlen(path.bytes, path.length)
++		                                          encoding:NSUTF8StringEncoding];
++		if (string)
++			[item setString:[[NSURL fileURLWithPath:string] absoluteString] forType:type];
++		return;
++	}
++
++	const char *name = [type UTF8String];
++	if (!name)
++		return;
++	NSData *data =
++	    agent_request(AGENT_GET_DATA, self.generation, self.index, name, strlen(name) + 1);
++	if (!data)
++		return;
++	if ([type isEqualToString:NSPasteboardTypeString])
++	{
++		NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
++		if (text)
++			[item setString:text forType:type];
++	}
++	else
++		[item setData:data forType:type];
++}
++
++@end
++
++static void agent_offer(uint32_t generation, uint32_t count, NSData *payload)
++{
++	NSMutableArray<NSPasteboardType> *firstTypes = [NSMutableArray array];
++	const char *p = payload.bytes;
++	const char *end = p + payload.length;
++	while (p && (p < end))
++	{
++		const size_t len = strnlen(p, (size_t)(end - p));
++		if ((len > 0) && (p + len < end))
++		{
++			NSString *type = [[NSString alloc] initWithBytes:p
++			                                          length:len
++			                                        encoding:NSUTF8StringEncoding];
++			if (type)
++				[firstTypes addObject:type];
++		}
++		p += len + 1;
++	}
++
++	s_agent_generation = generation;
++	s_agent_providers = [NSMutableArray array];
++	NSMutableArray *items = [NSMutableArray array];
++	for (uint32_t i = 0; i < count; i++)
++	{
++		CliprdrAgentProvider *provider = [CliprdrAgentProvider new];
++		provider.index = i;
++		provider.generation = generation;
++		[s_agent_providers addObject:provider];
++
++		NSMutableArray<NSPasteboardType> *types =
++		    [NSMutableArray arrayWithObject:NSPasteboardTypeFileURL];
++		if (i == 0)
++			[types addObjectsFromArray:firstTypes];
++		NSPasteboardItem *item = [NSPasteboardItem new];
++		if ([item setDataProvider:provider forTypes:types])
++			[items addObject:item];
++	}
++
++	NSPasteboard *pasteboard = offer_pasteboard();
++	/* Universal Clipboard would read every item right away and download every file */
++	[pasteboard prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
++	(void)[pasteboard writeObjects:items];
++}
++
++static void agent_handle(const AgentHeader *header, NSData *payload)
++{
++	switch (header->type)
++	{
++		case AGENT_OFFER:
++			agent_offer(header->generation, header->index, payload);
++			break;
++		case AGENT_CLEAR:
++			if (header->generation > s_agent_generation)
++			{
++				s_agent_generation = header->generation;
++				s_agent_providers = nil;
++			}
++			break;
++		default:
++			break; /* a late answer to a request that already returned */
++	}
++}
++
++static void agent_poll(void)
++{
++	for (;;)
++	{
++		@autoreleasepool
++		{
++			struct pollfd pfd = { s_agent_io, POLLIN, 0 };
++			if (poll(&pfd, 1, 0) <= 0)
++				return;
++			AgentHeader header = { 0 };
++			NSData *payload = nil;
++			if (!agent_recv(s_agent_io, &header, &payload))
++				exit(0);
++			agent_handle(&header, payload);
++		}
++	}
++}
++
++int cliprdr_file_apple_agent_main(int fd)
++{
++	@autoreleasepool
++	{
++		(void)signal(SIGPIPE, SIG_IGN);
++		/* Started by hand, or the client is already gone */
++		if ((fd < 0) || (fcntl(fd, F_GETFD) < 0))
++			return 1;
++		s_agent_io = fd;
++		dispatch_source_t source =
++		    dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
++		                           dispatch_get_main_queue());
++		if (!source)
++			return 1;
++		dispatch_source_set_event_handler(source, ^{
++			agent_poll();
++		});
++		dispatch_resume(source);
++		/* Pasteboard requests arrive on the main run loop */
++		CFRunLoopRun();
++	}
++	return 0;
++}
++
+ /* Text becomes the native string, text/uri-list the file items. Everything else keeps its
+  * own type, so the caller still recognises the copy as its own (e.g. by a private type)
+  * when the pasteboard change comes back to it. */
+@@ -166,14 +664,23 @@ BOOL cliprdr_file_apple_offer(size_t count, cliprdr_file_apple_provide_file_fkt
+ 	{
+ 		@autoreleasepool
+ 		{
++			pthread_mutex_lock(&s_state_lock);
+ 			s_file_fkt = file_fkt;
+ 			s_file_userdata = file_userdata;
+ 			s_data_fkt = data_fkt;
+ 			s_data_userdata = data_userdata;
+-			s_generation++;
++			const uint32_t generation = ++s_generation;
++			pthread_mutex_unlock(&s_state_lock);
+ 
+ 			NSDictionary<NSPasteboardType, NSString *> *mimeTypes =
+ 			    get_item_types(mime_types, mime_count);
++			s_offer_mimes = mimeTypes;
++
++			if (client_agent_offer(generation, count, mimeTypes))
++			{
++				s_providers = nil;
++				return TRUE;
++			}
+ 
+ 			/* NSPasteboardItem does not keep its data provider alive */
+ 			s_providers = [NSMutableArray array];
+@@ -182,7 +689,7 @@ BOOL cliprdr_file_apple_offer(size_t count, cliprdr_file_apple_provide_file_fkt
+ 			{
+ 				CliprdrFileProvider *provider = [CliprdrFileProvider new];
+ 				provider.index = i;
+-				provider.generation = s_generation;
++				provider.generation = generation;
+ 				[s_providers addObject:provider];
+ 
+ 				NSMutableArray<NSPasteboardType> *types =
+@@ -199,7 +706,7 @@ BOOL cliprdr_file_apple_offer(size_t count, cliprdr_file_apple_provide_file_fkt
+ 				[items addObject:item];
+ 			}
+ 
+-			NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
++			NSPasteboard *pasteboard = offer_pasteboard();
+ 			/* Universal Clipboard reads new contents right away, which would download
+ 			 * every copied file. Keep the files on this Mac until they are pasted. */
+ 			[pasteboard prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+@@ -245,11 +752,20 @@ void cliprdr_file_apple_detach(void)
+ {
+ 	@autoreleasepool
+ 	{
++		pthread_mutex_lock(&s_state_lock);
+ 		s_file_fkt = NULL;
+ 		s_file_userdata = NULL;
+ 		s_data_fkt = NULL;
+ 		s_data_userdata = NULL;
+-		s_generation++;
++		const uint32_t generation = ++s_generation;
++		/* A paste download may still use the file context: the caller has cancelled it */
++		while (s_file_busy)
++			pthread_cond_wait(&s_state_idle, &s_state_lock);
++		const int fd = s_agent_fd;
++		pthread_mutex_unlock(&s_state_lock);
++
++		(void)agent_send(fd, AGENT_CLEAR, generation, 0, NULL, 0);
++		s_offer_mimes = nil;
+ 		s_providers = nil;
+ 		[[NSFileManager defaultManager] removeItemAtPath:download_root() error:nil];
+ 	}
+diff --git a/client/common/test/CMakeLists.txt b/client/common/test/CMakeLists.txt
+index ff6c7a6db46e..47d65c2203d7 100644
+--- a/client/common/test/CMakeLists.txt
++++ b/client/common/test/CMakeLists.txt
+@@ -34,3 +34,14 @@ foreach(test ${${MODULE_PREFIX}_TESTS})
+ endforeach()
+ 
+ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Client/Test")
++
++if(WITH_CLIPRDR_FILE_APPLE)
++  # The pasteboard agent is the test executable started again, so this test is a program of its own
++  add_executable(TestClientCliprdrFileApple TestClientCliprdrFileApple.m ../client_cliprdr_file_apple.m)
++  target_compile_options(TestClientCliprdrFileApple PRIVATE -fobjc-arc)
++  # Not freerdp-client: it contains the same classes
++  target_link_libraries(TestClientCliprdrFileApple PRIVATE freerdp winpr ${APPKIT_FRAMEWORK} ${UTI_FRAMEWORK})
++  set_target_properties(TestClientCliprdrFileApple PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++  set_property(TARGET TestClientCliprdrFileApple PROPERTY FOLDER "FreeRDP/Client/Test")
++  add_test(NAME TestClientCliprdrFileApple COMMAND TestClientCliprdrFileApple)
++endif()
+diff --git a/client/common/test/TestClientCliprdrFileApple.m b/client/common/test/TestClientCliprdrFileApple.m
+new file mode 100644
+index 000000000000..ed56e644ed14
+--- /dev/null
++++ b/client/common/test/TestClientCliprdrFileApple.m
+@@ -0,0 +1,193 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Clipboard file transfer, macOS pasteboard agent test
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/* Offers server files the way a session does and pastes them from another thread, as an
++ * application would. The pasteboard agent is this executable started again, so the test is a
++ * program of its own instead of a test driver entry. It uses a private pasteboard, never the
++ * user's clipboard. */
++
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#import <AppKit/AppKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++
++#include "../client_cliprdr_file_apple.h"
++
++static const char s_marker_mime[] = "x-special/freerdp-agent-test";
++static const char s_text[] = "pasted text";
++static const char s_marker[] = "marker bytes";
++
++static atomic_int s_file_calls = 0;
++static atomic_int s_file_calls_on_main = 0;
++static atomic_int s_data_calls_off_main = 0;
++static NSString *s_dir = nil;
++
++static char *fake_file(void *userdata, size_t index)
++{
++	(void)userdata;
++	atomic_fetch_add(&s_file_calls, 1);
++	if (pthread_main_np())
++		atomic_fetch_add(&s_file_calls_on_main, 1);
++	/* A download that takes a while */
++	usleep(600 * 1000);
++	NSString *name = [NSString stringWithFormat:@"file%zu", index];
++	NSString *path = [s_dir stringByAppendingPathComponent:name];
++	return strdup([path fileSystemRepresentation]);
++}
++
++static const void *fake_data(void *userdata, const char *mime_type, size_t *size)
++{
++	(void)userdata;
++	if (!pthread_main_np())
++		atomic_fetch_add(&s_data_calls_off_main, 1);
++	const char *data = (strcmp(mime_type, s_marker_mime) == 0) ? s_marker : s_text;
++	*size = strlen(data);
++	return data;
++}
++
++static BOOL wait_for_items(NSPasteboard *pasteboard, NSInteger since, NSUInteger count)
++{
++	for (int x = 0; x < 500; x++)
++	{
++		if ((pasteboard.changeCount != since) && (pasteboard.pasteboardItems.count == count))
++			return TRUE;
++		usleep(20 * 1000);
++	}
++	return FALSE;
++}
++
++static int fail(const char *what)
++{
++	fprintf(stderr, "TestClientCliprdrFileApple: %s\n", what);
++	return -1;
++}
++
++/* Runs on a background thread while the main thread spins its run loop */
++static int paste(NSPasteboard *pasteboard, NSInteger since)
++{
++	if (!wait_for_items(pasteboard, since, 2))
++		return fail("the agent did not put two items on the pasteboard");
++
++	NSArray<NSPasteboardItem *> *items = pasteboard.pasteboardItems;
++	for (NSUInteger x = 0; x < 2; x++)
++	{
++		NSString *string = [items[x] stringForType:NSPasteboardTypeFileURL];
++		NSURL *url = string ? [NSURL URLWithString:string] : nil;
++		NSString *expected =
++		    [s_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"file%lu",
++		                                                                     (unsigned long)x]];
++		if (!url.fileURL || ![url.path isEqualToString:expected])
++			return fail("pasted file URL does not match the provided path");
++	}
++
++	NSString *text = [items[0] stringForType:NSPasteboardTypeString];
++	if (![text isEqualToString:@(s_text)])
++		return fail("pasted text does not match");
++
++	NSString *marker = [UTType typeWithMIMEType:@(s_marker_mime)].identifier;
++	NSData *data = marker ? [items[0] dataForType:marker] : nil;
++	if (!data || (data.length != strlen(s_marker)) ||
++	    (memcmp(data.bytes, s_marker, data.length) != 0))
++		return fail("pasted private type does not match");
++	return 0;
++}
++
++static int run(void)
++{
++	NSString *name = [NSString stringWithFormat:@"org.freerdp.test.agent.%d", getpid()];
++	setenv("SOLEIL_PASTEBOARD_NAME", [name UTF8String], 1);
++	unsetenv("SOLEIL_PASTEBOARD_AGENT");
++	NSPasteboard *pasteboard = [NSPasteboard pasteboardWithName:name];
++	s_dir = [NSTemporaryDirectory()
++	    stringByAppendingPathComponent:[NSString stringWithFormat:@"agent-test-%d", getpid()]];
++
++	const char *mimes[] = { "text/plain;charset=utf-8", s_marker_mime, "text/uri-list" };
++	NSInteger since = pasteboard.changeCount;
++	const size_t mime_count = sizeof(mimes) / sizeof(mimes[0]);
++	if (!cliprdr_file_apple_offer(2, fake_file, NULL, mimes, mime_count, fake_data, NULL))
++		return fail("offer failed");
++
++	__block atomic_int result = 1;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		atomic_store(&result, paste(pasteboard, since));
++	});
++
++	/* The session's main thread: it must keep running while files are pasted */
++	CFAbsoluteTime last = CFAbsoluteTimeGetCurrent();
++	CFAbsoluteTime longest = 0;
++	const CFAbsoluteTime end = last + 20.0;
++	while ((atomic_load(&result) == 1) && (CFAbsoluteTimeGetCurrent() < end))
++	{
++		CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
++		const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
++		if (now - last > longest)
++			longest = now - last;
++		last = now;
++	}
++
++	int rc = atomic_load(&result);
++	if (rc == 1)
++		rc = fail("paste timed out");
++	else if (rc == 0)
++	{
++		if (atomic_load(&s_file_calls) != 2)
++			rc = fail("each file is provided once");
++		else if (atomic_load(&s_file_calls_on_main) != 0)
++			rc = fail("files were provided on the main thread");
++		else if (atomic_load(&s_data_calls_off_main) != 0)
++			rc = fail("clipboard data was read off the main thread");
++		else if (longest > 0.4)
++			rc = fail("the main thread stalled while a file was pasted");
++	}
++
++	/* A detached offer no longer answers */
++	if (rc == 0)
++	{
++		since = pasteboard.changeCount;
++		if (!cliprdr_file_apple_offer(1, fake_file, NULL, mimes, 1, fake_data, NULL))
++			rc = fail("second offer failed");
++		cliprdr_file_apple_detach();
++		if ((rc == 0) && !wait_for_items(pasteboard, since, 1))
++			rc = fail("the agent did not put the second offer on the pasteboard");
++		if ((rc == 0) &&
++		    [pasteboard.pasteboardItems.firstObject stringForType:NSPasteboardTypeFileURL])
++			rc = fail("a detached offer still provides files");
++		if ((rc == 0) && (atomic_load(&s_file_calls) != 2))
++			rc = fail("a detached offer called the file callback");
++	}
++
++	[pasteboard releaseGlobally];
++	printf("TestClientCliprdrFileApple: %s, longest main thread gap %.0f ms\n",
++	       (rc == 0) ? "passed" : "failed", longest * 1000.0);
++	return rc;
++}
++
++int main(int argc, char *argv[])
++{
++	if ((argc == 2) && (strcmp(argv[1], "--soleil-pasteboard-agent") == 0))
++		return cliprdr_file_apple_agent_main(3);
++
++	@autoreleasepool
++	{
++		return run();
++	}
++}
+diff --git a/include/freerdp/client/client_cliprdr_file.h b/include/freerdp/client/client_cliprdr_file.h
+index 016ac144bc04..a36d7419f8f8 100644
+--- a/include/freerdp/client/client_cliprdr_file.h
++++ b/include/freerdp/client/client_cliprdr_file.h
+@@ -168,6 +168,22 @@ extern "C"
+ 	FREERDP_API char* cliprdr_file_context_get_local_uri_list(CliprdrFileContext* file,
+ 	                                                          size_t* size);
+ 
++#if defined(__APPLE__)
++	/** \brief Runs the macOS pasteboard agent of the file context.
++	 *
++	 * When the client offers server files to the pasteboard it starts a copy of the running
++	 * executable with the single argument \b --soleil-pasteboard-agent and a socket on
++	 * descriptor 3. The executable's main() must then call this function and return its
++	 * result. The agent owns the pasteboard items, so an application pasting large files waits
++	 * on the agent instead of on the client's main thread.
++	 *
++	 * \param fd the socket descriptor, 3
++	 *
++	 * \return the process exit code; -1 if the library has no macOS file clipboard support
++	 */
++	FREERDP_API int cliprdr_file_context_apple_agent_main(int fd);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif

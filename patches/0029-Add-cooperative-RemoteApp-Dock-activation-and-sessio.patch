@@ -1,0 +1,446 @@
+From c12f8478909b00f060d9712c35960a0fe1751529 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:11:34 +0800
+Subject: [PATCH 029/100] Add cooperative RemoteApp Dock activation and session
+ fallback
+
+---
+ client/SDL/SDL3/CMakeLists.txt      |  4 +-
+ client/SDL/SDL3/sdl_rail.cpp        | 66 ++++++++++++++++++++++++++++-
+ client/SDL/SDL3/sdl_rail.hpp        | 18 ++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp | 51 ++++++++++++++++++----
+ client/SDL/SDL3/sdl_rail_window.hpp |  2 +
+ client/SDL/SDL3/soleil_control.cpp  | 25 ++++++++++-
+ client/SDL/SDL3/soleil_dock_mac.hpp | 12 ++++++
+ client/SDL/SDL3/soleil_dock_mac.mm  | 60 ++++++++++++++++++++++++++
+ 8 files changed, 226 insertions(+), 12 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_dock_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_dock_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 6cc2c5c10c9e..20f1ee13f7dd 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -181,7 +181,9 @@ if(APPLE AND TARGET jansson::jansson)
+   target_sources(${MODULE_NAME} PRIVATE soleil_control.cpp soleil_control.hpp soleil_crop.cpp soleil_crop.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_CONTROL WITH_SOLEIL_CROP)
+   target_compile_definitions(sdl3-dialogs PRIVATE WITH_SOLEIL_CONTROL)
+-  target_link_libraries(${MODULE_NAME} PRIVATE jansson::jansson)
++  target_sources(${MODULE_NAME} PRIVATE soleil_dock_mac.mm soleil_dock_mac.hpp)
++  set_source_files_properties(soleil_dock_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_link_libraries(${MODULE_NAME} PRIVATE jansson::jansson "-framework AppKit")
+ endif()
+ 
+ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 21eceef30e90..9223afcc4a64 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -45,7 +45,7 @@
+ #include "soleil_rail.hpp"
+ #if defined(WITH_SOLEIL_CONTROL)
+ #include <jansson.h>
+-#include "soleil_control.hpp"
++#include "soleil_dock_mac.hpp"
+ #endif
+ 
+ #define TAG CLIENT_TAG("sdl.rail")
+@@ -624,6 +624,29 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	}
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	publishDockWindows();
++	const auto dockNow = SDL_GetTicks();
++	if (_dockManagement)
++	{
++		soleil::dock::setManaged(*_dockManagement);
++		_dockManagedUntil = *_dockManagement ? dockNow + 3000 : 0;
++		_dockManagement.reset();
++	}
++	if (_dockManagedUntil != 0 && dockNow >= _dockManagedUntil)
++	{
++		_dockManagedUntil = 0;
++		soleil::dock::setManaged(false);
++	}
++	if (_dockManagedUntil != 0 && dockNow >= _dockWatchdog)
++	{
++		if (sdl_push_update_after(static_cast<Uint32>(_dockManagedUntil - dockNow + 1)))
++			_dockWatchdog = _dockManagedUntil + 1;
++	}
++	if (_dockActivation.id)
++	{
++		const auto activation = std::exchange(_dockActivation, DockActivation{});
++		if (auto* window = getWindow(activation.id); window && window->visible() && window->activatable())
++			(void)soleil::dock::activate(window->window(), activation.pid, activation.deadlineNS);
++	}
+ #endif
+ 	/* Windows displaced by a same-id recreate (addWindow) also die here, on the main thread. */
+ 	_deadWindows.clear();
+@@ -1181,6 +1204,13 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 		closeDockWindow(id);
+ #endif
+ 	}
++#if defined(WITH_SOLEIL_CONTROL)
++	_dockActivation = {};
++	_dockManagement.reset();
++	_dockManagedUntil = 0;
++	_dockWatchdog = 0;
++	(void)SDL_RunOnMainThread([](void*) { soleil::dock::setManaged(false); }, nullptr, false);
++#endif
+ 	_rail = nullptr;
+ 	_enabled = false;
+ 	/* The next connection logs on again: hold its logon desktop back too. */
+@@ -1273,6 +1303,32 @@ UINT SdlRail::server_app_id_extended(RailClientContext* context, const RAIL_GET_
+ 	return CHANNEL_RC_OK;
+ }
+ 
++bool SdlRail::dockManaged(rdpContext* context, bool managed)
++{
++	auto* rail = get(context);
++	if (!rail)
++		return false;
++	std::unique_lock lock(rail->_windowsLock);
++	if (!rail->_rail)
++		return false;
++	rail->_dockManagement = managed;
++	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++}
++
++bool SdlRail::dockActivate(rdpContext* context, uint32_t id, int32_t pid, uint64_t deadlineNS)
++{
++	auto* rail = get(context);
++	if (!rail)
++		return false;
++	std::unique_lock lock(rail->_windowsLock);
++	const auto* window = rail->getWindow(id);
++	if (!rail->_rail || !window || !window->visible() || !window->activatable() ||
++	    (rail->_dockActivation.id && deadlineNS < rail->_dockActivation.deadlineNS))
++		return false;
++	rail->_dockActivation = { id, pid, deadlineNS };
++	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++}
++
+ void SdlRail::closeDockWindow(uint64_t id)
+ {
+ 	if (_dockWindows.erase(id))
+@@ -2263,6 +2319,10 @@ BOOL SdlRail::window_icon(rdpContext* context, const WINDOW_ORDER_INFO* orderInf
+ 	if (!appWindow)
+ 		return TRUE;
+ 	appWindow->setIcon(*icon);
++#if defined(WITH_SOLEIL_CONTROL)
++	if (orderInfo->fieldFlags & WINDOW_ORDER_FIELD_ICON_BIG)
++		appWindow->setDockIcon(*icon);
++#endif
+ 
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return TRUE;
+@@ -2292,6 +2352,10 @@ BOOL SdlRail::window_cached_icon(rdpContext* context, const WINDOW_ORDER_INFO* o
+ 		return TRUE;
+ 	}
+ 	appWindow->setIcon(*icon);
++#if defined(WITH_SOLEIL_CONTROL)
++	if (orderInfo->fieldFlags & WINDOW_ORDER_FIELD_ICON_BIG)
++		appWindow->setDockIcon(*icon);
++#endif
+ 
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return TRUE;
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 2e0087304c24..8f21e6f41798 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -24,6 +24,8 @@
+ #include <mutex>
+ #include <vector>
+ 
++#include <optional>
++
+ #include <SDL3/SDL.h>
+ 
+ #include <freerdp/client/rail.h>
+@@ -64,6 +66,12 @@ class SdlRail
+ 	[[nodiscard]] static bool execute(rdpContext* context, const char* program, const char* arguments,
+ 	                                  const char* workingDir);
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++	[[nodiscard]] static bool dockManaged(rdpContext* context, bool managed);
++	[[nodiscard]] static bool dockActivate(rdpContext* context, uint32_t id, int32_t pid,
++	                                       uint64_t deadlineNS);
++#endif
++
+ 	[[nodiscard]] bool enabled() const
+ 	{
+ 		return _enabled;
+@@ -203,6 +211,16 @@ class SdlRail
+ 	std::map<uint64_t, DockWindowEvent> _dockWindows;
+ 	Uint64 _dockLastPublish = 0;
+ 	bool _dockPublishPending = false;
++	std::optional<bool> _dockManagement;
++	Uint64 _dockManagedUntil = 0;
++	Uint64 _dockWatchdog = 0;
++	struct DockActivation
++	{
++		uint32_t id = 0;
++		int32_t pid = 0;
++		uint64_t deadlineNS = 0;
++	};
++	DockActivation _dockActivation;
+ 
+ #endif
+ 	static UINT server_app_id(RailClientContext* context,
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 031078fea74d..e58bafee018f 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -17,6 +17,7 @@
+  * limitations under the License.
+  */
+ #include <algorithm>
++#include <string_view>
+ #include <string>
+ #include <utility>
+ 
+@@ -700,13 +701,19 @@ void SdlRailWindow::setImageName(std::string imageName)
+ 	_imageName = std::move(imageName);
+ }
+ 
++void SdlRailWindow::setDockIcon(const SdlRailIcon& icon)
++{
++	std::unique_lock lock(_gfxLock);
++	_dockIcon = icon;
++}
++
+ std::string SdlRailWindow::dockIcon() const
+ {
+ 	std::unique_lock lock(_gfxLock);
+-	if (_icon.bgra.empty())
++	if (_dockIcon.bgra.empty())
+ 		return {};
+-	const int width = std::min<int>(_icon.w, 64);
+-	const int height = std::min<int>(_icon.h, 64);
++	const int width = std::min<int>(_dockIcon.w, 64);
++	const int height = std::min<int>(_dockIcon.h, 64);
+ 	std::string result;
+ 	result.reserve(static_cast<size_t>(width * height * 8));
+ 	constexpr char digits[] = "0123456789abcdef";
+@@ -714,11 +721,11 @@ std::string SdlRailWindow::dockIcon() const
+ 	{
+ 		for (int x = 0; x < width; ++x)
+ 		{
+-			const auto offset = static_cast<size_t>(y * _icon.h / height * _icon.w +
+-			                                        x * _icon.w / width) * 4;
++			const auto offset = static_cast<size_t>(y * _dockIcon.h / height * _dockIcon.w +
++			                                        x * _dockIcon.w / width) * 4;
+ 			for (size_t channel = 0; channel < 4; ++channel)
+ 			{
+-				const auto value = _icon.bgra[offset + channel];
++				const auto value = _dockIcon.bgra[offset + channel];
+ 				result += digits[value >> 4];
+ 				result += digits[value & 15];
+ 			}
+@@ -729,6 +736,26 @@ std::string SdlRailWindow::dockIcon() const
+ }
+ #endif
+ 
++static bool showRailWindow(SDL_Window* window)
++{
++#if defined(WITH_SOLEIL_CONTROL)
++	const char* manage = getenv("SOLEIL_RAIL_DOCK");
++	if (manage && std::string_view(manage) == "1")
++	{
++		const auto* hint = SDL_GetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
++		const std::string previous = hint ? hint : "";
++		(void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
++		const auto shown = SDL_ShowWindow(window);
++		if (previous.empty())
++			(void)SDL_ResetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
++		else
++			(void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, previous.c_str());
++		return shown;
++	}
++#endif
++	return SDL_ShowWindow(window);
++}
++
+ void SdlRailWindow::setAppId(const std::string& appId)
+ {
+ 	std::unique_lock lock(_gfxLock);
+@@ -1127,7 +1154,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
+ 				WLog_WARN(TAG, "detaching dialog id=0x%08" PRIx32 " failed: %s",
+ 				          static_cast<uint32_t>(_id), SDL_GetError());
+ 		}
+-		SDL_ShowWindow(_win->window());
++		(void)showRailWindow(_win->window());
+ 	}
+ 	return true;
+ }
+@@ -1358,7 +1385,7 @@ bool SdlRailWindow::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	{
+ 		_mapped = true;
+ 		WLog_DBG(TAG, "map id=0x%08" PRIx32 " %s", static_cast<uint32_t>(_id), role());
+-		SDL_ShowWindow(_win->window());
++		(void)showRailWindow(_win->window());
+ 		/* Reassert target position after show to override stale events. */
+ 		if (_isPopup && parent)
+ 		{
+@@ -1367,7 +1394,13 @@ bool SdlRailWindow::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 			placePopup(vis, parentRect);
+ 		}
+ 		if (((!_isPopup && !_layered) || _fullscreen) && ((_exStyle & WS_EX_NOACTIVATE) == 0))
+-			_win->raise(); /* Bring app and fullscreen windows to front. */
++		{
++#if defined(WITH_SOLEIL_CONTROL)
++			const char* manage = getenv("SOLEIL_RAIL_DOCK");
++			if (!manage || std::string_view(manage) != "1")
++#endif
++				_win->raise(); /* Bring app and fullscreen windows to front. */
++		}
+ 	}
+ 	return ok;
+ }
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 9f201f45e3b4..6dc65ccaa97e 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -153,6 +153,7 @@ class SdlRailWindow
+ 	[[nodiscard]] std::string title() const;
+ 	void setImageName(std::string imageName);
+ 	[[nodiscard]] const std::string& imageName() const { return _imageName; }
++	void setDockIcon(const SdlRailIcon& icon);
+ 	[[nodiscard]] std::string dockIcon() const;
+ #endif
+ 	/* Application ID reported by the server (RAIL Get AppID); used as the window's app_id. */
+@@ -310,6 +311,7 @@ class SdlRailWindow
+ 	std::string _title = "RdpRailWindow";
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	std::string _imageName; /* guarded by SdlRail's windows lock */
++	SdlRailIcon _dockIcon;
+ #endif
+ 	SdlRailIcon _icon;
+ 	bool _iconDirty = false;
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 09bbeb7fad45..8e8b6289b54e 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -316,7 +316,8 @@ namespace soleil
+ 		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
+ 		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
+ 		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec" &&
+-		    name != "drive-add" && name != "drive-remove" && name != "crop-windows")
++		    name != "drive-add" && name != "drive-remove" && name != "crop-windows" &&
++		    name != "rail-activate-app" && name != "rail-activate-window" && name != "rail-dock-managed")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -366,6 +367,28 @@ namespace soleil
+ 		}
+ 		else if (name == "rail-exec")
+ 			error = executeRemoteApp(context, body.get());
++		else if (name == "rail-dock-managed")
++		{
++			const auto* managed = json_object_get(body.get(), "on");
++			if (!json_is_boolean(managed))
++				error = "invalid-argument";
++			else if (!SdlRail::dockManaged(context, json_is_true(managed)))
++				error = "operation-failed";
++		}
++		else if (name == "rail-activate-app" || name == "rail-activate-window")
++		{
++			const auto window = json_integer_value(json_object_get(body.get(), "window"));
++			const auto pid = json_integer_value(json_object_get(body.get(), "pid"));
++			const auto deadline = json_integer_value(json_object_get(body.get(), "deadlineNS"));
++			const auto* group = json_object_get(body.get(), "group");
++			const auto groupLength = json_string_length(group);
++			if (window <= 0 || window > UINT32_MAX || pid <= 0 || pid > INT32_MAX || deadline <= 0 ||
++			    (name == "rail-activate-app" && (groupLength == 0 || groupLength > 1030)))
++				error = "invalid-argument";
++			else if (!SdlRail::dockActivate(context, static_cast<uint32_t>(window),
++			                                static_cast<int32_t>(pid), static_cast<uint64_t>(deadline)))
++				error = "operation-failed";
++		}
+ 		else if (name == "crop-windows")
+ 			error = soleil::crop::set(body.get());
+ 		else if (name == "drive-add")
+diff --git a/client/SDL/SDL3/soleil_dock_mac.hpp b/client/SDL/SDL3/soleil_dock_mac.hpp
+new file mode 100644
+index 000000000000..4809c16d9ad8
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_dock_mac.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include <cstdint>
++
++struct SDL_Window;
++
++namespace soleil::dock
++{
++void setManaged(bool managed);
++bool isManaged();
++bool activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS);
++}
+diff --git a/client/SDL/SDL3/soleil_dock_mac.mm b/client/SDL/SDL3/soleil_dock_mac.mm
+new file mode 100644
+index 000000000000..bccdc3542106
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_dock_mac.mm
+@@ -0,0 +1,60 @@
++#import <AppKit/AppKit.h>
++#include <SDL3/SDL.h>
++#include <time.h>
++
++#include "soleil_dock_mac.hpp"
++
++namespace soleil::dock
++{
++	bool isManaged()
++	{
++		return NSApp.activationPolicy == NSApplicationActivationPolicyAccessory;
++	}
++
++	static id quitMonitor;
++
++	void setManaged(bool managed)
++	{
++		if (isManaged() == managed)
++			return;
++		if (![NSApp setActivationPolicy:managed ? NSApplicationActivationPolicyAccessory
++		                                        : NSApplicationActivationPolicyRegular])
++			return;
++		if (managed)
++		{
++			quitMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
++				handler:^NSEvent*(NSEvent* event) {
++					const auto mask = event.modifierFlags &
++					    (NSEventModifierFlagCommand | NSEventModifierFlagControl |
++					     NSEventModifierFlagOption | NSEventModifierFlagShift);
++					if (mask == NSEventModifierFlagCommand &&
++					    [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"q"])
++					{
++						SDL_Event quit{};
++						quit.type = SDL_EVENT_QUIT;
++						if (SDL_PushEvent(&quit))
++							return nil;
++					}
++					return event;
++				}];
++		}
++		else if (quitMonitor)
++		{
++			[NSEvent removeMonitor:quitMonitor];
++			quitMonitor = nil;
++		}
++	}
++
++	bool activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS)
++	{
++		if (!window || !isManaged() || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > deadlineNS ||
++		    NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != requestingPID)
++			return false;
++		/* SDL_RaiseWindow invokes the Cocoa focus path used by local clicks. RAIL activation
++		 * follows the ordinary SDL focus event, including AA and text input handling. */
++		[NSApp activate];
++		if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
++			SDL_RestoreWindow(window);
++		return SDL_RaiseWindow(window);
++	}
++}

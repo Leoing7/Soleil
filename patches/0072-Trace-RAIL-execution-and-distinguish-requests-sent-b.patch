@@ -1,0 +1,338 @@
+From 26def376254a8ac3e5e000ff78e7d65f89be0857 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:12:09 +0800
+Subject: [PATCH 072/100] Trace RAIL execution and distinguish requests sent
+ before startup
+
+---
+ client/SDL/SDL3/CMakeLists.txt                |  2 +
+ client/SDL/SDL3/sdl_rail.cpp                  | 63 ++++++++++--
+ client/SDL/SDL3/sdl_rail.hpp                  |  7 +-
+ client/SDL/SDL3/sdl_rail_exec_trace.hpp       | 99 +++++++++++++++++++
+ client/SDL/SDL3/soleil_control.cpp            |  5 +-
+ .../SDL/SDL3/test/TestSoleilRailExecTrace.cpp | 31 ++++++
+ 6 files changed, 197 insertions(+), 10 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_exec_trace.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilRailExecTrace.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index e3029fb9f63b..aa4ad21cba78 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -239,6 +239,8 @@ add_subdirectory(man)
+ if(BUILD_TESTING)
+   add_executable(TestSoleilRailPresent test/TestSoleilRailPresent.cpp)
+   add_test(NAME TestSoleilRailPresent COMMAND TestSoleilRailPresent)
++  add_executable(TestSoleilRailExecTrace test/TestSoleilRailExecTrace.cpp)
++  add_test(NAME TestSoleilRailExecTrace COMMAND TestSoleilRailExecTrace)
+   add_executable(TestSoleilSdlWindowUpload test/TestSoleilSdlWindowUpload.cpp sdl_window.cpp sdl_utils.cpp)
+   target_link_libraries(TestSoleilSdlWindowUpload PRIVATE SDL3::SDL3 freerdp winpr)
+   add_test(NAME TestSoleilSdlWindowUpload COMMAND TestSoleilSdlWindowUpload)
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 66d2279115a9..e47c7eca80fc 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -1373,18 +1373,40 @@ UINT SdlRail::MapWindowForSurface(RdpgfxClientContext* context, UINT16 surfaceId
+ 	return rail.updateWindowFromSurface(surface, -1);
+ }
+ 
+-bool SdlRail::execute(rdpContext* context, const char* program, const char* arguments,
++UINT SdlRail::execute(rdpContext* context, const char* program, const char* arguments,
+                       const char* workingDir)
+ {
+ 	auto* self = SdlRail::get(context);
+-	if (!self || !self->_rail || !self->_rail->ClientExecute || !self->_enabled ||
+-	    !self->_launchConfirmed || !program || !*program)
+-		return false;
++	if (!self || !program || !*program)
++		return ERROR_INVALID_PARAMETER;
++	if (!self->_rail || !self->_rail->ClientExecute || !self->_enabled ||
++	    !self->_launchConfirmed)
++	{
++		const auto name = soleil::railExecLogName(program);
++		WLog_INFO(TAG, "RAIL exec submit program=%s result=%" PRIu32 " ms=0",
++		          name.empty() ? "-" : name.c_str(), static_cast<UINT32>(ERROR_NOT_READY));
++		return ERROR_NOT_READY;
++	}
+ 	RAIL_EXEC_ORDER exec = {};
+ 	exec.RemoteApplicationProgram = program;
+ 	exec.RemoteApplicationArguments = (arguments && *arguments) ? arguments : nullptr;
+ 	exec.RemoteApplicationWorkingDir = (workingDir && *workingDir) ? workingDir : nullptr;
+-	return self->_rail->ClientExecute(self->_rail, &exec) == CHANNEL_RC_OK;
++	return self->sendExecute(exec);
++}
++
++UINT SdlRail::sendExecute(const RAIL_EXEC_ORDER& exec)
++{
++	const auto now = SDL_GetTicks();
++	const auto name = soleil::railExecLogName(exec.RemoteApplicationProgram ? exec.RemoteApplicationProgram : "");
++	const auto ticket = _execTrace.begin(name, now);
++	const UINT result = (_rail && _rail->ClientExecute) ? _rail->ClientExecute(_rail, &exec)
++	                                                   : ERROR_INVALID_STATE;
++	if (result != CHANNEL_RC_OK)
++		_execTrace.discard(ticket);
++	WLog_INFO(TAG, "RAIL exec submit program=%s result=%" PRIu32 " ms=%" PRIu64,
++	          name.empty() ? "-" : name.c_str(), result, SDL_GetTicks() - now);
++	/* A failed channel send is not the preflight not-ready response. */
++	return result == ERROR_NOT_READY ? ERROR_WRITE_FAULT : result;
+ }
+ 
+ /* How long a reconnect waits for the app ids of the windows it brought back. */
+@@ -1411,8 +1433,20 @@ bool SdlRail::startProgram()
+ 	if (reconnected)
+ 		_rail->ClientExecute = [](RailClientContext*, const RAIL_EXEC_ORDER*) -> UINT
+ 		{ return CHANNEL_RC_OK; };
++	const auto started = SDL_GetTicks();
++	const auto* program = freerdp_settings_get_string(_context->context()->settings,
++	                                                 FreeRDP_RemoteApplicationProgram);
++	const auto name = soleil::railExecLogName(program ? program : "");
++	const auto ticket = reconnected ? 0 : _execTrace.begin(name, started);
+ 	const UINT rc = client_rail_server_start_cmd(_rail);
+ 	_rail->ClientExecute = execute;
++	if (!reconnected)
++	{
++		if (rc != CHANNEL_RC_OK)
++			_execTrace.discard(ticket);
++		WLog_INFO(TAG, "RAIL exec submit program=%s result=%" PRIu32 " ms=%" PRIu64,
++		          name.empty() ? "-" : name.c_str(), rc, SDL_GetTicks() - started);
++	}
+ 	{
+ 		/* Its system parameters carry the whole desktop as the work area: send ours again. */
+ 		std::unique_lock lock(_windowsLock);
+@@ -1488,8 +1522,7 @@ bool SdlRail::executeStartProgram()
+ 	    freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationProgram);
+ 	exec.RemoteApplicationWorkingDir =
+ 	    freerdp_settings_get_string(settings, FreeRDP_ShellWorkingDirectory);
+-	WLog_DBG(TAG, "opening '%s'", exec.RemoteApplicationProgram ? exec.RemoteApplicationProgram : "");
+-	if (_rail && _rail->ClientExecute && (_rail->ClientExecute(_rail, &exec) == CHANNEL_RC_OK))
++	if (sendExecute(exec) == CHANNEL_RC_OK)
+ 	{
+ #if defined(WITH_SOLEIL_CONTROL)
+ 		soleil::emit("\"type\":\"rail-launch-sent\"");
+@@ -1624,6 +1657,7 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	_refreshSent = false;
+ 	_appStarted = false;
+ 	_launchConfirmed = false;
++	_execTrace.clear();
+ 	_startPending = false;
+ 	_windowSurface.clear();
+ 	_legacyButtons = {};
+@@ -1888,6 +1922,21 @@ UINT SdlRail::server_execute_result(RailClientContext* context,
+ 	if (!rail)
+ 		return CHANNEL_RC_OK; /* late order after disconnect */
+ 
++	const auto& exe = execResult->exeOrFile;
++	std::string name;
++	if (exe.string && exe.length > 0 && exe.length % sizeof(WCHAR) == 0)
++	{
++		if (char* path = ConvertWCharNToUtf8Alloc(reinterpret_cast<const WCHAR*>(exe.string),
++		                                        exe.length / sizeof(WCHAR), nullptr))
++		{
++			name = soleil::railExecLogName(path);
++			free(path);
++		}
++	}
++	const auto elapsed = rail->_execTrace.finish(name, SDL_GetTicks());
++	WLog_INFO(TAG, "RAIL exec result program=%s result=%" PRIu16 " raw=%" PRIu32 " ms=%" PRId64,
++	          name.empty() ? "-" : name.c_str(), execResult->execResult, execResult->rawResult,
++	          elapsed ? static_cast<int64_t>(*elapsed) : int64_t{ -1 });
+ 	if (execResult->execResult != RAIL_EXEC_S_OK)
+ 	{
+ 		WLog_ERR(TAG, "RAIL exec error: execResult=0x%04" PRIx16 " rawResult=0x%08" PRIx32,
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 660c90d485ef..5dedfebe38eb 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -35,6 +35,7 @@
+ #include <freerdp/update.h>
+ 
+ #include "sdl_rail_window.hpp"
++#include "sdl_rail_exec_trace.hpp"
+ #if defined(WITH_SOLEIL_RAIL_TRAY)
+ #include "soleil_tray_mac.hpp"
+ #endif
+@@ -63,8 +64,8 @@ class SdlRail
+ 	bool uninit(RailClientContext* rail);
+ 
+ 	/* Soleil: opens another program in the context's RemoteApp session (Client Execute PDU).
+-	 * False when the session is not in RemoteApp mode or the request could not be sent. */
+-	[[nodiscard]] static bool execute(rdpContext* context, const char* program, const char* arguments,
++	 * ERROR_NOT_READY means no order was sent and it is safe to retry after startup. */
++	[[nodiscard]] static UINT execute(rdpContext* context, const char* program, const char* arguments,
+ 	                                  const char* workingDir);
+ 
+ #if defined(WITH_SOLEIL_CONTROL)
+@@ -203,6 +204,7 @@ class SdlRail
+ 	[[nodiscard]] bool takePendingStart(bool timedOut);
+ 	/* The exec client_rail_server_start_cmd would send. */
+ 	[[nodiscard]] bool executeStartProgram();
++	[[nodiscard]] UINT sendExecute(const RAIL_EXEC_ORDER& exec);
+ 	/* Report a maximized window's WM-given geometry as the work area. Caller holds _windowsLock. */
+ 	void reportMaximizedWorkArea(SdlRailWindow* appWindow);
+ 	/* Clamp an outer origin so its server rect stays on the desktop. */
+@@ -328,6 +330,7 @@ class SdlRail
+ 	std::atomic<bool> _appStarted = false;
+ 	/* The first program opened: later exec errors (rail-exec) no longer end the session. */
+ 	std::atomic<bool> _launchConfirmed = false;
++	soleil::RailExecTrace _execTrace;
+ 	/* The desktop window may show: RAIL started, a logon prompt, or the hold ran out. */
+ 	std::atomic<bool> _desktopReleased = false;
+ 	std::atomic<uint64_t> _desktopHoldUntil = 0; /* end of the logon desktop hold (ticks) */
+diff --git a/client/SDL/SDL3/sdl_rail_exec_trace.hpp b/client/SDL/SDL3/sdl_rail_exec_trace.hpp
+new file mode 100644
+index 000000000000..13f2829afa40
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_exec_trace.hpp
+@@ -0,0 +1,99 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace soleil
++{
++	/* Keep the log single-line and use only the program field, never args or workdir. */
++	inline std::string railExecLogName(std::string_view program)
++	{
++		const auto left = program.find_first_not_of(" ");
++		if (left == std::string_view::npos)
++			return {};
++		program = program.substr(left, program.find_last_not_of(" ") - left + 1);
++		if (program.size() > 1 && program.front() == '"' && program.back() == '"')
++			program = program.substr(1, program.size() - 2);
++		if (program.substr(0, 2) == "||")
++			program.remove_prefix(2);
++		const auto sep = program.find_last_of("\\/");
++		if (sep != std::string_view::npos)
++			program.remove_prefix(sep + 1);
++		if (program.empty() || program.size() > 512 ||
++		    std::any_of(program.begin(), program.end(), [](unsigned char c) {
++			    return c < 0x20 || c == 0x7f || c == '"' || c == ':' || c == '|';
++		    }))
++			return {};
++
++		std::string name(program);
++		for (char& c : name)
++		{
++			if (c >= 'A' && c <= 'Z')
++				c += 'a' - 'A';
++		}
++		/* An unquoted command line in the program field is not a filename. */
++		if (name.find(' ') != std::string::npos &&
++		    (name.size() < 4 || name.compare(name.size() - 4, 4, ".exe") != 0))
++			return {};
++		return name;
++	}
++
++	class RailExecTrace
++	{
++	  public:
++		uint64_t begin(const std::string& name, uint64_t now)
++		{
++			std::lock_guard lock(_lock);
++			if (_pending.size() >= 64)
++				_pending.pop_front();
++			_pending.push_back({ ++_sequence, name, now });
++			return _sequence;
++		}
++
++		void discard(uint64_t id)
++		{
++			std::lock_guard lock(_lock);
++			const auto it = std::find_if(_pending.begin(), _pending.end(),
++			                             [id](const Entry& entry) { return entry.id == id; });
++			if (it != _pending.end())
++				_pending.erase(it);
++		}
++
++		std::optional<uint64_t> finish(const std::string& name, uint64_t now)
++		{
++			std::lock_guard lock(_lock);
++			const auto it = name.empty() && _pending.size() == 1
++			                    ? _pending.begin()
++			                    : std::find_if(_pending.begin(), _pending.end(), [&name](const Entry& entry) {
++				                      return !name.empty() && entry.name == name;
++			                      });
++			if (it == _pending.end())
++				return std::nullopt;
++			const auto elapsed = now - it->started;
++			_pending.erase(it);
++			return elapsed;
++		}
++
++		void clear()
++		{
++			std::lock_guard lock(_lock);
++			_pending.clear();
++		}
++
++	  private:
++		struct Entry
++		{
++			uint64_t id;
++			std::string name;
++			uint64_t started;
++		};
++		std::mutex _lock;
++		std::deque<Entry> _pending;
++		uint64_t _sequence = 0;
++	};
++}
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index e039ef00abe6..3c9319a1a95f 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -119,7 +119,10 @@ namespace
+ 			return "invalid-argument";
+ 		if (!freerdp_settings_get_bool(context->settings, FreeRDP_RemoteApplicationMode))
+ 			return "unsupported";
+-		return SdlRail::execute(context, program, arguments, workingDir) ? nullptr : "operation-failed";
++		const auto result = SdlRail::execute(context, program, arguments, workingDir);
++		if (result == ERROR_NOT_READY)
++			return "remoteapp-not-ready";
++		return result == CHANNEL_RC_OK ? nullptr : "operation-failed";
+ 	}
+ 
+ 	bool sendKey(rdpInput* input, UINT32 scan, bool down)
+diff --git a/client/SDL/SDL3/test/TestSoleilRailExecTrace.cpp b/client/SDL/SDL3/test/TestSoleilRailExecTrace.cpp
+new file mode 100644
+index 000000000000..7fb2f88e5580
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilRailExecTrace.cpp
+@@ -0,0 +1,31 @@
++#include "../sdl_rail_exec_trace.hpp"
++
++#include <cstdio>
++
++int main()
++{
++	using soleil::railExecLogName;
++	if (railExecLogName(R"("C:\Private Folder\System Tools\MSInfo32.EXE")") != "msinfo32.exe" ||
++	    railExecLogName("||PublishedApp") != "publishedapp" ||
++	    !railExecLogName("unsafe\nfield.exe").empty() ||
++	    !railExecLogName(R"(C:\Private Folder\Windows.exe --not-a-filename)").empty())
++	{
++		std::fputs("RAIL logs must only contain a sanitized program name\n", stderr);
++		return 1;
++	}
++
++	soleil::RailExecTrace pending;
++	const auto first = pending.begin("charmap.exe", 200);
++	pending.begin("charmap.exe", 230);
++	pending.begin("msinfo32.exe", 250);
++	pending.discard(first);
++	if (pending.finish("", 260) || pending.finish("msinfo32.exe", 270) != 20 ||
++	    pending.finish("", 300) != 70 || pending.finish("charmap.exe", 310))
++	{
++		std::fputs("RAIL results must match pending sends without consuming rejected sends\n", stderr);
++		return 1;
++	}
++	pending.begin("charmap.exe", 320);
++	pending.clear();
++	return pending.finish("charmap.exe", 330).has_value() ? 1 : 0;
++}

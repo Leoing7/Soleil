@@ -1,0 +1,73 @@
+From 5e03e2f753a8d600e4a3f4c1ca4a0860a12acd73 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:33:14 +0800
+Subject: [PATCH 062/100] Keep RAIL pointer and display diagnostics in their
+ own log categories
+
+---
+ client/SDL/SDL3/sdl_context.cpp | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 9a662c3e9156..8bea32eb3524 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -56,6 +56,12 @@
+ #define DESKTOP_STARTUP_TAG CLIENT_TAG("sdl.desktop-startup")
+ #define DISPLAY_TAG CLIENT_TAG("sdl.display")
+ 
++static wLog* railPointerLog()
++{
++	static wLog* const log = WLog_Get(CLIENT_TAG("sdl.rail.pointer"));
++	return log;
++}
++
+ static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
+ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
+ 
+@@ -1978,7 +1984,8 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
+ 		/* A display can disappear before its event is handled. RemoteApp uses one
+ 		 * desktop backing window and needs neither a remap nor a display lookup. */
+ 		++_ignoredRemoteAppDisplayEvents;
+-		if (WLog_IsLevelActive(WLog_Get(DISPLAY_TAG), WLOG_DEBUG))
++		static wLog* const log = WLog_Get(DISPLAY_TAG);
++		if (WLog_IsLevelActive(log, WLOG_DEBUG))
+ 		{
+ 			const auto visibleFullscreen =
+ 			    std::count_if(_windows.begin(), _windows.end(), [](const auto& entry)
+@@ -1987,7 +1994,7 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
+ 				    const auto flags = SDL_GetWindowFlags(entry.second.window());
+ 				    return (flags & SDL_WINDOW_FULLSCREEN) && !(flags & offscreen);
+ 			    });
+-			WLog_DBG(DISPLAY_TAG,
++			WLog_Print(log, WLOG_DEBUG,
+ 			         "RemoteApp display ignored event=%s display=%" PRIu32 " count=%" PRIu64
+ 			         " desktopWindows=%" PRIuz " visibleFullscreen=%" PRIuz " connected=%d",
+ 			         sdl::utils::toString(ev.type).c_str(), ev.displayID, _ignoredRemoteAppDisplayEvents,
+@@ -2114,7 +2121,7 @@ void railLogLeftRelease(const RailCocoaButtonRelease& release, RailCocoaReleaseP
+ 	const auto sdl =
+ 	    release.sdlUp ? SDL_FPoint{ release.sdlUp->x, release.sdlUp->y } : SDL_FPoint{ -1, -1 };
+ 	const auto sent = final.value_or(SDL_Point{ -1, -1 });
+-	WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
++	WLog_Print(railPointerLog(), WLOG_DEBUG,
+ 	         "RAIL left-up path=%s deltaMs=%" PRId64 " sdlWindowId=%" PRIu32
+ 	         " downX=%.2f downY=%.2f sdlX=%.2f sdlY=%.2f nativeX=%.2f nativeY=%.2f"
+ 	         " finalX=%d finalY=%d",
+@@ -2243,7 +2250,7 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 			{
+ 				const bool staleMotion = sameLocalPoint && (fresh.x != _lastMotion.server.x ||
+ 				                                            fresh.y != _lastMotion.server.y);
+-				WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
++				WLog_Print(railPointerLog(), WLOG_DEBUG,
+ 				         "RAIL button sdl=%" PRIu32 " button=%u %s local=%.2f,%.2f"
+ 				         " fresh=%.2f,%.2f final=%.2f,%.2f staleMotion=%d"
+ 				         " native=%d sdlLocal=%.2f,%.2f",
+@@ -2268,7 +2275,7 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 				path = RailCocoaReleasePath::LostWindow;
+ 			copy.button.x = input.pressOnServer->x;
+ 			copy.button.y = input.pressOnServer->y;
+-			WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
++			WLog_Print(railPointerLog(), WLOG_DEBUG,
+ 			         "RAIL button fallback sdl=%" PRIu32 " button=%u final=%.2f,%.2f", ev.windowID,
+ 			         static_cast<unsigned>(ev.button), static_cast<double>(copy.button.x),
+ 			         static_cast<double>(copy.button.y));

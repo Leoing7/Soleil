@@ -1,0 +1,659 @@
+From 27e5db4ba2295b4a4cdf7a08f4fcdff458a0c921 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:21:19 +0800
+Subject: [PATCH 044/100] SDL3: commit the final Cocoa RemoteApp border resize
+
+(cherry picked from commit 6a985bb722e0077183bd799102449379bd56bc3c)
+---
+ client/SDL/SDL3/CMakeLists.txt                |   2 +
+ client/SDL/SDL3/sdl_context.cpp               |   3 +
+ client/SDL/SDL3/sdl_rail.cpp                  | 116 ++++++++++++++++--
+ client/SDL/SDL3/sdl_rail.hpp                  |   6 +-
+ client/SDL/SDL3/sdl_rail_platform.cpp         |  14 +++
+ client/SDL/SDL3/sdl_rail_platform.hpp         |   9 ++
+ .../SDL/SDL3/sdl_rail_platform_geometry.hpp   |  19 +++
+ client/SDL/SDL3/sdl_rail_platform_mac.mm      | 101 +++++++++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp           |  51 +++++++-
+ client/SDL/SDL3/sdl_rail_window.hpp           |   5 +-
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  |  14 +++
+ 11 files changed, 328 insertions(+), 12 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_platform_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 2b1102a7cdd2..52d8051f7faf 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -202,6 +202,8 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_sources(${MODULE_NAME} PRIVATE soleil_tray_mac.mm soleil_tray_mac.hpp soleil_tray.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_RAIL_TRAY)
+   set_source_files_properties(soleil_tray_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_sources(${MODULE_NAME} PRIVATE sdl_rail_platform_mac.mm)
++  set_source_files_properties(sdl_rail_platform_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework ApplicationServices")
+ endif()
+ 
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 4c72f30955f2..0f581bfdede1 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1663,6 +1663,9 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 					if (!_rail.dragActive(ev.windowID))
+ 						_rail.syncGeometry(ev.windowID);
+ 					return true;
++				case SDL_EVENT_WINDOW_RESIZED:
++					_rail.handleCocoaNativeResize(ev.windowID);
++					return true;
+ 				case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+ 					/* No server frame during the drag: repaint synchronously each configure step;
+ 					 * also report the new size to catch a compositor snap/tile. */
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 48eb9564b192..0b2b579ef696 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -65,6 +65,7 @@
+ }
+ 
+ static constexpr Uint32 kTrackedDragTickMs = 16;
++static constexpr Uint32 kCocoaResizeCheckMs = 32;
+ static constexpr Uint64 kTrackedFrameCorrectionMs = 1000;
+ 
+ /* Non-zero edge means margins exist; all-zero means "no band". */
+@@ -362,6 +363,8 @@ void SdlRail::handleFocus(SDL_WindowID id, bool gained)
+ {
+ 	std::unique_lock lock(_windowsLock);
+ 	auto appWindow = getWindowBySdlId(id);
++	if (!gained && clientTrackedDrag() && appWindow)
++		(void)syncCocoaNativeResize(*appWindow);
+ 	if (!appWindow || !appWindow->activatable() || !appWindow->window())
+ 		return;
+ 
+@@ -629,6 +632,13 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 		}
+ 		if (_localMove.id != 0)
+ 			updateTrackedMove(false);
++		if (_nativeResizeId != 0 && SDL_GetTicks() >= _cocoaResizeCheckAt)
++		{
++			if (auto* window = getWindowBySdlId(_nativeResizeId))
++				(void)syncCocoaNativeResize(*window);
++			else
++				_nativeResizeId = 0;
++		}
+ 	}
+ 
+ 	/* Report workarea once (avoids maximizing under local panels). */
+@@ -1293,6 +1303,8 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	/* Reset session and move state on reconnect. */
+ 	_localMove = {};
+ 	_moveLoop = {};
++	_nativeResizeId = 0;
++	_cocoaResizeCheckAt = 0;
+ 	_trackedPress = {};
+ 	_trackedFrameCorrection.reset();
+ 	_swallowTrackedLeftUp = false;
+@@ -1680,7 +1692,8 @@ bool SdlRail::dragActive(SDL_WindowID id)
+ 	{
+ 		std::unique_lock lock(_windowsLock);
+ 		const auto* appWindow = getWindow(_localMove.id);
+-		return !_localMove.serverEnded && appWindow && appWindow->sdlId() == id;
++		return (_nativeResizeId != 0 && _nativeResizeId == id) ||
++		       (!_localMove.serverEnded && appWindow && appWindow->sdlId() == id);
+ 	}
+ 	return !compositorDrag() && suppressServerMotion(id);
+ }
+@@ -1688,10 +1701,11 @@ bool SdlRail::dragActive(SDL_WindowID id)
+ bool SdlRail::suppressServerMotion(SDL_WindowID id)
+ {
+ 	std::unique_lock lock(_windowsLock);
++	if (clientTrackedDrag())
++		return (_nativeResizeId != 0 && _nativeResizeId == id) ||
++		       (_localMove.id != 0 && !_localMove.serverEnded);
+ 	if (_localMove.id == 0)
+ 		return false;
+-	if (clientTrackedDrag())
+-		return !_localMove.serverEnded;
+ 	auto* appWindow = getWindowBySdlId(id);
+ 	/* Suppress motion events during active local move. */
+ 	return appWindow && appWindow->localMoveActive();
+@@ -1769,8 +1783,9 @@ SDL_Window* SdlRail::beginLocalMove(uint32_t windowId, uint16_t moveType)
+ 		/* Cocoa reports NSEvent's global pointer and live pressed buttons in SDL points. */
+ 		const bool held = (SDL_GetGlobalMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
+ 		if (!held || _trackedPress.window != appWindow->sdlId() || _moveLoop.id != windowId ||
+-		    _localMove.id != 0 || appWindow->isDeleted() || appWindow->railMinimized() ||
+-		    appWindow->effectivelyMaximized() || appWindow->loopEndPending())
++		    _localMove.id != 0 || _nativeResizeId != 0 || appWindow->isDeleted() ||
++		    appWindow->railMinimized() || appWindow->effectivelyMaximized() ||
++		    appWindow->loopEndPending())
+ 		{
+ 			WLog_DBG(TAG,
+ 			         "Cocoa local move skipped id=0x%08" PRIx32 " type=%" PRIu16
+@@ -1896,7 +1911,8 @@ void SdlRail::sendClientWindowMove(SdlRailWindow* appWindow, const SDL_Rect& ser
+ }
+ 
+ /* Report final geometry and adopt locally. */
+-void SdlRail::reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int h)
++void SdlRail::reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int h,
++                             bool cocoaNativeResize)
+ {
+ 	/* Local geometry -> server rect: strip the client-side band insets. */
+ 	const SDL_Rect rect = appWindow->serverRect({ x, y, w, h });
+@@ -1912,7 +1928,7 @@ void SdlRail::reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int
+ 	if (maximized)
+ 		appWindow->setLocalMoveActive(false); /* geometry is WM/server-owned while maximized */
+ 	else
+-		appWindow->adoptLocalGeometry(rect);
++		appWindow->adoptLocalGeometry(rect, cocoaNativeResize);
+ 	/* Repaint now: the last presented frame may still be the resize placeholder. */
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+@@ -1980,6 +1996,8 @@ void SdlRail::syncGeometry(SDL_WindowID id)
+ 	auto* w = getWindowBySdlId(id);
+ 	if (!w || !w->window() || w->isDeleted() || w->isPopup())
+ 		return;
++	if (clientTrackedDrag() && syncCocoaNativeResize(*w))
++		return;
+ 
+ 	/* Geometry is server/WM-owned when maximized or minimized. */
+ 	if (w->effectivelyMaximized())
+@@ -2049,6 +2067,85 @@ void SdlRail::syncGeometry(SDL_WindowID id)
+ 	reportAndAdopt(w, server.x, server.y, server.w, server.h);
+ }
+ 
++void SdlRail::handleCocoaNativeResize(SDL_WindowID id)
++{
++	if (!clientTrackedDrag())
++		return;
++	std::unique_lock lock(_windowsLock);
++	if (auto* window = getWindowBySdlId(id))
++		(void)syncCocoaNativeResize(*window);
++}
++
++bool SdlRail::syncCocoaNativeResize(SdlRailWindow& window)
++{
++	const SDL_WindowID id = window.sdlId();
++	if (!id || window.isPopup() || window.isDeleted())
++	{
++		if (_nativeResizeId == id)
++			_nativeResizeId = 0;
++		return false;
++	}
++	const bool active = _nativeResizeId == id;
++	if (_nativeResizeId != 0 && !active)
++		return false;
++	const RailCocoaResize phase = railPlatformCocoaResize(window.window());
++	if (phase == RailCocoaResize::None && !active)
++		return false;
++	if (_localMove.id != 0 || _moveLoop.id == window.id() || window.geometryFrozen() ||
++	    window.effectivelyMaximized() || window.stateTransitionPending() ||
++	    window.awaitingRestoreRect())
++	{
++		if (active)
++		{
++			_nativeResizeId = 0;
++			window.setLocalMoveActive(false);
++		}
++		return false;
++	}
++
++	const SDL_Rect previous = window.outerRect();
++	const SDL_Rect initial = railToServer(railToLocal(previous));
++	if (phase != RailCocoaResize::Live)
++		(void)SDL_SyncWindow(window.window());
++	const SDL_Rect actual = railWindowGeometry(window.window());
++	const SDL_Rect target = railCocoaNativeResizeRect(previous, initial, actual);
++	if (phase == RailCocoaResize::Live)
++	{
++		if (!active)
++		{
++			_nativeResizeId = id;
++			_cocoaResizeCheckAt = 0;
++			window.setLocalMoveActive(true);
++			WLog_DBG(TAG, "Cocoa native resize start id=0x%08" PRIx64 " rect=%d,%d %dx%d",
++			         window.id(), previous.x, previous.y, previous.w, previous.h);
++		}
++		window.setResizeAnchor(target.x != previous.x, target.y != previous.y);
++		const auto now = SDL_GetTicks();
++		if (now >= _cocoaResizeCheckAt)
++		{
++			_cocoaResizeCheckAt = now + kCocoaResizeCheckMs;
++			(void)sdl_push_update_after(kCocoaResizeCheckMs);
++		}
++		return true;
++	}
++
++	_nativeResizeId = 0;
++	window.clearGeomApplyPending();
++	if (actual.w <= 0 || actual.h <= 0 || SDL_RectsEqual(&target, &previous))
++	{
++		window.setLocalMoveActive(false);
++		return true;
++	}
++	/* The native loop may have blocked SDL events until its end. The current SDL rect,
++	 * rather than the size carried in a queued event, is the final result. */
++	window.setLocalMoveActive(true);
++	window.setResizeAnchor(target.x != previous.x, target.y != previous.y);
++	WLog_DBG(TAG, "Cocoa native resize final id=0x%08" PRIx64 " rect=%d,%d %dx%d", window.id(),
++	         target.x, target.y, target.w, target.h);
++	reportAndAdopt(&window, target.x, target.y, target.w, target.h, true);
++	return true;
++}
++
+ /* A release outside our windows brings no enter: finish once the size settles. */
+ static constexpr Uint32 kResizeSettleMs = 500;
+ 
+@@ -2246,6 +2343,9 @@ bool SdlRail::handleTrackedMouseButton(const SDL_MouseButtonEvent& event)
+ 	_trackedPress = {};
+ 	if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+ 	{
++		/* Commit a queued native resize before forwarding a following double-click. */
++		if (auto* window = getWindowBySdlId(event.windowID))
++			(void)syncCocoaNativeResize(*window);
+ 		_swallowTrackedLeftUp = false;
+ 		_trackedFrameCorrection.reset();
+ 		return false;
+@@ -2767,6 +2867,8 @@ BOOL SdlRail::window_delete(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 	{
+ 		WLog_DBG(TAG, "window delete id=0x%08" PRIx32, orderInfo->windowId);
+ 		appWindow->markDeleted();
++		if (clientTrackedDrag() && rail->_nativeResizeId == appWindow->sdlId())
++			rail->_nativeResizeId = 0;
+ 	}
+ 
+ 	/* Clear cached references to deleted window id. */
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 9e66f7dc8b4a..165741a7837a 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -135,6 +135,7 @@ class SdlRail
+ 	void noteDragResize(SDL_WindowID id, int w, int h);
+ 	/* Sync window geometry to server. */
+ 	void syncGeometry(SDL_WindowID id);
++	void handleCocoaNativeResize(SDL_WindowID id);
+ 	/* Finalize pending local move/resize. */
+ 	void completeLocalMoveIfPending();
+ 
+@@ -156,6 +157,7 @@ class SdlRail
+ 	/* The server ended or discarded the window while the physical button was still in use. */
+ 	void cancelTrackedMove(SdlRailWindow* window);
+ 	bool correctTrackedDragFrame(SdlRailWindow* window, const SDL_Rect& rect);
++	bool syncCocoaNativeResize(SdlRailWindow& window);
+ 	void configureTrackedGeometry(SDL_Point desktop);
+ 	void updateCoordinates(SDL_Point primaryOverride = {});
+ 	/* _windows helpers: callers must hold _windowsLock. */
+@@ -268,7 +270,8 @@ class SdlRail
+ 
+ 	/* Shared finalize tail (caller holds _windowsLock): report the final rect to the server and
+ 	 * adopt it locally. Both the X11 and Wayland completion paths funnel here. */
+-	void reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int h);
++	void reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int h,
++	                    bool cocoaNativeResize = false);
+ 	/* Send ClientWindowMove to server. */
+ 	void sendClientWindowMove(SdlRailWindow* appWindow, const SDL_Rect& serverRect);
+ 	/* Caller holds _windowsLock. */
+@@ -298,6 +301,7 @@ class SdlRail
+ 	std::atomic<bool> _displayRequested = false;
+ 	uint32_t _sizeMoveRedraws = 0;
+ 	SDL_WindowID _nativeResizeId = 0; /* window resized on its native frame, 0 = none */
++	Uint64 _cocoaResizeCheckAt = 0;
+ 	/* Last work area reported to the server (server coordinates). */
+ 	SDL_Rect _sentWorkArea = { 0, 0, 0, 0 };
+ 	/* Primary monitor size in server pixels; the work area must stay inside it. */
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index a349e9b6ad3e..f1684c365dcc 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -33,6 +33,15 @@
+ 
+ #define TAG CLIENT_TAG("sdl.rail")
+ 
++#if defined(SDL_PLATFORM_MACOS)
++void railPlatformWatchCocoaResize(SDL_Window* window);
++#else
++RailCocoaResize railPlatformCocoaResize([[maybe_unused]] SDL_Window* window)
++{
++	return RailCocoaResize::None;
++}
++#endif
++
+ static std::atomic_bool cocoaPointGeometry{ false };
+ 
+ void railPlatformSetCocoaPointGeometry(bool enabled)
+@@ -190,6 +199,11 @@ void railPlatformPrepareWindow(SDL_Window* window)
+ 			if (!sdl_win32_use_native_frame(window))
+ 				WLog_WARN(TAG, "native window frame not available");
+ 			break;
++#if defined(SDL_PLATFORM_MACOS)
++		case RailPlatformKind::Cocoa:
++			railPlatformWatchCocoaResize(window);
++			break;
++#endif
+ 		default:
+ 			break;
+ 	}
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index 1ef67a0793c7..3c5dfce2bd7c 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -84,6 +84,15 @@ void railPlatformSetCocoaPointGeometry(bool enabled);
+ /* Per-window setup before the first drag (Wayland: bind the seat for the press serial). */
+ void railPlatformPrepareWindow(SDL_Window* window);
+ 
++enum class RailCocoaResize
++{
++	None,
++	Live,
++	Finished
++};
++/* Read live resize and consume the queued AppKit end notification, on the main thread. */
++[[nodiscard]] RailCocoaResize railPlatformCocoaResize(SDL_Window* window);
++
+ /* Place a window by its client rect where SDL cannot (Win32 native frame); false otherwise. */
+ bool railPlatformSetWindowRect(SDL_Window* window, const SDL_Rect& rect);
+ 
+diff --git a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+index 69740aff2fb7..291f0a77affe 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+@@ -16,6 +16,25 @@
+ 	return display.w > 0 && display.h > 0 && display.w == desktop.x && display.h == desktop.y;
+ }
+ 
++/* Apply only the changes observable in SDL, preserving odd server-pixel dimensions. */
++[[nodiscard]] inline SDL_Rect railCocoaNativeResizeRect(const SDL_Rect& previous,
++                                                        const SDL_Rect& roundedPrevious,
++                                                        const SDL_Rect& current)
++{
++	return { previous.x + (current.x - roundedPrevious.x),
++		     previous.y + (current.y - roundedPrevious.y),
++		     previous.w + (current.w - roundedPrevious.w),
++		     previous.h + (current.h - roundedPrevious.h) };
++}
++
++[[nodiscard]] inline bool railCocoaResizePriorEcho(const SDL_Rect& prior, const SDL_Rect& current,
++                                                   const SDL_Rect& received, uint64_t now,
++                                                   uint64_t deadline)
++{
++	return now < deadline && SDL_RectsEqual(&received, &prior) &&
++	       !SDL_RectsEqual(&received, &current);
++}
++
+ /* Active drag edges for RAIL_WMSZ_*. */
+ struct RailEdges
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_platform_mac.mm b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+new file mode 100644
+index 000000000000..421285081320
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#import <AppKit/AppKit.h>
++
++#include "sdl_rail_platform.hpp"
++
++static constexpr char kResizeObserverProperty[] = "freerdp.rail.cocoa.resize";
++
++@interface FreeRDPRailResizeObserver : NSObject
++@property(nonatomic) SDL_WindowID windowID;
++@property(nonatomic) BOOL finished;
++- (instancetype)initWithWindow:(NSWindow *)window windowID:(SDL_WindowID)windowID;
++@end
++
++@implementation FreeRDPRailResizeObserver
++
++- (instancetype)initWithWindow:(NSWindow *)window windowID:(SDL_WindowID)windowID
++{
++	self = [super init];
++	if (self)
++	{
++		_windowID = windowID;
++		NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++		[center addObserver:self
++		           selector:@selector(willResize:)
++		               name:NSWindowWillStartLiveResizeNotification
++		             object:window];
++		[center addObserver:self
++		           selector:@selector(didResize:)
++		               name:NSWindowDidEndLiveResizeNotification
++		             object:window];
++	}
++	return self;
++}
++
++- (void)dealloc
++{
++	[[NSNotificationCenter defaultCenter] removeObserver:self];
++}
++
++- (void)notifySDL
++{
++	/* AppKit can keep SDL's event loop inside the native resize. Queue the notification
++	 * instead of calling into RAIL here, since SDL may also be pumping under its lock. */
++	SDL_Event event{};
++	event.type = SDL_EVENT_WINDOW_RESIZED;
++	event.window.windowID = _windowID;
++	if (SDL_Window *window = SDL_GetWindowFromID(_windowID))
++	{
++		(void)SDL_GetWindowSize(window, &event.window.data1, &event.window.data2);
++		(void)SDL_PushEvent(&event);
++	}
++}
++
++- (void)willResize:(__unused NSNotification *)notification
++{
++	_finished = NO;
++	[self notifySDL];
++}
++
++- (void)didResize:(__unused NSNotification *)notification
++{
++	_finished = YES;
++	[self notifySDL];
++}
++
++@end
++
++static void SDLCALL releaseResizeObserver(void *, void *value)
++{
++	(void)CFBridgingRelease(value);
++}
++
++void railPlatformWatchCocoaResize(SDL_Window *window)
++{
++	const SDL_PropertiesID properties = SDL_GetWindowProperties(window);
++	NSWindow *native = (__bridge NSWindow *)SDL_GetPointerProperty(
++	    properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++	if (!native)
++		return;
++	FreeRDPRailResizeObserver *observer =
++	    [[FreeRDPRailResizeObserver alloc] initWithWindow:native windowID:SDL_GetWindowID(window)];
++	(void)SDL_SetPointerPropertyWithCleanup(properties, kResizeObserverProperty,
++	                                        (__bridge_retained void *)observer,
++	                                        releaseResizeObserver, nullptr);
++}
++
++RailCocoaResize railPlatformCocoaResize(SDL_Window *window)
++{
++	const SDL_PropertiesID properties = SDL_GetWindowProperties(window);
++	FreeRDPRailResizeObserver *observer =
++	    (__bridge FreeRDPRailResizeObserver *)SDL_GetPointerProperty(
++	        properties, kResizeObserverProperty, nullptr);
++	if (observer.finished)
++	{
++		observer.finished = NO;
++		return RailCocoaResize::Finished;
++	}
++	NSWindow *native = (__bridge NSWindow *)SDL_GetPointerProperty(
++	    properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++	return native.inLiveResize ? RailCocoaResize::Live : RailCocoaResize::None;
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 1d6bdd86edc5..f59371454afd 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -26,6 +26,7 @@
+ #include <freerdp/window.h>
+ 
+ #include "sdl_rail_platform.hpp"
++#include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_rail_window.hpp"
+ #include "sdl_rail_window_style.hpp"
+ #include "sdl_utils.hpp"
+@@ -135,6 +136,21 @@ void SdlRailWindow::updateWindowRect(const SDL_Rect& rect)
+ 		}
+ 		return;
+ 	}
++	/* The starting rect can still arrive after the server acknowledges a Cocoa resize. */
++	if (_cocoaResizeEchoUntil != 0)
++	{
++		const auto now = SDL_GetTicks();
++		if (now >= _cocoaResizeEchoUntil)
++			_cocoaResizeEchoUntil = 0;
++		else if (railCocoaResizePriorEcho(_cocoaResizePriorRect, _windowRect, rect, now,
++		                                  _cocoaResizeEchoUntil))
++		{
++			WLog_DBG(TAG,
++			         "Cocoa native resize ignored old rect id=0x%08" PRIx64 " rect=%d,%d %dx%d",
++			         _id, rect.x, rect.y, rect.w, rect.h);
++			return;
++		}
++	}
+ 	/* Accept post-move geometry echoes. */
+ 	if (SDL_RectsEqual(&rect, &_windowRect))
+ 	{
+@@ -152,6 +168,7 @@ void SdlRailWindow::updateWindowRect(const SDL_Rect& rect)
+ 		return;
+ 	}
+ 	_reported.clear();
++	_cocoaResizeEchoUntil = 0;
+ 	/* A resize recreates the render target, so the content needs a full re-copy. */
+ 	if ((rect.w != _windowRect.w) || (rect.h != _windowRect.h))
+ 		_painted = false;
+@@ -197,20 +214,29 @@ SDL_Point SdlRailWindow::localMoveServerPos() const
+ 	return _localMoveServerPos;
+ }
+ 
+-void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect)
++void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect, bool cocoaNativeResize)
+ {
+ 	/* Adopt local geometry so the server's echoing WINDOW_ORDER is a no-op (not a size snap). */
+ 	std::unique_lock lock(_gfxLock);
+ 	/* A completed local move settles geometry via the completion path, not the reporter. */
+ 	_geomApplyPending = false;
++	if (cocoaNativeResize)
++		_wmRefused = false; /* A programmatic resize tried before the native loop is obsolete. */
+ 	/* Translate visible offset by move delta. */
+ 	if (_visOffsetSet)
+ 	{
+ 		_visOffset.x += rect.x - _windowRect.x;
+ 		_visOffset.y += rect.y - _windowRect.y;
+ 	}
+-	if (!SDL_RectsEqual(&rect, &_windowRect))
++	const bool changed = !SDL_RectsEqual(&rect, &_windowRect);
++	if (changed)
+ 	{
++		_cocoaResizeEchoUntil = 0;
++		if (cocoaNativeResize)
++		{
++			_cocoaResizePriorRect = _windowRect;
++			_cocoaResizeEchoUntil = SDL_GetTicks() + kReportConfirmMs;
++		}
+ 		if (_reported.size() >= kMaxReported)
+ 			_reported.erase(_reported.begin());
+ 		_reported.push_back(rect);
+@@ -221,6 +247,7 @@ void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect)
+ 	/* A resize drag ends here; the server surface still has the pre-drag size. */
+ 	_awaitingFrameUntil =
+ 	    (_localMoveActive && _localMoveIsResize) ? (SDL_GetTicks() + kAwaitServerFrameMs) : 0;
++	_cocoaResizeFramePending = cocoaNativeResize && changed && _awaitingFrameUntil != 0;
+ 	_localMoveActive = false;
+ 	_needsFullBlit = true;
+ 	/* Repaint real content (clear placeholder). */
+@@ -1285,6 +1312,14 @@ void SdlRailWindow::setServerState(StateSync& s, bool m)
+ 	std::unique_lock lock(_gfxLock);
+ 	if (m != s.server)
+ 	{
++		_cocoaResizeEchoUntil = 0;
++		if (_cocoaResizeFramePending)
++		{
++			_cocoaResizeFramePending = false;
++			_awaitingFrameUntil = 0;
++			_resizeAnchorRight = false;
++			_resizeAnchorBottom = false;
++		}
+ 		s.server = m;
+ 		s.dirty = true;
+ 	}
+@@ -1449,6 +1484,7 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		_resizeAnchorRight = false;
+ 		_resizeAnchorBottom = false;
+ 		_awaitingFrameUntil = 0;
++		_cocoaResizeFramePending = false;
+ 	}
+ 	/* Timeout safety net for server resize frame anchoring. */
+ 	if ((_awaitingFrameUntil != 0) && (SDL_GetTicks() > _awaitingFrameUntil))
+@@ -1457,7 +1493,16 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		         static_cast<uint32_t>(_id), cw, ch, gw, gh);
+ 		_awaitingFrameUntil = 0;
+ 		/* Adopt server surface dimensions if resize was clamped. */
+-		if ((cw != gw) || (ch != gh))
++		if (_cocoaResizeFramePending)
++		{
++			/* An old surface is not a resize rejection. Only a window order can
++			 * supersede the last native Cocoa geometry. */
++			_cocoaResizeFramePending = false;
++			_resizeAnchorRight = false;
++			_resizeAnchorBottom = false;
++			_needsFullBlit = true;
++		}
++		else if ((cw != gw) || (ch != gh))
+ 		{
+ 			if (_resizeAnchorRight)
+ 				_windowRect.x += _windowRect.w - gw;
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index d681d41d16db..00463e6d6260 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -69,7 +69,7 @@ class SdlRailWindow
+ 	[[nodiscard]] bool localMoveSizeChanged() const;
+ 	/* Where the server re-anchored its window mid-move (valid when localMoveSizeChanged()). */
+ 	[[nodiscard]] SDL_Point localMoveServerPos() const;
+-	void adoptLocalGeometry(const SDL_Rect& rect);
++	void adoptLocalGeometry(const SDL_Rect& rect, bool cocoaNativeResize = false);
+ 	/* Resize anchor corner during local resize. */
+ 	void setResizeAnchor(bool right, bool bottom);
+ 
+@@ -361,6 +361,9 @@ class SdlRailWindow
+ 	bool _resizeAnchorBottom = false; /* anchor stale frame to the bottom edge (top-side resize) */
+ 	/* Timeout deadline for anchored frames during resize completion. */
+ 	uint64_t _awaitingFrameUntil = 0;
++	bool _cocoaResizeFramePending = false;
++	SDL_Rect _cocoaResizePriorRect{};
++	uint64_t _cocoaResizeEchoUntil = 0;
+ 	/* Deadline for the server's post-restore rect; 0 when none is awaited. */
+ 	uint64_t _awaitRestoreUntil = 0;
+ 	/* A server minimize before this is stale. */
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index b3e1ebe8cfb6..196594d61181 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -41,6 +41,20 @@ int main()
+ 	       !railTrackedDragUsesPointGeometry({ 0, 0, 2560, 1440 }, { 5120, 2880 }));
+ 	expect("a missing display cannot select point geometry",
+ 	       !railTrackedDragUsesPointGeometry({}, {}));
++	const SDL_Rect lastReported{ 1182, 278, 2226, 1996 };
++	const SDL_Rect nativeFinal{ 1056, 224, 2462, 2152 };
++	expect("commit the finished native frame over the last intermediate report",
++	       railCocoaNativeResizeRect(lastReported, lastReported, nativeFinal), nativeFinal);
++	expect("preserve odd server dimensions while reporting a native top-left resize",
++	       railCocoaNativeResizeRect({ -181, 479, 941, 853 }, { -182, 480, 942, 854 },
++	                                 { -202, 450, 962, 884 }),
++	       { -201, 449, 961, 883 });
++	expect("a late copy of the starting rect cannot override the completed resize",
++	       railCocoaResizePriorEcho(lastReported, nativeFinal, lastReported, 100, 1000));
++	expect("the final resize acknowledgement must be accepted",
++	       !railCocoaResizePriorEcho(lastReported, nativeFinal, nativeFinal, 101, 1000));
++	expect("the prior rect can become authoritative after the reply window expires",
++	       !railCocoaResizePriorEcho(lastReported, nativeFinal, lastReported, 1000, 1000));
+ 
+ 	const SDL_Rect start{ 200, 100, 300, 200 };
+ 	const auto resize = [&](uint16_t type)

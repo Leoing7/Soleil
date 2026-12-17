@@ -1,0 +1,814 @@
+From 7abfd09b60e6284b888c0fb480ffd6e6ebdb8df5 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:03:25 +0800
+Subject: [PATCH 076/100] Coalesce SDL paint updates before presenting
+
+---
+ client/SDL/SDL3/CMakeLists.txt                |   6 +
+ .../dialogs/sdl_input_widget_pair_list.cpp    |   2 +
+ client/SDL/SDL3/dialogs/sdl_select_list.cpp   |   2 +
+ client/SDL/SDL3/sdl_context.cpp               |  66 +++----
+ client/SDL/SDL3/sdl_context.hpp               |  19 +--
+ client/SDL/SDL3/sdl_freerdp.cpp               |  24 ++-
+ client/SDL/SDL3/sdl_update.cpp                |  82 +++++++++
+ client/SDL/SDL3/sdl_update.hpp                |  55 ++++++
+ client/SDL/SDL3/sdl_utils.cpp                 |   6 +-
+ client/SDL/SDL3/sdl_utils.hpp                 |  47 +++++
+ client/SDL/SDL3/sdl_window.cpp                |   6 +-
+ .../SDL3/test/TestSoleilSdlPaintUpdates.cpp   | 161 ++++++++++++++++++
+ 12 files changed, 406 insertions(+), 70 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_update.cpp
+ create mode 100644 client/SDL/SDL3/sdl_update.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index aa4ad21cba78..5fbcc302bed3 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -58,6 +58,8 @@ set(SRCS
+     sdl_web_clip_offers.hpp
+     sdl_context.hpp
+     sdl_context.cpp
++    sdl_update.hpp
++    sdl_update.cpp
+     sdl_rail.hpp
+     sdl_rail.cpp
+     sdl_rail_alpha.hpp
+@@ -248,6 +250,10 @@ if(BUILD_TESTING)
+   add_executable(TestSoleilSdlUserEvents test/TestSoleilSdlUserEvents.cpp sdl_utils.cpp)
+   target_link_libraries(TestSoleilSdlUserEvents PRIVATE SDL3::SDL3 freerdp winpr)
+   add_test(NAME TestSoleilSdlUserEvents COMMAND TestSoleilSdlUserEvents)
++  add_executable(TestSoleilSdlPaintUpdates test/TestSoleilSdlPaintUpdates.cpp sdl_update.cpp sdl_utils.cpp)
++  target_link_libraries(TestSoleilSdlPaintUpdates PRIVATE SDL3::SDL3 freerdp winpr Threads::Threads)
++  add_test(NAME TestSoleilSdlPaintUpdates COMMAND TestSoleilSdlPaintUpdates)
++  set_tests_properties(TestSoleilSdlPaintUpdates PROPERTIES TIMEOUT 15)
+   add_executable(TestSoleilRailVisibility test/TestSoleilRailVisibility.cpp)
+   target_link_libraries(TestSoleilRailVisibility PRIVATE SDL3::Headers)
+   add_test(NAME TestSoleilRailVisibility COMMAND TestSoleilRailVisibility)
+diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
+index 36f30a44b2ef..9e7993bbff4e 100644
+--- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
+@@ -156,6 +156,7 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+ 		return -3;
+ 
+ 	std::optional<SDL_Event> forward;
++	SdlUpdateEventDeferral updateEvent;
+ 	try
+ 	{
+ 		bool running = true;
+@@ -169,6 +170,7 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+ 				continue;
+ 			do
+ 			{
++				updateEvent.remember(event);
+ 				switch (event.type)
+ 				{
+ 					case SDL_EVENT_KEY_UP:
+diff --git a/client/SDL/SDL3/dialogs/sdl_select_list.cpp b/client/SDL/SDL3/dialogs/sdl_select_list.cpp
+index 9ad520038e3c..0e77290ca6f5 100644
+--- a/client/SDL/SDL3/dialogs/sdl_select_list.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_select_list.cpp
+@@ -39,6 +39,7 @@ int SdlSelectList::run()
+ 	ssize_t CurrentActiveTextInput = 0;
+ 	bool running = true;
+ 	std::optional<SDL_Event> forward;
++	SdlUpdateEventDeferral updateEvent;
+ 
+ 	if (!_window || !_renderer)
+ 		return -2;
+@@ -54,6 +55,7 @@ int SdlSelectList::run()
+ 				continue;
+ 			do
+ 			{
++				updateEvent.remember(event);
+ 				switch (event.type)
+ 				{
+ 					case SDL_EVENT_KEY_DOWN:
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index be21b1f4e8fe..83658fd2254c 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -912,6 +912,7 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 		return TRUE;
+ 
+ 	std::vector<SDL_Rect> rects;
++	rects.reserve(static_cast<size_t>(ninvalid));
+ 	for (INT32 x = 0; x < ninvalid; x++)
+ 	{
+ 		auto& rgn = cinvalid[x];
+@@ -921,8 +922,8 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 	sdl->_rail.captureLegacyPrimary(gdi->primary_buffer, gdi->stride,
+ 	                                { static_cast<int>(gdi->width), static_cast<int>(gdi->height) },
+ 	                                rects);
+-	sdl->push(std::move(rects));
+-	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++	return sdl->_paintUpdates.post(rects, { 0, 0, gdi->width, gdi->height },
++	                               sdl->_primaryGeneration.load(), soleil::statsPaintTime());
+ }
+ 
+ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
+@@ -1335,7 +1336,7 @@ void SdlContext::updateMonitorDataFromOffsets()
+ 	}
+ }
+ 
+-void SdlContext::recordDesktopStartupDamage(const PaintDamage& damage)
++void SdlContext::recordDesktopStartupDamage(const sdl::PaintDamage& damage)
+ {
+ 	auto& startup = *_desktopStartupDamage;
+ 	if (startup.generation != damage.generation)
+@@ -1390,7 +1391,7 @@ void SdlContext::logDesktopStartupDamage(SDL_WindowID id, uint64_t generation, S
+ }
+ 
+ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects,
+-                              uint64_t stagedGeneration)
++                              uint64_t generation, bool stageOnly)
+ {
+ 	if (!isConnected())
+ 		return true;
+@@ -1401,7 +1402,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	auto size = window.rect();
+ 
+ 	std::unique_lock lock(_critical);
+-	if (stagedGeneration != 0 && _primaryGeneration.load() != stagedGeneration)
++	if (generation != 0 && _primaryGeneration.load() != generation)
+ 		return true;
+ 	auto surface = _primary.get();
+ 
+@@ -1409,12 +1410,12 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	SDL_Point offset{};
+ 	if (!scaled && freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+ 		offset = { window.offsetX(), window.offsetY() };
+-	if (stagedGeneration != 0 && _desktopStartupDamage && window.waitingForDesktopFrame())
++	if (stageOnly && _desktopStartupDamage && window.waitingForDesktopFrame())
+ 	{
+ 		const auto viewport =
+ 		    soleil::desktopSourceViewport({ surface->w, surface->h }, { size.w, size.h }, offset,
+ 		                                  scaled);
+-		logDesktopStartupDamage(window.id(), stagedGeneration, viewport);
++		logDesktopStartupDamage(window.id(), generation, viewport);
+ 	}
+ 
+ 	if (scaled)
+@@ -1441,7 +1442,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 			return false;
+ 	}
+ 
+-	if (stagedGeneration == 0)
++	if (!stageOnly)
+ 		window.updateSurface();
+ 	return true;
+ }
+@@ -2815,15 +2816,24 @@ bool SdlContext::requestDesktopRefresh()
+ 	return suppressed && resumed;
+ }
+ 
+-bool SdlContext::drawToWindows(const PaintDamage& damage)
++bool SdlContext::handleUpdate()
+ {
+-	const auto& rects = damage.rectangles;
++	return _paintUpdates.handle(_primaryGeneration,
++	                            [this](const sdl::PaintDamage& damage) { return drawToWindows(damage); });
++}
++
++bool SdlContext::drawToWindows(const sdl::PaintDamage& damage)
++{
++	const auto generation = _primaryGeneration.load();
++	const std::vector<SDL_Rect> noDamage;
++	const auto& rects = damage.generation == generation ? damage.rectangles : noDamage;
+ #if defined(WITH_SOLEIL_MAC_SCHEDULING)
+ 	if (soleil_scheduling_enabled() && isConnected())
+ 		soleil_make_interactive_thread();
+ #endif
++	soleil::statsUsePaintTime(rects.empty() ? 0 : damage.paintTime);
+ 	ScopeGuard clearStatsPaintTime([]() { soleil::statsUsePaintTime(0); });
+-	/* RAIL damage is per-window (_gfxDamage), not in the rects queue: repaint every tick. */
++	/* RAIL has its own per-window damage and also needs wake-ups with no desktop damage. */
+ 	if (_rail.enabled())
+ 	{
+ 		for (auto& window : _windows)
+@@ -2846,15 +2856,15 @@ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ 				SDL_HideWindow(window.second.window());
+ 		}
+ 		std::unique_lock lock(_critical);
+-		return soleil::crop::paint(_primary.get(), rects);
++		return soleil::crop::paint(_primary.get(),
++		                          _primaryGeneration.load() == generation ? rects : noDamage);
+ 	}
+ #endif
+ 
+ 	/* Record real damage before considering the RemoteApp logon fallback. Its wake-up event
+ 	 * may have no damage of its own, and an initialized black GDI primary is not a frame. */
+ 	const bool cocoa = sdl::utils::isCocoaDriver();
+-	const auto generation = _primaryGeneration.load();
+-	const bool currentDamage = damage.generation == generation && !rects.empty();
++	const bool currentDamage = !rects.empty();
+ 	if (cocoa && currentDamage)
+ 	{
+ 		if (_desktopStartupDamage)
+@@ -2905,7 +2915,7 @@ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ 				}
+ 				if (!connected || !window.desktopFrameReady(generation))
+ 					continue;
+-				if (!drawToWindow(window, {}, generation))
++				if (!drawToWindow(window, {}, generation, true))
+ 					return false;
+ 				if (_primaryGeneration.load() != generation)
+ 					continue;
+@@ -2921,7 +2931,7 @@ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ 						break;
+ 				}
+ 			}
+-			else if (currentDamage && !drawToWindow(window, rects))
++			else if (currentDamage && !drawToWindow(window, rects, generation))
+ 				return false;
+ 		}
+ 		return true;
+@@ -2950,7 +2960,7 @@ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ 
+ 	for (auto& window : _windows)
+ 	{
+-		if (!drawToWindow(window.second, drawRects))
++		if (!drawToWindow(window.second, drawRects, firstShow ? 0 : generation))
+ 			return false;
+ 	}
+ 
+@@ -3177,28 +3187,6 @@ int64_t SdlContext::monitorId(uint32_t index) const
+ 	return _monitorIds.at(index);
+ }
+ 
+-void SdlContext::push(std::vector<SDL_Rect>&& rects)
+-{
+-	std::unique_lock lock(_queue_mux);
+-	_queue.emplace(std::move(rects), soleil::statsPaintTime(), _primaryGeneration.load());
+-}
+-
+-SdlContext::PaintDamage SdlContext::pop()
+-{
+-	std::unique_lock lock(_queue_mux);
+-	while (!_queue.empty())
+-	{
+-		auto [rects, paintTime, generation] = std::move(_queue.front());
+-		_queue.pop();
+-		if (generation == _primaryGeneration.load())
+-		{
+-			soleil::statsUsePaintTime(paintTime);
+-			return { std::move(rects), generation };
+-		}
+-	}
+-	return {};
+-}
+-
+ bool SdlContext::setFullscreen(bool enter, bool forceOriginalDisplay)
+ {
+ 	for (const auto& window : _windows)
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 3f01ead2c4e7..d0b0bdb556f5 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -24,7 +24,6 @@
+ #include <sstream>
+ #include <vector>
+ #include <mutex>
+-#include <queue>
+ #include <string>
+ #include <thread>
+ #include <tuple>
+@@ -38,6 +37,7 @@
+ #include <sdl_common_utils.hpp>
+ 
+ #include "sdl_window.hpp"
++#include "sdl_update.hpp"
+ #include "sdl_disp.hpp"
+ #include "sdl_clip.hpp"
+ #include "sdl_input.hpp"
+@@ -116,13 +116,7 @@ class SdlContext
+ 	[[nodiscard]] const std::vector<SDL_DisplayID>& monitorIds() const;
+ 	[[nodiscard]] int64_t monitorId(uint32_t index) const;
+ 
+-	void push(std::vector<SDL_Rect>&& rects);
+-	struct PaintDamage
+-	{
+-		std::vector<SDL_Rect> rectangles;
+-		uint64_t generation = 0;
+-	};
+-	[[nodiscard]] PaintDamage pop();
++	[[nodiscard]] bool handleUpdate();
+ 
+ 	void setHasCursor(bool val);
+ 	[[nodiscard]] std::optional<bool> allowScreenSaver() const;
+@@ -138,9 +132,9 @@ class SdlContext
+ 	[[nodiscard]] bool updateWindowList();
+ 	[[nodiscard]] bool updateWindow(SDL_WindowID id);
+ 
+-	[[nodiscard]] bool drawToWindows(const PaintDamage& damage);
++	[[nodiscard]] bool drawToWindows(const sdl::PaintDamage& damage);
+ 	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {},
+-	                                uint64_t stagedGeneration = 0);
++	                                uint64_t generation = 0, bool stageOnly = false);
+ 	[[nodiscard]] bool minimizeAllWindows();
+ 	[[nodiscard]] int exitCode() const;
+ 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
+@@ -239,7 +233,7 @@ class SdlContext
+ 
+ 	[[nodiscard]] bool createPrimary();
+ 	[[nodiscard]] bool requestDesktopRefresh();
+-	void recordDesktopStartupDamage(const PaintDamage& damage);
++	void recordDesktopStartupDamage(const sdl::PaintDamage& damage);
+ 	void logDesktopStartupDamage(SDL_WindowID id, uint64_t generation, SDL_Rect viewport) const;
+ 	[[nodiscard]] std::string windowTitle() const;
+ 	[[nodiscard]] bool waitForWindowsCreated();
+@@ -268,8 +262,7 @@ class SdlContext
+ 	std::vector<SDL_DisplayID> _monitorIds;
+ 	std::vector<soleil::DesktopDisplaySlot> _desktopDisplaySlots;
+ 	std::vector<rdpMonitor> _desktopSlotMonitors;
+-	std::mutex _queue_mux;
+-	std::queue<std::tuple<std::vector<SDL_Rect>, uint64_t, uint64_t>> _queue;
++	sdl::PaintUpdates _paintUpdates;
+ 	std::atomic<uint64_t> _primaryGeneration = 0;
+ 	struct StartupDamage
+ 	{
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 26ab5ad007c9..04cf3d09d331 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -186,10 +186,11 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 				 */
+ 				const int prc = SDL_PeepEvents(&windowEvent, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
+ 				                               SDL_EVENT_USER_RETRY_DIALOG);
+-				if (prc < 0)
++				if (prc <= 0)
+ 				{
+-					if (sdl_log_error(prc, sdl->getWLog(), "SDL_PeepEvents"))
+-						continue;
++					if (prc < 0)
++						std::ignore = sdl_log_error(prc, sdl->getWLog(), "SDL_PeepEvents");
++					continue;
+ 				}
+ 
+ #if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
+@@ -209,7 +210,11 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 
+ 				/* Still handle a quit, it cancels the session */
+ 				if (sdl->shallAbort(true) && (windowEvent.type != SDL_EVENT_QUIT))
++				{
++					if (windowEvent.type == SDL_EVENT_USER_UPDATE)
++						SdlUpdateEvent::acknowledge();
+ 					continue;
++				}
+ 
+ 				if (!sdl->handleEvent(windowEvent))
+ 					throw ErrorMsg{ -1, windowEvent.type, "sdl->handleEvent" };
+@@ -255,16 +260,9 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 					}
+ 					break;
+ 					case SDL_EVENT_USER_UPDATE:
+-					{
+-						SdlContext::PaintDamage damage;
+-						do
+-						{
+-							damage = sdl->pop();
+-							if (!sdl->drawToWindows(damage))
+-								throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+-						} while (!damage.rectangles.empty());
+-					}
+-					break;
++						if (!sdl->handleUpdate())
++							throw ErrorMsg{ -1, windowEvent.type, "sdl->handleUpdate" };
++						break;
+ 					case SDL_EVENT_USER_PRESENT:
+ 						sdl->getRailChannelContext().presentPending(windowEvent.common.timestamp);
+ 						break;
+diff --git a/client/SDL/SDL3/sdl_update.cpp b/client/SDL/SDL3/sdl_update.cpp
+new file mode 100644
+index 000000000000..b7a703e73c9a
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_update.cpp
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "sdl_update.hpp"
++
++#include <utility>
++
++bool sdl::PaintUpdates::post(const std::vector<SDL_Rect>& rectangles, SDL_Rect desktop,
++                             uint64_t generation, uint64_t paintTime)
++{
++	{
++		std::lock_guard lock(_mutex);
++		if (generation < _generation)
++			return true;
++		if (generation != _generation)
++		{
++			region16_clear(&_region.pixels);
++			_fullDamage = {};
++			_generation = generation;
++			_paintTime = 0;
++		}
++
++		/* All rectangles refer to the latest GDI buffer. Keep their union in a single
++		 * batch, even when the main thread is temporarily unable to service events. */
++		for (const auto& rect : rectangles)
++		{
++			SDL_Rect clipped{};
++			if (!SDL_GetRectIntersection(&rect, &desktop, &clipped))
++				continue;
++			if (paintTime != 0 && (_paintTime == 0 || paintTime < _paintTime))
++				_paintTime = paintTime;
++			if (_fullDamage.w != 0)
++				break;
++
++			const int right = clipped.x + clipped.w;
++			const int bottom = clipped.y + clipped.h;
++			if (right <= UINT16_MAX && bottom <= UINT16_MAX)
++			{
++				const RECTANGLE_16 box{ static_cast<UINT16>(clipped.x),
++				                        static_cast<UINT16>(clipped.y), static_cast<UINT16>(right),
++				                        static_cast<UINT16>(bottom) };
++				if (region16_union_rect(&_region.pixels, &_region.pixels, &box))
++					continue;
++			}
++			/* Fall back to a full upload if the region cannot represent the damage. */
++			region16_clear(&_region.pixels);
++			_fullDamage = desktop;
++			break;
++		}
++	}
++	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++}
++
++sdl::PaintDamage sdl::PaintUpdates::take(const std::atomic_uint64_t& generation)
++{
++	Region region;
++	PaintDamage damage;
++	SDL_Rect full{};
++	{
++		std::lock_guard lock(_mutex);
++		std::swap(region.pixels, _region.pixels);
++		full = std::exchange(_fullDamage, SDL_Rect{});
++		damage.generation = _generation;
++		damage.paintTime = std::exchange(_paintTime, 0);
++	}
++	if (damage.generation != generation.load())
++		return {};
++	if (full.w != 0)
++	{
++		damage.rectangles.push_back(full);
++		return damage;
++	}
++
++	UINT32 count = 0;
++	const auto* rects = region16_rects(&region.pixels, &count);
++	damage.rectangles.reserve(count);
++	for (UINT32 i = 0; i < count; ++i)
++	{
++		const auto& rect = rects[i];
++		damage.rectangles.push_back({ rect.left, rect.top, rect.right - rect.left,
++		                              rect.bottom - rect.top });
++	}
++	return damage;
++}
+diff --git a/client/SDL/SDL3/sdl_update.hpp b/client/SDL/SDL3/sdl_update.hpp
+new file mode 100644
+index 000000000000..a81d249f82b4
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_update.hpp
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++#include <SDL3/SDL_rect.h>
++#include <freerdp/codec/region.h>
++
++#include "sdl_utils.hpp"
++
++namespace sdl
++{
++	struct PaintDamage
++	{
++		std::vector<SDL_Rect> rectangles;
++		uint64_t generation = 0;
++		uint64_t paintTime = 0;
++	};
++
++	class PaintUpdates
++	{
++	public:
++		[[nodiscard]] bool post(const std::vector<SDL_Rect>& rectangles, SDL_Rect desktop,
++		                        uint64_t generation, uint64_t paintTime);
++
++		template <class Draw>
++		[[nodiscard]] bool handle(const std::atomic_uint64_t& generation, Draw draw)
++		{
++			/* A producer can queue another event while we render. Clear before taking the
++			 * damage so every concurrent post either joins this batch or wakes us again. */
++			SdlUpdateEvent::acknowledge();
++			return draw(take(generation));
++		}
++
++	private:
++		[[nodiscard]] PaintDamage take(const std::atomic_uint64_t& generation);
++
++		struct Region
++		{
++			REGION16 pixels{};
++			Region() { region16_init(&pixels); }
++			Region(const Region&) = delete;
++			Region& operator=(const Region&) = delete;
++			~Region() { region16_uninit(&pixels); }
++		};
++		std::mutex _mutex;
++		Region _region;
++		SDL_Rect _fullDamage{};
++		uint64_t _generation = 0;
++		uint64_t _paintTime = 0;
++	};
++}
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 81e7907f9f27..a17d6cddbb7b 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -74,6 +74,9 @@ bool sdl_push_update_after(Uint32 ms)
+ 
+ bool sdl_push_user_event(Uint32 type, ...)
+ {
++	if (type == SDL_EVENT_USER_UPDATE)
++		return SdlUpdateEvent::post();
++
+ 	SDL_Event ev = {};
+ 	SDL_UserEvent* event = &ev.user;
+ 
+@@ -127,9 +130,6 @@ bool sdl_push_user_event(Uint32 type, ...)
+ 			event->data1 = va_arg(ap, char*);
+ 			event->data2 = va_arg(ap, char*);
+ 			break;
+-		case SDL_EVENT_USER_UPDATE:
+-			event->data1 = va_arg(ap, void*);
+-			break;
+ 		case SDL_EVENT_USER_POINTER_POSITION:
+ 			event->data1 = reinterpret_cast<void*>(static_cast<uintptr_t>(va_arg(ap, UINT32)));
+ 			event->data2 = reinterpret_cast<void*>(static_cast<uintptr_t>(va_arg(ap, UINT32)));
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index 8d4fdfada592..3704b76eaa60 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -25,6 +25,7 @@
+ #include <freerdp/settings.h>
+ 
+ #include <SDL3/SDL.h>
++#include <atomic>
+ #include <string>
+ #include <vector>
+ #include <memory>
+@@ -80,6 +81,52 @@ typedef struct
+ 
+ [[nodiscard]] bool sdl_push_user_event(Uint32 type, ...);
+ 
++class SdlUpdateEvent
++{
++public:
++	[[nodiscard]] static bool post()
++	{
++		if (_pending.exchange(true))
++			return true;
++		SDL_Event event{};
++		event.type = SDL_EVENT_USER_UPDATE;
++		if (SDL_PushEvent(&event))
++			return true;
++		acknowledge();
++		SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Cannot queue SDL_EVENT_USER_UPDATE: %s",
++		            SDL_GetError());
++		return false;
++	}
++
++	static void acknowledge() { _pending.store(false); }
++
++private:
++	static inline std::atomic_bool _pending{ false };
++};
++
++/* Restore an update consumed by a nested event loop when it returns to the main loop. */
++class SdlUpdateEventDeferral
++{
++public:
++	~SdlUpdateEventDeferral()
++	{
++		if (_pending)
++		{
++			SdlUpdateEvent::acknowledge();
++			static_cast<void>(SdlUpdateEvent::post());
++		}
++	}
++
++	void remember(const SDL_Event& event)
++	{
++		if (event.type == SDL_EVENT_USER_UPDATE)
++			_pending = true;
++	}
++
++private:
++	bool _pending = false;
++};
++
+ [[nodiscard]] bool sdl_push_quit();
+ 
+ /* Push SDL_EVENT_USER_UPDATE once after `ms`, so the main loop re-checks a deadline. */
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 9aa4f8c4932a..acde1446d419 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -1080,9 +1080,10 @@ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ 	if (!SDL_SyncWindow(window.get()))
+ 		return {};
+ 
++	SdlUpdateEventDeferral updateEvent;
+ 	SDL_Event event{};
+ 	while (SDL_PollEvent(&event))
+-		;
++		updateEvent.remember(event);
+ 
+ 	auto monitor = query(window.get(), id, forceAsPrimary);
+ 	if (!probeTooSmall(monitor.width, monitor.height))
+@@ -1111,9 +1112,10 @@ SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
+ 	if (!SDL_SyncWindow(window.get()))
+ 		return {};
+ 
++	SdlUpdateEventDeferral updateEvent;
+ 	SDL_Event event{};
+ 	while (SDL_PollEvent(&event))
+-		;
++		updateEvent.remember(event);
+ 
+ 	const auto result = rect(window.get(), forceAsPrimary);
+ 	if (!probeTooSmall(result.w, result.h))
+diff --git a/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp b/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+new file mode 100644
+index 000000000000..f71401661bd9
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+@@ -0,0 +1,161 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#define SDL_MAIN_HANDLED
++#include <SDL3/SDL_main.h>
++
++#include "../sdl_update.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++
++using namespace std::chrono_literals;
++
++namespace
++{
++	constexpr Uint32 update = SDL_EVENT_USER_UPDATE;
++	constexpr SDL_Rect desktop{ 0, 0, 640, 480 };
++
++	bool expect(bool condition, const char* message)
++	{
++		if (!condition)
++			std::fprintf(stderr, "%s\n", message);
++		return condition;
++	}
++
++	int queuedUpdates(SDL_EventAction action)
++	{
++		SDL_Event events[2]{};
++		return SDL_PeepEvents(events, 2, action, update, update);
++	}
++
++	bool SDLCALL rejectUpdate(void*, SDL_Event* event)
++	{
++		return event->type != update;
++	}
++
++	bool testBatch()
++	{
++		sdl::PaintUpdates updates;
++		std::atomic_uint64_t generation{ 1 };
++		if (!updates.post({ { 50, 50, 1, 1 } }, desktop, 1, 5))
++			return false;
++		generation = 2;
++		if (!updates.post({ { -1, 2, 4, 2 }, { 8, 2, 1, 2 } }, desktop, 2, 20))
++			return false;
++		/* No event is consumed during this burst. Repeated damage occupies the same
++		 * region and piggybacks on the same SDL event. */
++		for (uint64_t frame = 0; frame < 350; ++frame)
++		{
++			if (!updates.post({ { 2, 2, 3, 2 } }, desktop, 2, 21 + frame))
++				return false;
++		}
++		if (!expect(queuedUpdates(SDL_GETEVENT) == 1, "burst queued more than one update"))
++			return false;
++		const SDL_Rect overlap{ 0, 2, 5, 2 };
++		const SDL_Rect separate{ 8, 2, 1, 2 };
++		if (!updates.handle(generation, [&](const sdl::PaintDamage& damage) {
++			    return expect(damage.generation == 2 && damage.paintTime == 20 &&
++			                      damage.rectangles.size() == 2 &&
++			                      SDL_RectsEqual(&damage.rectangles[0], &overlap) &&
++			                      SDL_RectsEqual(&damage.rectangles[1], &separate),
++			                  "damage union, oldest timestamp, or generation was incorrect");
++		    }))
++			return false;
++
++		SDL_SetEventFilter(rejectUpdate, nullptr);
++		const bool accepted = updates.post({ overlap }, desktop, 2, 100);
++		SDL_SetEventFilter(nullptr, nullptr);
++		if (!expect(!accepted, "filtered update reported a successful post") ||
++		    !sdl_push_user_event(update))
++			return false;
++		{
++			SdlUpdateEventDeferral modal;
++			SDL_Event event{};
++			if (SDL_PeepEvents(&event, 1, SDL_GETEVENT, update, update) != 1)
++				return expect(false, "failed post suppressed a later update");
++			modal.remember(event);
++			if (!updates.post({ separate }, desktop, 2, 200) ||
++			    !expect(queuedUpdates(SDL_PEEKEVENT) == 0, "update was already deferred"))
++				return false;
++		}
++		/* An intervening resize invalidates both frames, but an empty wake-up must
++		 * still call the renderer for RAIL reconciliation and first-frame retries. */
++		generation = 3;
++		int calls = 0;
++		return expect(queuedUpdates(SDL_GETEVENT) == 1, "modal lost its deferred update") &&
++		       updates.handle(generation, [&](const sdl::PaintDamage& damage) {
++			       ++calls;
++			       return expect(damage.rectangles.empty() && damage.paintTime == 0,
++			                     "a stale generation reached the renderer");
++		       }) &&
++		       expect(calls == 1, "empty update did not call the renderer once");
++	}
++
++	bool testOverload()
++	{
++		constexpr int frames = 140;
++		sdl::PaintUpdates updates;
++		std::atomic_uint64_t generation{ 1 };
++		std::atomic_bool producerDone{ false };
++		bool producerOK = true;
++		std::thread producer([&]() {
++			const auto start = std::chrono::steady_clock::now();
++			for (int frame = 0; frame < frames; ++frame)
++			{
++				std::this_thread::sleep_until(start + 1'000'000us * frame / 70);
++				const bool posted = updates.post({ { frame, 0, 1, 1 } }, desktop, 1,
++				                                 static_cast<uint64_t>(frame) + 1);
++				const int queued = queuedUpdates(SDL_PEEKEVENT);
++				if (!posted || queued < 0 || queued > 1)
++				{
++					producerOK = false;
++					break;
++				}
++			}
++			producerDone = true;
++		});
++
++		bool renderOK = true;
++		int presentations = 0;
++		int renderedPixels = 0;
++		while (!producerDone || SDL_HasEvent(update))
++		{
++			SDL_Event event{};
++			if (!SDL_WaitEventTimeout(&event, 100) || event.type != update)
++				continue;
++			int calls = 0;
++			const bool handled = updates.handle(generation, [&](const sdl::PaintDamage& damage) {
++				++calls;
++				if (!damage.rectangles.empty())
++				{
++					for (const auto& rect : damage.rectangles)
++						renderedPixels += rect.w * rect.h;
++					++presentations;
++					std::this_thread::sleep_for(16'700us);
++				}
++				return true;
++			});
++			renderOK &= handled && calls == 1;
++		}
++		producer.join();
++		return expect(producerOK, "could not post a frame or more than one update was queued") &&
++		       expect(renderOK, "an update did not return after a single render call") &&
++		       expect(renderedPixels == frames, "some frame damage was lost or drawn twice") &&
++		       expect(presentations > 0 && presentations < frames,
++		              "70 fps was not coalesced with a 16.7 ms presentation delay");
++	}
++}
++
++int main()
++{
++	SDL_SetMainReady();
++	if (!SDL_Init(SDL_INIT_EVENTS))
++	{
++		std::fprintf(stderr, "Cannot initialize SDL events (%s)\n", SDL_GetError());
++		return EXIT_FAILURE;
++	}
++	const bool success = testBatch() && testOverload();
++	SDL_Quit();
++	return success ? EXIT_SUCCESS : EXIT_FAILURE;
++}

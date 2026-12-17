@@ -1,0 +1,84 @@
+From ab601c18bddc0345309d12d8f8f1c6dea7e1fc1b Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:06:10 +0800
+Subject: [PATCH 060/100] Log ignored Cocoa RemoteApp display events
+
+---
+ client/SDL/SDL3/sdl_context.cpp | 25 +++++++++++++++++++++++++
+ client/SDL/SDL3/sdl_context.hpp |  1 +
+ client/SDL/SDL3/sdl_utils.cpp   |  6 +++++-
+ 3 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 2667501dd6f5..9a662c3e9156 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -54,6 +54,7 @@
+ #include <freerdp/log.h>
+ 
+ #define DESKTOP_STARTUP_TAG CLIENT_TAG("sdl.desktop-startup")
++#define DISPLAY_TAG CLIENT_TAG("sdl.display")
+ 
+ static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
+ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
+@@ -1971,6 +1972,30 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 
+ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
+ {
++	if (sdl::utils::isCocoaDriver() &&
++	    freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode))
++	{
++		/* A display can disappear before its event is handled. RemoteApp uses one
++		 * desktop backing window and needs neither a remap nor a display lookup. */
++		++_ignoredRemoteAppDisplayEvents;
++		if (WLog_IsLevelActive(WLog_Get(DISPLAY_TAG), WLOG_DEBUG))
++		{
++			const auto visibleFullscreen =
++			    std::count_if(_windows.begin(), _windows.end(), [](const auto& entry)
++			    {
++				    constexpr auto offscreen = SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED;
++				    const auto flags = SDL_GetWindowFlags(entry.second.window());
++				    return (flags & SDL_WINDOW_FULLSCREEN) && !(flags & offscreen);
++			    });
++			WLog_DBG(DISPLAY_TAG,
++			         "RemoteApp display ignored event=%s display=%" PRIu32 " count=%" PRIu64
++			         " desktopWindows=%" PRIuz " visibleFullscreen=%" PRIuz " connected=%d",
++			         sdl::utils::toString(ev.type).c_str(), ev.displayID, _ignoredRemoteAppDisplayEvents,
++			         _windows.size(), static_cast<size_t>(visibleFullscreen), isConnected() ? 1 : 0);
++		}
++		return true;
++	}
++
+ 	if (!getDisplayChannelContext().handleEvent(ev))
+ 		return false;
+ 
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 2ac9fab876e1..3f01ead2c4e7 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -288,6 +288,7 @@ class SdlContext
+ 		}
+ 	};
+ 	std::optional<StartupDamage> _desktopStartupDamage; /* SDL thread, debug only */
++	uint64_t _ignoredRemoteAppDisplayEvents = 0; /* SDL thread */
+ 	/* SDL */
+ 	bool _fullscreen = false;
+ 	bool _resizeable = false;
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 7c5bfe350b84..54d377b8f87e 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -284,8 +284,12 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_DISPLAY_REMOVED);
+ 			EV_CASE_STR(SDL_EVENT_DISPLAY_MOVED);
+ 			EV_CASE_STR(SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED);
+-#if SDL_VERSION_ATLEAST(3, 4, 0)
++			EV_CASE_STR(SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED);
++			EV_CASE_STR(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED);
++#if SDL_VERSION_ATLEAST(3, 3, 2)
+ 			EV_CASE_STR(SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED);
++#endif
++#if SDL_VERSION_ATLEAST(3, 4, 0)
+ 			EV_CASE_STR(SDL_EVENT_SCREEN_KEYBOARD_SHOWN);
+ 			EV_CASE_STR(SDL_EVENT_SCREEN_KEYBOARD_HIDDEN);
+ 			EV_CASE_STR(SDL_EVENT_PINCH_BEGIN);

@@ -1,0 +1,242 @@
+From 99b06ccb2a58d2bd77a70473d9340d449fad5634 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:21:45 +0800
+Subject: [PATCH 070/100] Seed rebuilt SDL GDI textures with the full source
+ frame
+
+---
+ client/SDL/SDL3/CMakeLists.txt                |   4 +
+ client/SDL/SDL3/sdl_window.cpp                |  33 +++---
+ client/SDL/SDL3/sdl_window.hpp                |   9 +-
+ .../SDL3/test/TestSoleilSdlWindowUpload.cpp   | 111 ++++++++++++++++++
+ 4 files changed, 141 insertions(+), 16 deletions(-)
+ create mode 100644 client/SDL/SDL3/test/TestSoleilSdlWindowUpload.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 92e3d07e3916..3b91dbb3f50d 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -239,6 +239,10 @@ add_subdirectory(man)
+ if(BUILD_TESTING)
+   add_executable(TestSoleilRailPresent test/TestSoleilRailPresent.cpp)
+   add_test(NAME TestSoleilRailPresent COMMAND TestSoleilRailPresent)
++  add_executable(TestSoleilSdlWindowUpload test/TestSoleilSdlWindowUpload.cpp sdl_window.cpp sdl_utils.cpp)
++  target_link_libraries(TestSoleilSdlWindowUpload PRIVATE SDL3::SDL3 freerdp winpr)
++  add_test(NAME TestSoleilSdlWindowUpload COMMAND TestSoleilSdlWindowUpload)
++  set_tests_properties(TestSoleilSdlWindowUpload PROPERTIES SKIP_RETURN_CODE 77)
+   add_executable(TestSoleilRailVisibility test/TestSoleilRailVisibility.cpp)
+   target_link_libraries(TestSoleilRailVisibility PRIVATE SDL3::Headers)
+   add_test(NAME TestSoleilRailVisibility COMMAND TestSoleilRailVisibility)
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index a1a53767a334..9aa4f8c4932a 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -754,12 +754,12 @@ SdlWindow::HighDPIMode SdlWindow::isHighDPIWindowsMode(SDL_Window* window)
+ 	return MODE_WINDOWS;
+ }
+ 
+-/* Lazily create or recreate the persistent streaming GDI texture to match `surface`. */
+-bool SdlWindow::ensureGdiTexture(SDL_Surface* surface)
++/* Seed the entire streaming texture before render paths can reuse it. */
++SdlWindow::GdiTextureState SdlWindow::ensureGdiTexture(SDL_Surface* surface)
+ {
+ 	if (_gdiTexture && (_gdiTextureW == surface->w) && (_gdiTextureH == surface->h) &&
+ 	    (_gdiTextureFormat == surface->format))
+-		return true;
++		return GdiTextureState::Reused;
+ 	if (_gdiTexture)
+ 		SDL_DestroyTexture(_gdiTexture);
+ 	_gdiTexture = SDL_CreateTexture(_renderer, surface->format, SDL_TEXTUREACCESS_STREAMING,
+@@ -767,13 +767,20 @@ bool SdlWindow::ensureGdiTexture(SDL_Surface* surface)
+ 	if (!_gdiTexture)
+ 	{
+ 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_CreateTexture: %s", SDL_GetError());
+-		return false;
++		return GdiTextureState::Failed;
+ 	}
+ 	std::ignore = SDL_SetTextureBlendMode(_gdiTexture, SDL_BLENDMODE_NONE);
++	if (!SDL_UpdateTexture(_gdiTexture, nullptr, surface->pixels, surface->pitch))
++	{
++		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
++		SDL_DestroyTexture(_gdiTexture);
++		_gdiTexture = nullptr;
++		return GdiTextureState::Failed;
++	}
+ 	_gdiTextureW = surface->w;
+ 	_gdiTextureH = surface->h;
+ 	_gdiTextureFormat = surface->format;
+-	return true;
++	return GdiTextureState::Initialized;
+ }
+ 
+ bool SdlWindow::blit(SDL_Surface* surface, const SDL_Rect& srcRect, SDL_Rect& dstRect)
+@@ -788,8 +795,9 @@ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
+ 
+ 	ensureRenderTarget();
+ 
+-	if (!ensureGdiTexture(surface))
+-		return false;
++	const auto texture = ensureGdiTexture(surface);
++	if (texture != GdiTextureState::Reused)
++		return texture == GdiTextureState::Initialized;
+ 
+ 	/* Upload only the dirty region */
+ 	const auto* details = SDL_GetPixelFormatDetails(surface->format);
+@@ -852,15 +860,10 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
+ 		return false;
+ 	ensureRenderTarget();
+ 
+-	const int prevW = _gdiTextureW;
+-	const int prevH = _gdiTextureH;
+-	const auto prevFormat = _gdiTextureFormat;
+-	if (!ensureGdiTexture(surface))
++	const auto texture = ensureGdiTexture(surface);
++	if (texture == GdiTextureState::Failed)
+ 		return false;
+-	/* A recreated texture is empty, so upload even when the content did not change. */
+-	const bool recreated =
+-	    (_gdiTextureW != prevW) || (_gdiTextureH != prevH) || (_gdiTextureFormat != prevFormat);
+-	if ((contentChanged || recreated) &&
++	if (contentChanged && texture == GdiTextureState::Reused &&
+ 	    !SDL_UpdateTexture(_gdiTexture, nullptr, surface->pixels, surface->pitch))
+ 		return false;
+ 
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index ad40fcfc41da..943d769b142f 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -140,9 +140,16 @@ class SdlWindow
+ 	[[nodiscard]] static enum HighDPIMode isHighDPIWindowsMode(SDL_Window* window);
+ 
+   private:
++	enum class GdiTextureState
++	{
++		Failed,
++		Reused,
++		Initialized
++	};
++
+ 	[[nodiscard]] bool copyToBackBuffer();
+ 	void ensureRenderTarget();
+-	bool ensureGdiTexture(SDL_Surface* surface);
++	[[nodiscard]] GdiTextureState ensureGdiTexture(SDL_Surface* surface);
+ 
+ 	SDL_Window* _window = nullptr;
+ 	SDL_Renderer* _renderer = nullptr;
+diff --git a/client/SDL/SDL3/test/TestSoleilSdlWindowUpload.cpp b/client/SDL/SDL3/test/TestSoleilSdlWindowUpload.cpp
+new file mode 100644
+index 000000000000..442d706bc5ad
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilSdlWindowUpload.cpp
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#define SDL_MAIN_HANDLED
++#include <SDL3/SDL_main.h>
++
++#include "../soleil_stats.hpp"
++#include "../sdl_window.hpp"
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <string_view>
++
++/* Presentation metrics are unrelated to the texture contents under test. */
++void soleil::statsPresented(bool, bool)
++{
++}
++
++using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
++using Color = std::array<Uint8, 4>;
++
++static void require(bool condition, const char* message)
++{
++	if (!condition)
++	{
++		std::fprintf(stderr, "%s (%s)\n", message, SDL_GetError());
++		std::exit(EXIT_FAILURE);
++	}
++}
++
++static bool hasDriver(int count, const char* (*name)(int), std::string_view expected)
++{
++	for (int i = 0; i < count; ++i)
++	{
++		if (name(i) == expected)
++			return true;
++	}
++	return false;
++}
++
++static void fill(SDL_Surface* surface, const Color& color)
++{
++	const auto mapped = SDL_MapSurfaceRGBA(surface, color[0], color[1], color[2], color[3]);
++	require(SDL_FillSurfaceRect(surface, nullptr, mapped), "fill the source pixels");
++}
++
++static void expectPixel(SDL_Surface* surface, int x, int y, const Color& expected,
++                        const char* message)
++{
++	Color actual{};
++	require(SDL_ReadSurfacePixel(surface, x, y, &actual[0], &actual[1], &actual[2], &actual[3]),
++	        "read the rendered pixel");
++	require(actual == expected, message);
++}
++
++int main()
++{
++	SDL_SetMainReady();
++	if (!hasDriver(SDL_GetNumVideoDrivers(), SDL_GetVideoDriver, "dummy") ||
++	    !hasDriver(SDL_GetNumRenderDrivers(), SDL_GetRenderDriver, "software"))
++	{
++		std::puts("SDL dummy video and software rendering are required");
++		return 77;
++	}
++
++	require(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE),
++	        "select headless video");
++	require(SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "software", SDL_HINT_OVERRIDE),
++	        "select software rendering");
++	require(SDL_Init(SDL_INIT_VIDEO), "initialize SDL");
++	{
++		const SDL_Rect full{ 0, 0, 4, 4 };
++		const SDL_Rect dirty{ 1, 1, 1, 1 };
++		auto window = SdlWindow::create(SDL_GetPrimaryDisplay(), "texture test", SDL_WINDOW_HIDDEN,
++		                                full);
++		require(window.renderer(), "create a headless renderer");
++
++		const Surface opaque{ SDL_CreateSurface(full.w, full.h, SDL_PIXELFORMAT_BGRX32),
++			                  SDL_DestroySurface };
++		const Surface alpha{ SDL_CreateSurface(full.w, full.h, SDL_PIXELFORMAT_BGRA32),
++			                 SDL_DestroySurface };
++		require(opaque && alpha, "create sources with and without alpha");
++		constexpr Color initial{ 220, 10, 5, 255 };
++		constexpr Color replacement{ 15, 180, 40, 200 };
++		constexpr Color update{ 30, 60, 230, 128 };
++		fill(opaque.get(), initial);
++		require(window.drawScaledRect(opaque.get(), { 1.0f, 1.0f }, full),
++		        "draw the initial full desktop frame");
++		Surface frame{ SDL_RenderReadPixels(window.renderer(), nullptr), SDL_DestroySurface };
++		require(frame != nullptr, "read the initial frame");
++		expectPixel(frame.get(), 3, 3, initial, "the initial desktop frame covers the window");
++
++		fill(alpha.get(), replacement);
++		require(window.upload(alpha.get(), dirty), "upload a dirty rect after a format change");
++		require(window.render(full, full), "draw the full rebuilt texture");
++		frame.reset(SDL_RenderReadPixels(window.renderer(), nullptr));
++		require(frame != nullptr, "read the rebuilt frame");
++		expectPixel(frame.get(), 1, 1, replacement, "the dirty pixel has the new format");
++		expectPixel(frame.get(), 3, 3, replacement, "the rebuilt texture initializes untouched pixels");
++
++		fill(alpha.get(), update);
++		require(window.upload(alpha.get(), dirty), "upload a dirty rect to an existing texture");
++		require(window.render(full, full), "draw the full reused texture");
++		frame.reset(SDL_RenderReadPixels(window.renderer(), nullptr));
++		require(frame != nullptr, "read the reused frame");
++		expectPixel(frame.get(), 1, 1, update, "the dirty pixel is refreshed");
++		expectPixel(frame.get(), 3, 3, replacement, "reuse only uploads the dirty rectangle");
++	}
++	SDL_Quit();
++	return EXIT_SUCCESS;
++}

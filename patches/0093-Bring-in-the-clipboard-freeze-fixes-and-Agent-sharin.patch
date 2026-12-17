@@ -1,0 +1,1329 @@
+From 2b66b6589152866dd839df67e9cb4803eb6ae901 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:48:24 +0800
+Subject: [PATCH 093/100] Bring in the clipboard freeze fixes and Agent sharing
+
+Squashed from a merge. The merged commits:
+
+- Keep clipboard reads of server data from freezing copy and paste on macOS
+- Announce Mac copies made while a session window is key; offer late replies again
+- Add the capture control command and a 'share with AI' session menu item
+- Add Agent input commands with a numbered grant and an emergency stop
+---
+ client/SDL/SDL3/CMakeLists.txt            |   4 +
+ client/SDL/SDL3/sdl_clip.cpp              | 316 ++++++++++++++++++--
+ client/SDL/SDL3/sdl_clip.hpp              |  37 +++
+ client/SDL/SDL3/sdl_context.cpp           |  28 ++
+ client/SDL/SDL3/sdl_context.hpp           |   2 +
+ client/SDL/SDL3/sdl_input.cpp             |   3 +
+ client/SDL/SDL3/soleil_control.cpp        | 346 +++++++++++++++++++++-
+ client/SDL/SDL3/soleil_control.hpp        |  61 ++++
+ client/SDL/SDL3/soleil_menu_mac.mm        |  37 ++-
+ client/SDL/SDL3/soleil_pasteboard_mac.hpp |  21 ++
+ client/SDL/SDL3/soleil_pasteboard_mac.mm  |  45 +++
+ 11 files changed, 870 insertions(+), 30 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_pasteboard_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_pasteboard_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 7cf27fb1b10c..eaac9ca32d2e 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -208,6 +208,10 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_IME)
+   set_source_files_properties(soleil_ime_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_link_libraries(${MODULE_NAME} PRIVATE "-framework Carbon")
++  target_sources(${MODULE_NAME} PRIVATE soleil_pasteboard_mac.mm soleil_pasteboard_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_PASTEBOARD)
++  set_source_files_properties(soleil_pasteboard_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_link_libraries(${MODULE_NAME} PRIVATE "-framework UniformTypeIdentifiers")
+   target_sources(${MODULE_NAME} PRIVATE soleil_shortcuts_mac.mm soleil_shortcuts_mac.hpp soleil_shortcut_keys.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_SYSTEM_SHORTCUTS)
+   # The parent SDL project enables CXX. Select Apple's Objective-C++ dialect for this source alone.
+diff --git a/client/SDL/SDL3/sdl_clip.cpp b/client/SDL/SDL3/sdl_clip.cpp
+index 78e5aa4d4fe6..668594b384ea 100644
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -26,13 +26,18 @@
+ #include <algorithm>
+ #include <utility>
+ #include <cstring>
++#include <cstdlib>
+ 
+ #include <winpr/wlog.h>
+ #include <winpr/image.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <string_view>
+ #include "sdl_clip.hpp"
+ #include "sdl_context.hpp"
++#if defined(WITH_SOLEIL_MAC_PASTEBOARD)
++#include "soleil_pasteboard_mac.hpp"
++#endif
+ 
+ #if defined(__EMSCRIPTEN__)
+ #include <mutex>
+@@ -62,8 +67,14 @@ static const char* first_announcement[] = {
+ 	static std::vector<const char*> values;
+ 	if (values.empty())
+ 	{
++#if defined(__APPLE__)
++		/* The X11 target names mean nothing on macOS. Offered there, they only become extra
++		 * pasteboard types that system readers fetch one by one, each a server round trip. */
++		values = std::vector<const char*>({ mime_text_utf8, mime_text_plain });
++#else
+ 		values = std::vector<const char*>(
+ 		    { mime_text_utf8, "UTF8_STRING", mime_text_plain, "COMPOUND_TEXT", "TEXT", "STRING" });
++#endif
+ 	}
+ 	return values;
+ }
+@@ -149,6 +160,11 @@ static const char s_mime_rtf[] = "text/rtf";
+  * own ClipDataCb when we are the owner. */
+ [[nodiscard]] static std::vector<std::string> localMimeTypes()
+ {
++#if defined(WITH_SOLEIL_MAC_PASTEBOARD)
++	/* SDL refreshes its cached list only when one of its windows becomes key: a copy made while
++	 * the session window stays key would be missed, and our own offer would look current. */
++	return soleil::pasteboardMimeTypes();
++#endif
+ 	std::vector<std::string> list;
+ 	size_t count = 0;
+ 	auto mimes = SDL_GetClipboardMimeTypes(&count);
+@@ -286,8 +302,13 @@ bool sdlClip::cancelFileTransfer(uint32_t job)
+ #endif
+ }
+ 
++/* Pushed by pollTimer; compared by address. */
++static const char* s_poll_marker[] = { "x-soleil-poll-local-clipboard" };
++
+ sdlClip::~sdlClip()
+ {
++	if (_poll_timer)
++		SDL_RemoveTimer(_poll_timer);
+ #if defined(__EMSCRIPTEN__)
+ 	{
+ 		std::scoped_lock web(s_web_lock);
+@@ -320,6 +341,10 @@ bool sdlClip::init(CliprdrClientContext* clip)
+ 	}
+ #endif
+ 
++#if defined(WITH_SOLEIL_MAC_PASTEBOARD)
++	if (!_poll_timer && (SDL_WasInit(SDL_INIT_EVENTS) != 0))
++		_poll_timer = SDL_AddTimer(500, sdlClip::pollTimer, this);
++#endif
+ 	return cliprdr_file_context_init(_file, _ctx);
+ }
+ 
+@@ -361,7 +386,15 @@ bool sdlClip::ownsClipboard() const
+ 
+ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ {
+-	std::unique_ptr<char*, decltype(&SDL_free)> current(nullptr, SDL_free);
++	if (ev.owner && (ev.num_mime_types == 1) && ev.mime_types &&
++	    (ev.mime_types[0] == s_poll_marker[0]))
++	{
++		pollLocalClipboard();
++		return true;
++	}
++
++	std::vector<std::string> currentNames;
++	std::vector<const char*> current;
+ 	const char** mime_types = ev.mime_types;
+ 	size_t nformats = WINPR_ASSERTING_INT_CAST(size_t, ev.num_mime_types);
+ 	bool connected = false;
+@@ -373,8 +406,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 	{
+ 		if (strcmp(first_announcement[0], ev.mime_types[0]) == 0)
+ 		{
+-			current.reset(SDL_GetClipboardMimeTypes(&nformats));
+-			mime_types = const_cast<const char**>(current.get());
++			currentNames = localMimeTypes();
++			for (const auto& name : currentNames)
++				current.push_back(name.c_str());
++			nformats = current.size();
++			mime_types = current.empty() ? nullptr : current.data();
+ 			if (!mime_types)
+ 				nformats = 0;
+ 		}
+@@ -396,20 +432,12 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 		if (mimes.empty())
+ 			return true;
+ 
+-		std::vector<const char*> cmimes;
+-		cmimes.reserve(mimes.size());
+-		for (const auto& m : mimes)
+-			cmimes.push_back(m.c_str());
+-
+-		/* Server files need native clipboard items on some platforms (macOS), which only the
+-		 * file context can offer. It requests the data with ClipDataCb like SDL does. */
+-		if (cliprdr_file_context_set_local_clipboard_data(_file, sdlClip::ClipDataCb, this,
+-		                                                  cmimes.data(), cmimes.size()))
+-			return true;
+-
+-		/* SDL copies the mime type strings */
+-		return SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this, cmimes.data(),
+-		                            cmimes.size());
++		{
++			std::scoped_lock lock(_lock);
++			_published_mimes = mimes;
++			_published_gen = _offer_gen;
++		}
++		return publishOffer(mimes);
+ 	}
+ 
+ 	if (ev.timestamp == _last_timestamp)
+@@ -429,6 +457,17 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 		return true;
+ 	}
+ 
++#if defined(WITH_SOLEIL_MAC_PASTEBOARD)
++	/* pollLocalClipboard may have announced this copy already; SDL reports it again when a
++	 * session window becomes key. */
++	const long pasteboardCount = soleil::pasteboardChangeCount();
++	if (pasteboardCount == _announced_count)
++	{
++		WLog_Print(_log, WLOG_DEBUG, "local clipboard %ld already announced", pasteboardCount);
++		return true;
++	}
++#endif
++
+ 	{
+ 		ClipboardLockGuard systemlock(_system);
+ 		std::scoped_lock lock(_lock);
+@@ -562,7 +601,100 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 
+ 	WINPR_ASSERT(_ctx);
+ 	WINPR_ASSERT(_ctx->ClientFormatList);
+-	return _ctx->ClientFormatList(_ctx, &formatList) == CHANNEL_RC_OK;
++	if (_ctx->ClientFormatList(_ctx, &formatList) != CHANNEL_RC_OK)
++		return false;
++#if defined(WITH_SOLEIL_MAC_PASTEBOARD)
++	_announced_count = pasteboardCount;
++#endif
++	return true;
++}
++
++bool sdlClip::publishOffer(const std::vector<std::string>& mimes)
++{
++	std::vector<const char*> cmimes;
++	cmimes.reserve(mimes.size());
++	for (const auto& m : mimes)
++		cmimes.push_back(m.c_str());
++
++	/* Server files need native clipboard items on some platforms (macOS), which only the
++	 * file context can offer. It requests the data with ClipDataCb like SDL does. */
++	if (cliprdr_file_context_set_local_clipboard_data(_file, sdlClip::ClipDataCb, this,
++	                                                  cmimes.data(), cmimes.size()))
++		return true;
++
++	/* SDL copies the mime type strings */
++	return SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this, cmimes.data(),
++	                            cmimes.size());
++}
++
++void sdlClip::republishOffer()
++{
++	std::vector<std::string> mimes;
++	{
++		ClipboardLockGuard systemlock(_system);
++		std::scoped_lock lock(_lock);
++		if (!_ctx || _published_mimes.empty() || (_published_gen != _offer_gen))
++			return;
++		mimes = _published_mimes;
++	}
++	/* A local copy since then owns the clipboard now: leave it alone. */
++	if (!ownsClipboard())
++	{
++		WLog_Print(_log, WLOG_DEBUG, "local clipboard changed, not offering server data again");
++		return;
++	}
++	WLog_Print(_log, WLOG_INFO, "offering the server data again with the late reply");
++	if (!publishOffer(mimes))
++		WLog_Print(_log, WLOG_WARN, "offering the server data again failed");
++}
++
++Uint32 sdlClip::pollTimer(void* userdata, [[maybe_unused]] SDL_TimerID timerID, Uint32 interval)
++{
++	WINPR_UNUSED(userdata);
++	/* Only queue a check: the pasteboard and the clipboard state belong to the main thread. */
++	SDL_Event ev = {};
++	ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;
++	ev.clipboard.owner = true;
++	ev.clipboard.timestamp = SDL_GetTicksNS();
++	ev.clipboard.num_mime_types = 1;
++	ev.clipboard.mime_types = s_poll_marker;
++	std::ignore = SDL_PushEvent(&ev);
++	return interval;
++}
++
++void sdlClip::pollLocalClipboard()
++{
++#if defined(WITH_SOLEIL_MAC_PASTEBOARD)
++	/* SDL notices a pasteboard change only when a session window becomes key. Cover the time a
++	 * window stays key: a paste from the iPhone, a clipboard manager, a script. */
++	if (!_sync || !SDL_GetKeyboardFocus())
++		return;
++	const long count = soleil::pasteboardChangeCount();
++	if (count == _seen_count)
++		return;
++	_seen_count = count;
++	if (count == _announced_count)
++		return;
++	{
++		std::scoped_lock lock(_lock);
++		if (!_ctx)
++			return;
++	}
++	/* Our own offer of server data, set by us or by the pasteboard agent */
++	if (hasMime(soleil::pasteboardMimeTypes(), _mime_uuid.c_str()))
++		return;
++
++	WLog_Print(_log, WLOG_DEBUG, "local clipboard %ld changed while a session window was key",
++	           count);
++	SDL_ClipboardEvent ev = {};
++	ev.type = SDL_EVENT_CLIPBOARD_UPDATE;
++	ev.owner = true;
++	ev.timestamp = SDL_GetTicksNS();
++	ev.num_mime_types = ARRAYSIZE(first_announcement);
++	ev.mime_types = first_announcement;
++	if (!handleEvent(ev))
++		WLog_Print(_log, WLOG_WARN, "announcing the local clipboard failed");
++#endif
+ }
+ 
+ UINT sdlClip::MonitorReady(CliprdrClientContext* context, const CLIPRDR_MONITOR_READY* monitorReady)
+@@ -580,6 +712,8 @@ UINT sdlClip::MonitorReady(CliprdrClientContext* context, const CLIPRDR_MONITOR_
+ 		return ret;
+ 
+ 	clipboard->_sync = true;
++	/* a new channel (reconnect): the server knows nothing of the local clipboard yet */
++	clipboard->_announced_count = -1;
+ 	SDL_Event ev = {};
+ 	ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;
+ 	ev.clipboard.owner = true;
+@@ -616,6 +750,7 @@ void sdlClip::clearServerFormats()
+ 		std::scoped_lock lock(_lock);
+ 		_serverFormats.clear();
+ 		_cache_data.clear();
++		_offer_gen++;
+ 		/* The WinPR clipboard may still hold local data converted for an earlier server request.
+ 		 * ClipDataCb() would hand that out instead of requesting the new server data. */
+ 		ClipboardEmpty(_system);
+@@ -655,6 +790,7 @@ UINT sdlClip::SendDataRequest(uint32_t formatID, const std::string& mime)
+ 	const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 }, formatID };
+ 
+ 	_request_queue.emplace(formatID, mime);
++	_request_queue.back().setOffer(_offer_gen);
+ 
+ 	WINPR_ASSERT(_ctx);
+ 	WINPR_ASSERT(_ctx->ClientFormatDataRequest);
+@@ -1302,6 +1438,15 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
+ 		           ClipboardGetFormatName(clipboard->_system, srcFormatId), srcFormatId);
+ 	} while (false);
+ 
++	if (clipboard->_request_queue.front().abandoned())
++	{
++		/* Nobody waits for this one any more (the local read timed out): keep what came for
++		 * the next read, and do not wake a later read with a reply that is not its own. */
++		clipboard->keepLateReply(clipboard->_request_queue.front());
++		clipboard->_request_queue.pop();
++		return CHANNEL_RC_OK;
++	}
++
+ 	if (!SetEvent(clipboard->_event))
+ 	{
+ 		WLog_Print(clipboard->_log, WLOG_ERROR, "error when setting clipboard event");
+@@ -1344,6 +1489,10 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
+ 			return cache->second.ptr.get();
+ 		}
+ 
++		/* Our own marker type carries no data: never ask the server for it. */
++		if (clip->_mime_uuid == mime_type)
++			return nullptr;
++
+ 		auto formatID = clip->serverIdForMime(mime_type);
+ 
+ 		/* Can we convert the data from existing formats in the clibpard? */
+@@ -1365,6 +1514,25 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
+ 			}
+ 		}
+ 
++		/* No server format holds this type: asking would send a request for format 0, which
++		 * the server can only refuse, and the caller would wait a round trip for nothing. */
++		if (formatID == 0)
++		{
++			WLog_Print(clip->_log, WLOG_DEBUG, "no server format for %s, not requesting",
++			           mime_type);
++			return nullptr;
++		}
++
++		/* This runs on the main thread, and on macOS inside the pasteboard server's call: while
++		 * it waits, copying and pasting stall in every application. When the server has not
++		 * answered an earlier request yet, a new one would only queue behind it, so fail now. */
++		if (clip->serverOwesReply())
++		{
++			WLog_Print(clip->_log, WLOG_DEBUG,
++			           "server has not answered an earlier request, not requesting %s", mime_type);
++			return nullptr;
++		}
++
+ 		WLog_Print(clip->_log, WLOG_DEBUG, "requesting format %s [%s 0x%08" PRIx32 "]", mime_type,
+ 		           ClipboardGetFormatName(clip->_system, formatID), formatID);
+ 
+@@ -1389,20 +1557,26 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
+ 	{
+ 		HANDLE hdl[2] = { freerdp_abort_event(clip->_sdl->context()), clip->_event };
+ 
+-		const UINT32 timeout =
+-		    freerdp_settings_get_uint32(clip->_sdl->context()->settings, FreeRDP_TcpAckTimeout);
++		const UINT32 timeout = localReadTimeout(clip->_sdl->context()->settings);
+ 		DWORD status = WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, timeout);
+ 
+ 		if (status != WAIT_OBJECT_0 + 1)
+ 		{
+ 			std::scoped_lock lock(clip->_lock);
+ 			clip->_reading_server = false;
+-			if (!clip->_request_queue.empty())
+-				clip->_request_queue.pop();
+-
+ 			if (status == WAIT_TIMEOUT)
+-				WLog_Print(clip->_log, WLOG_ERROR,
+-				           "no reply in 10 seconds, returning empty content");
++			{
++				/* Leave the request queued: the server answers requests in order, so its reply
++				 * still has to be matched to this request and not to the next one. */
++				if (!clip->_request_queue.empty())
++					clip->_request_queue.back().abandon(GetTickCount64());
++				WLog_Print(clip->_log, WLOG_WARN,
++				           "no reply for %s in %" PRIu32
++				           " ms, returning empty content; the reply is kept for the next read",
++				           mime_type, timeout);
++			}
++			else if (!clip->_request_queue.empty())
++				clip->_request_queue.pop();
+ 
+ 			return nullptr;
+ 		}
+@@ -1543,6 +1717,98 @@ void ClipRequest::setSuccess(bool status)
+ 	_success = status;
+ }
+ 
++void ClipRequest::abandon(uint64_t now)
++{
++	_abandoned = true;
++	_abandonedAt = now;
++}
++
++bool ClipRequest::abandoned() const
++{
++	return _abandoned;
++}
++
++void ClipRequest::setOffer(uint64_t offer)
++{
++	_offer = offer;
++}
++
++uint64_t ClipRequest::offer() const
++{
++	return _offer;
++}
++
++uint64_t ClipRequest::abandonedAt() const
++{
++	return _abandonedAt;
++}
++
++/* How long a local read of server data may wait on the main thread. Upstream waits the TCP ACK
++ * timeout (9 s or more); on macOS the whole system's copy and paste waits with it. */
++UINT32 sdlClip::localReadTimeout(rdpSettings* settings)
++{
++	UINT32 timeout = 2500;
++	if (const char* env = std::getenv("SOLEIL_CLIP_WAIT_MS"))
++	{
++		char* end = nullptr;
++		const unsigned long value = strtoul(env, &end, 10);
++		if (end && (*end == '\0') && (value >= 100) && (value <= 60000))
++			timeout = static_cast<UINT32>(value);
++	}
++	const UINT32 ack = freerdp_settings_get_uint32(settings, FreeRDP_TcpAckTimeout);
++	if ((ack > 0) && (ack < timeout))
++		timeout = ack;
++	return timeout;
++}
++
++bool sdlClip::serverOwesReply()
++{
++	/* A server that never answers would otherwise block every later read: after this long,
++	 * assume the reply is lost. If it still comes, it is taken for the next request's. */
++	static constexpr uint64_t giveUpMs = 30000;
++	while (!_request_queue.empty() && _request_queue.front().abandoned())
++	{
++		const uint64_t age = GetTickCount64() - _request_queue.front().abandonedAt();
++		if (age < giveUpMs)
++			return true;
++		WLog_Print(_log, WLOG_WARN, "no reply for %s after %" PRIu64 " ms, forgetting the request",
++		           _request_queue.front().mime().c_str(), age);
++		_request_queue.pop();
++	}
++	return false;
++}
++
++void sdlClip::keepLateReply(const ClipRequest& request)
++{
++	const auto mime = request.mime();
++	if (!request.success() || (request.offer() != _offer_gen))
++	{
++		WLog_Print(_log, WLOG_INFO, "late clipboard reply for %s dropped (%s)", mime.c_str(),
++		           request.success() ? "the server offers other data now" : "refused");
++		return;
++	}
++	uint32_t len = 0;
++	auto data = ClipboardGetData(_system, ClipboardRegisterFormat(_system, mime.c_str()), &len);
++	if (!data)
++	{
++		WLog_Print(_log, WLOG_INFO, "late clipboard reply for %s could not be converted",
++		           mime.c_str());
++		return;
++	}
++	auto ptr = std::shared_ptr<void>(data, free);
++	if (mime_is_text(mime) || (mime == s_mime_rtf))
++		len = textLength(data, len);
++	_cache_data.emplace(mime, cache_entry{ len, ptr });
++	WLog_Print(_log, WLOG_INFO, "late clipboard reply for %s kept for the next read (%" PRIu32
++	           " bytes)", mime.c_str(), len);
++
++	/* macOS remembers the empty answer the timed-out read gave, and does not ask again for the
++	 * same pasteboard item. A fresh offer of the same data makes the next paste ask again. */
++	if (!SDL_RunOnMainThread([](void* userdata)
++	                         { static_cast<sdlClip*>(userdata)->republishOffer(); }, this, false))
++		WLog_Print(_log, WLOG_WARN, "could not queue offering the server data again");
++}
++
+ CliprdrFormat::CliprdrFormat(uint32_t formatID, const char* formatName) : _formatID(formatID)
+ {
+ 	if (formatName)
+diff --git a/client/SDL/SDL3/sdl_clip.hpp b/client/SDL/SDL3/sdl_clip.hpp
+index 550b44e4ec68..72324b0fe20b 100644
+--- a/client/SDL/SDL3/sdl_clip.hpp
++++ b/client/SDL/SDL3/sdl_clip.hpp
+@@ -54,10 +54,22 @@ class ClipRequest
+ 	[[nodiscard]] bool success() const;
+ 	void setSuccess(bool status);
+ 
++	/* A local read stopped waiting for this request. Its reply, when it comes, is kept for the
++	 * next read of the same offer instead of being handed to a later request. */
++	void abandon(uint64_t now);
++	[[nodiscard]] bool abandoned() const;
++	/* which server offer (sdlClip::_offer_gen) the request was sent for */
++	void setOffer(uint64_t offer);
++	[[nodiscard]] uint64_t offer() const;
++	[[nodiscard]] uint64_t abandonedAt() const;
++
+   private:
+ 	uint32_t _format;
+ 	std::string _mime;
+ 	bool _success;
++	bool _abandoned = false;
++	uint64_t _offer = 0;
++	uint64_t _abandonedAt = 0;
+ };
+ 
+ class CliprdrFormat
+@@ -129,6 +141,19 @@ class sdlClip
+ 	[[nodiscard]] bool contains(const char** mime_types, Sint32 count);
+ 	[[nodiscard]] bool ownsClipboard() const;
+ 
++	/* _lock held: the server still owes the reply to a request a local read gave up on */
++	[[nodiscard]] bool serverOwesReply();
++	void keepLateReply(const ClipRequest& request);
++	/* main thread: hand SDL (and through it the local clipboard) the server's offer */
++	[[nodiscard]] bool publishOffer(const std::vector<std::string>& mimes);
++	/* main thread: offer the same server data again, so a reader that got nothing while its
++	 * reply was late asks again and gets the reply kept for it */
++	void republishOffer();
++	/* main thread, macOS: announce a local copy that SDL did not report (see pollLocalClipboard) */
++	void pollLocalClipboard();
++	static Uint32 SDLCALL pollTimer(void* userdata, SDL_TimerID timerID, Uint32 interval);
++	[[nodiscard]] static UINT32 localReadTimeout(rdpSettings* settings);
++
+ 	[[nodiscard]] static UINT MonitorReady(CliprdrClientContext* context,
+ 	                                       const CLIPRDR_MONITOR_READY* monitorReady);
+ 
+@@ -188,6 +213,18 @@ class sdlClip
+ 	 * waiting for the server (a local application is reading our offer of server data) */
+ 	std::deque<uint32_t> _server_requests;
+ 	bool _reading_server = false;
++	/* guarded by _lock: bumped whenever the server data on offer changes, so a late reply for
++	 * an earlier offer is not kept for the current one */
++	uint64_t _offer_gen = 0;
++	/* guarded by _lock: the mime types last handed to SDL for the server's offer, and which
++	 * offer they belong to */
++	std::vector<std::string> _published_mimes;
++	uint64_t _published_gen = 0;
++	/* main thread only: the pasteboard change count last looked at, and the one last announced
++	 * to the server (-1: announce whatever the next update holds) */
++	long _seen_count = -1;
++	std::atomic<long> _announced_count = -1;
++	SDL_TimerID _poll_timer = 0;
+ 	std::string _uuid;
+ 	std::string _mime_uuid;
+ };
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index a5925f4898f9..3b42979f37a3 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -351,6 +351,17 @@ BOOL SdlContext::preConnect(freerdp* instance)
+ 	soleil::emit("\"type\":\"connecting\"");
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	sdl->_control.connectToParent();
++	sdl->_control.setCaptureProbe(
++	    [sdl]()
++	    {
++		    auto* ctx = sdl->context();
++		    soleil::CaptureState state;
++		    state.layout = sdl->_primaryGeneration.load();
++		    state.frame = sdl->_paintSequence.load();
++		    state.paused = ctx->gdi && ctx->gdi->suppressOutput;
++		    state.desktop = !freerdp_settings_get_bool(ctx->settings, FreeRDP_RemoteApplicationMode);
++		    return state;
++	    });
+ 	sdl->_keyboardUnicodeRequested = freerdp_settings_get_bool(settings, FreeRDP_UnicodeInput);
+ 	// Negotiate Unicode for the explicit type-text command while keeping normal SDL key handling.
+ 	if (sdl->_control.active() && !freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
+@@ -974,6 +985,7 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 		rects.push_back({ rgn.x, rgn.y, rgn.w, rgn.h });
+ 	}
+ 
++	sdl->_paintSequence.fetch_add(1);
+ 	sdl->_rail.captureLegacyPrimary(gdi->primary_buffer, gdi->stride,
+ 	                                { static_cast<int>(gdi->width), static_cast<int>(gdi->height) },
+ 	                                rects);
+@@ -2654,9 +2666,17 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 			return handleCocoaReleaseTimeout();
+ 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+ 		case SDL_EVENT_MOUSE_BUTTON_UP:
++#if defined(WITH_SOLEIL_CONTROL)
++			if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && soleil::Control::noteLocalInput())
++				soleil::emit("\"type\":\"ai-user-input\"");
++#endif
+ 			return handleEvent(ev.button);
+ 		case SDL_EVENT_MOUSE_WHEEL:
+ 		{
++#if defined(WITH_SOLEIL_CONTROL)
++			if (soleil::Control::noteLocalInput())
++				soleil::emit("\"type\":\"ai-user-input\"");
++#endif
+ 			const auto& cev = ev.wheel;
+ 			return handleEvent(cev);
+ 		}
+@@ -2669,6 +2689,14 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 		case SDL_EVENT_KEY_UP:
+ 		{
+ 			const auto& cev = ev.key;
++#if defined(WITH_SOLEIL_CONTROL)
++			/* The stop hotkey (⌃⌥⌘.) reports itself, and a modifier alone (⌘Tab away, the start
++			 * of a hotkey) changes nothing; any other press of the user's pauses the agent. */
++			if (ev.type == SDL_EVENT_KEY_DOWN && !cev.repeat && cev.scancode != SDL_SCANCODE_PERIOD &&
++			    (cev.scancode < SDL_SCANCODE_LCTRL || cev.scancode > SDL_SCANCODE_RGUI) &&
++			    soleil::Control::noteLocalInput())
++				soleil::emit("\"type\":\"ai-user-input\"");
++#endif
+ 			return getInputChannelContext().handleEvent(cev);
+ 		}
+ 		case SDL_EVENT_TEXT_EDITING:
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index e772c6b311f7..5870f9e28836 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -269,6 +269,8 @@ class SdlContext
+ 	std::vector<rdpMonitor> _desktopSlotMonitors;
+ 	sdl::PaintUpdates _paintUpdates;
+ 	std::atomic<uint64_t> _primaryGeneration = 0;
++	/* Paints into the desktop buffer, for Soleil's `capture` reply. */
++	std::atomic<uint64_t> _paintSequence = 0;
+ 	struct StartupDamage
+ 	{
+ 		REGION16 region{};
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index bb484921e60f..becf7003388e 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -600,6 +600,9 @@ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ 		case SDL_SCANCODE_RIGHT:
+ 			name = "session-next";
+ 			break;
++		case SDL_SCANCODE_PERIOD:
++			name = "ai-stop";
++			break;
+ 		default:
+ 			if (ev.scancode < SDL_SCANCODE_1 || ev.scancode > SDL_SCANCODE_9)
+ 				return false;
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index a4b02d8c9f72..f3695bdc5f35 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -7,6 +7,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <string_view>
++#include <tuple>
+ 
+ #include <fcntl.h>
+ #include <sys/socket.h>
+@@ -78,6 +79,11 @@ namespace
+ 	}
+ #endif
+ 
++	std::atomic<uint64_t> s_aiGrant{ 0 };
++	std::atomic<Uint64> s_lastLocalInput{ 0 };
++	constexpr size_t MaxAIEvents = 8192;
++	constexpr Uint64 AIScalarIntervalMs = 8;
++
+ 	constexpr size_t MaxLine = 64 * 1024;
+ 	constexpr size_t MaxScalars = 4096;
+ 	constexpr Uint64 ScalarIntervalMs = 8;
+@@ -270,6 +276,10 @@ namespace soleil
+ 		_discardLine = false;
+ 		cancelTyping(nullptr);
+ 		cancelPixelAlignment();
++		/* Without the app nobody can approve AI input any more. Held keys are released on the
++		 * next pump (`_aiKeys` stays) or die with the connection. */
++		s_aiGrant = 0;
++		_ai.reset();
+ 	}
+ 
+ 	bool Control::active() const
+@@ -289,8 +299,11 @@ namespace soleil
+ 		const auto now = SDL_GetTicks();
+ 		const DWORD typingWait = !_typing ? INFINITE :
+ 		    ((now < _typing->nextTick) ? static_cast<DWORD>(_typing->nextTick - now) : 0);
++		DWORD wait = typingWait;
++		if (_ai)
++			wait = std::min<DWORD>(wait, (now < _ai->nextTick) ? static_cast<DWORD>(_ai->nextTick - now) : 0);
+ 		std::lock_guard lock(_pixelMutex);
+-		return _pixelAlignment ? std::min<DWORD>(typingWait, 20) : typingWait;
++		return _pixelAlignment ? std::min<DWORD>(wait, 20) : wait;
+ 	}
+ 
+ 	void Control::pump(rdpContext* context, SDL_Surface* surface, bool connected, bool readable)
+@@ -299,6 +312,11 @@ namespace soleil
+ 			readCommands(context, surface, connected);
+ 		if (_typing && SDL_GetTicks() >= _typing->nextTick)
+ 			sendNextScalar(context, connected);
++		if (_ai && SDL_GetTicks() >= _ai->nextTick)
++			sendNextAI(context, connected);
++		else if (!_ai && (!_aiKeys.empty() || _aiButtons != 0) && connected &&
++		         !freerdp_shall_disconnect_context(context))
++			releaseAI(context); // left held when the app went away
+ 		replyToPixelAlignment(connected);
+ 	}
+ 
+@@ -356,11 +374,20 @@ namespace soleil
+ 		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec" &&
+ 		    name != "drive-add" && name != "drive-remove" && name != "crop-windows" &&
+ 		    name != "rail-activate-app" && name != "rail-activate-window" && name != "rail-dock-managed" &&
+-		    name != "rail-tray-groups" && name != "cancel-clip-transfer")
++		    name != "rail-tray-groups" && name != "cancel-clip-transfer" && name != "capture" &&
++		    name != "ai-grant" && name != "ai-revoke" && name != "ai-input")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+ 		}
++		if (name == "ai-revoke")
++		{
++			/* Always answered, connected or not: the app relies on it to know AI input stopped. */
++			const auto sent = _ai ? _ai->sent : 0;
++			stopAI(context, connected && !freerdp_shall_disconnect_context(context), "revoked");
++			sendLine("{\"id\":" + std::to_string(id) + ",\"ok\":true,\"sent\":" + std::to_string(sent) + "}\n");
++			return;
++		}
+ 		if (!connected || freerdp_shall_disconnect_context(context))
+ 		{
+ 			reply(id, "not-connected");
+@@ -459,6 +486,29 @@ namespace soleil
+ 			error = removeSessionDrive(context, json_string_value(json_object_get(body.get(), "name")));
+ 		else if (name == "screenshot")
+ 			error = saveScreenshot(surface, json_string_value(json_object_get(body.get(), "path")));
++		else if (name == "ai-grant")
++		{
++			const auto* value = json_object_get(body.get(), "grant");
++			const auto grant = json_integer_value(value);
++			if (!json_is_integer(value) || grant <= 0)
++				error = "invalid-argument";
++			else if (static_cast<uint64_t>(grant) != s_aiGrant.load())
++			{
++				stopAI(context, true, "revoked");
++				s_aiGrant = static_cast<uint64_t>(grant);
++			}
++		}
++		else if (name == "ai-input")
++		{
++			error = startAI(context, surface, id, body.get());
++			if (!error)
++				return; // Replied once the last event is sent.
++		}
++		else if (name == "capture")
++		{
++			capture(id, surface, json_string_value(json_object_get(body.get(), "path")));
++			return;
++		}
+ 		else if (name == "keyboard-mode")
+ 		{
+ 			const char* value = json_string_value(json_object_get(body.get(), "mode"));
+@@ -568,8 +618,37 @@ namespace soleil
+ 
+ 	void Control::reply(int64_t id, const char* error)
+ 	{
+-		const std::string message = "{\"id\":" + std::to_string(id) +
+-		    (error ? ",\"ok\":false,\"error\":\"" + std::string(error) + "\"}\n" : ",\"ok\":true}\n");
++		sendLine("{\"id\":" + std::to_string(id) +
++		     (error ? ",\"ok\":false,\"error\":\"" + std::string(error) + "\"}\n" : ",\"ok\":true}\n"));
++	}
++
++	void Control::setCaptureProbe(std::function<CaptureState()> probe)
++	{
++		_captureProbe = std::move(probe);
++	}
++
++	/* Soleil's MCP screenshot: like `screenshot`, but refuses a frame the server has stopped
++	 * updating and answers with what the pixels are (size, buffer generation, paint count), so
++	 * a later click can be checked against the layout it was aimed at. */
++	void Control::capture(int64_t id, SDL_Surface* surface, const char* path)
++	{
++		const auto state = _captureProbe ? _captureProbe() : CaptureState{};
++		if (!state.desktop)
++			return reply(id, "unsupported");
++		if (state.paused)
++			return reply(id, "screen-paused");
++		const auto started = SDL_GetTicksNS();
++		const auto* error = saveScreenshot(surface, path);
++		if (error)
++			return reply(id, error);
++		const auto elapsed = (SDL_GetTicksNS() - started) / 1000000;
++		sendLine("{\"id\":" + std::to_string(id) + ",\"ok\":true,\"width\":" + std::to_string(surface->w) +
++		     ",\"height\":" + std::to_string(surface->h) + ",\"layout\":" + std::to_string(state.layout) +
++		     ",\"frame\":" + std::to_string(state.frame) + ",\"ms\":" + std::to_string(elapsed) + "}\n");
++	}
++
++	void Control::sendLine(const std::string& message)
++	{
+ 		size_t written = 0;
+ 		while (written < message.size())
+ 		{
+@@ -688,4 +767,263 @@ namespace soleil
+ 		if (error)
+ 			reply(id, error);
+ 	}
++	bool Control::noteLocalInput()
++	{
++		if (s_aiGrant.load() == 0)
++			return false;
++		const auto now = SDL_GetTicks();
++		auto last = s_lastLocalInput.load();
++		if (now - last < 500)
++			return false;
++		return s_lastLocalInput.compare_exchange_strong(last, now);
++	}
++
++	/* ai-input: {"grant": G, "layout": L, "events": [...]}, events in desktop pixels:
++	 * move {x,y} · button {b: left|right|middle, down, x, y} · wheel {x, y, delta, h} (positive
++	 * delta scrolls up / right, 120 per notch) · key {sc: RDP scancode with 0x100 for extended,
++	 * down} · text {s} (no control characters) · wait {ms}. Sent in order; the reply comes after
++	 * the last one, or `revoked` when the grant ends first. */
++	const char* Control::startAI(rdpContext* context, SDL_Surface* surface, int64_t id, json_t* body)
++	{
++		if (_ai)
++			return "busy";
++		const auto grant = json_integer_value(json_object_get(body, "grant"));
++		if (grant <= 0 || static_cast<uint64_t>(grant) != s_aiGrant.load())
++			return "revoked";
++		if (!freerdp_is_active_state(context) || freerdp_settings_get_bool(context->settings, FreeRDP_SuspendInput))
++			return "not-connected";
++		const auto state = _captureProbe ? _captureProbe() : CaptureState{};
++		if (!state.desktop)
++			return "unsupported";
++		const auto* layout = json_object_get(body, "layout");
++		if (layout && (!json_is_integer(layout) ||
++		               static_cast<uint64_t>(json_integer_value(layout)) != state.layout))
++			return "stale-layout";
++		if (!surface)
++			return "not-connected";
++		const auto* list = json_object_get(body, "events");
++		if (!json_is_array(list) || json_array_size(list) == 0 || json_array_size(list) > MaxAIEvents)
++			return "invalid-argument";
++
++		const auto inside = [surface](json_int_t x, json_int_t y)
++		{ return x >= 0 && y >= 0 && x < surface->w && y < surface->h; };
++		AIInput input{ id, {}, SDL_GetTicks(), 0 };
++		size_t index = 0;
++		json_t* row = nullptr;
++		json_array_foreach(list, index, row)
++		{
++			const char* type = json_string_value(json_object_get(row, "t"));
++			if (!type)
++				return "invalid-argument";
++			const std::string_view kind(type);
++			const auto x = json_integer_value(json_object_get(row, "x"));
++			const auto y = json_integer_value(json_object_get(row, "y"));
++			AIEvent event;
++			if (kind == "move")
++			{
++				if (!inside(x, y))
++					return "invalid-argument";
++				event.kind = AIEvent::Kind::Move;
++				event.x = static_cast<int32_t>(x);
++				event.y = static_cast<int32_t>(y);
++			}
++			else if (kind == "button")
++			{
++				const char* button = json_string_value(json_object_get(row, "b"));
++				const auto* down = json_object_get(row, "down");
++				if (!button || !json_is_boolean(down) || !inside(x, y))
++					return "invalid-argument";
++				const std::string_view name(button);
++				event.flags = name == "left"     ? PTR_FLAGS_BUTTON1
++				              : name == "right"  ? PTR_FLAGS_BUTTON2
++				              : name == "middle" ? PTR_FLAGS_BUTTON3
++				                                 : 0;
++				if (event.flags == 0)
++					return "invalid-argument";
++				event.kind = AIEvent::Kind::Button;
++				event.down = json_is_true(down);
++				event.x = static_cast<int32_t>(x);
++				event.y = static_cast<int32_t>(y);
++			}
++			else if (kind == "wheel")
++			{
++				auto delta = json_integer_value(json_object_get(row, "delta"));
++				const bool horizontal = json_is_true(json_object_get(row, "h"));
++				if (!inside(x, y) || delta == 0 || delta < -2400 || delta > 2400)
++					return "invalid-argument";
++				/* One PDU carries at most a notch; split larger turns. */
++				while (delta != 0)
++				{
++					const auto step = std::clamp<json_int_t>(delta, -120, 120);
++					delta -= step;
++					AIEvent wheel;
++					wheel.kind = AIEvent::Kind::Wheel;
++					wheel.x = static_cast<int32_t>(x);
++					wheel.y = static_cast<int32_t>(y);
++					wheel.flags = static_cast<uint16_t>(
++					    (horizontal ? PTR_FLAGS_HWHEEL : PTR_FLAGS_WHEEL) |
++					    (step < 0 ? (PTR_FLAGS_WHEEL_NEGATIVE | ((0x100 + step) & 0xFF)) : (step & 0xFF)));
++					input.events.push_back(wheel);
++				}
++				continue;
++			}
++			else if (kind == "key")
++			{
++				const auto scan = json_integer_value(json_object_get(row, "sc"));
++				const auto* down = json_object_get(row, "down");
++				if (scan <= 0 || scan > 0x1FF || !json_is_boolean(down))
++					return "invalid-argument";
++				event.kind = AIEvent::Kind::Key;
++				event.scan = static_cast<uint32_t>(scan);
++				event.down = json_is_true(down);
++			}
++			else if (kind == "text")
++			{
++				const char* text = json_string_value(json_object_get(row, "s"));
++				if (!text || !*text || strlen(text) > MaxScalars * 4)
++					return "invalid-argument";
++				std::vector<WCHAR> units(MaxScalars * 2 + 1);
++				ScopeGuard clearUnits([&]() { SecureZeroMemory(units.data(), units.size() * sizeof(WCHAR)); });
++				const auto length = ConvertUtf8ToWChar(text, units.data(), units.size());
++				if (length <= 0)
++					return "invalid-argument";
++				for (SSIZE_T i = 0; i < length && units[static_cast<size_t>(i)] != 0; ++i)
++				{
++					AIEvent scalar;
++					scalar.kind = AIEvent::Kind::Scalar;
++					scalar.unit = units[static_cast<size_t>(i)];
++					if (scalar.unit < 0x20 || scalar.unit == 0x7F)
++						return "invalid-argument";
++					if (sdl::highSurrogate(scalar.unit) && i + 1 < length)
++						scalar.low = units[static_cast<size_t>(++i)];
++					input.events.push_back(scalar);
++				}
++				continue;
++			}
++			else if (kind == "wait")
++			{
++				const auto ms = json_integer_value(json_object_get(row, "ms"));
++				if (ms < 0 || ms > 2000)
++					return "invalid-argument";
++				event.kind = AIEvent::Kind::Wait;
++				event.ms = static_cast<uint32_t>(ms);
++			}
++			else
++				return "invalid-argument";
++			input.events.push_back(event);
++			if (input.events.size() > MaxAIEvents)
++				return "invalid-argument";
++		}
++		if (input.events.size() > MaxAIEvents)
++			return "invalid-argument";
++		_ai.emplace(std::move(input));
++		return nullptr;
++	}
++
++	void Control::sendNextAI(rdpContext* context, bool connected)
++	{
++		if (!_ai)
++			return;
++		if (!connected || freerdp_shall_disconnect_context(context) || !freerdp_is_active_state(context) ||
++		    freerdp_settings_get_bool(context->settings, FreeRDP_SuspendInput))
++		{
++			stopAI(context, false, "not-connected");
++			return;
++		}
++		auto* input = context->input;
++		for (int budget = 0; budget < 64 && !_ai->events.empty(); ++budget)
++		{
++			const auto event = _ai->events.front();
++			_ai->events.pop_front();
++			bool ok = true;
++			switch (event.kind)
++			{
++				case AIEvent::Kind::Move:
++					ok = freerdp_input_send_mouse_event(input, PTR_FLAGS_MOVE, static_cast<UINT16>(event.x),
++					                                    static_cast<UINT16>(event.y));
++					_aiX = event.x;
++					_aiY = event.y;
++					break;
++				case AIEvent::Kind::Button:
++					ok = freerdp_input_send_mouse_event(
++					    input, static_cast<UINT16>(event.flags | (event.down ? PTR_FLAGS_DOWN : 0)),
++					    static_cast<UINT16>(event.x), static_cast<UINT16>(event.y));
++					_aiX = event.x;
++					_aiY = event.y;
++					if (event.down)
++						_aiButtons |= event.flags;
++					else
++						_aiButtons &= static_cast<uint16_t>(~event.flags);
++					break;
++				case AIEvent::Kind::Wheel:
++					ok = freerdp_input_send_mouse_event(input, event.flags, static_cast<UINT16>(event.x),
++					                                    static_cast<UINT16>(event.y));
++					break;
++				case AIEvent::Kind::Key:
++					ok = freerdp_input_send_keyboard_event_ex(input, event.down, FALSE, event.scan);
++					if (event.down)
++						_aiKeys.insert(event.scan);
++					else
++						_aiKeys.erase(event.scan);
++					break;
++				case AIEvent::Kind::Scalar:
++					ok = sdl::sendPrivateUnicodeScalar(input, event.unit, event.low);
++					break;
++				case AIEvent::Kind::Wait:
++					break;
++			}
++			if (!ok)
++			{
++				stopAI(context, true, "operation-failed");
++				return;
++			}
++			if (event.kind != AIEvent::Kind::Wait)
++				++_ai->sent;
++			if (event.kind == AIEvent::Kind::Wait || event.kind == AIEvent::Kind::Scalar)
++			{
++				_ai->nextTick = SDL_GetTicks() + (event.kind == AIEvent::Kind::Wait ? event.ms : AIScalarIntervalMs);
++				if (!_ai->events.empty())
++					return;
++			}
++		}
++		if (!_ai->events.empty())
++			return;
++		const auto id = _ai->id;
++		const auto sent = _ai->sent;
++		_ai.reset();
++		sendLine("{\"id\":" + std::to_string(id) + ",\"ok\":true,\"sent\":" + std::to_string(sent) + "}\n");
++	}
++
++	void Control::releaseAI(rdpContext* context)
++	{
++		auto* input = context ? context->input : nullptr;
++		for (const auto scan : _aiKeys)
++		{
++			if (input)
++				std::ignore = freerdp_input_send_keyboard_event_ex(input, FALSE, FALSE, scan);
++		}
++		_aiKeys.clear();
++		for (const UINT16 button : { PTR_FLAGS_BUTTON1, PTR_FLAGS_BUTTON2, PTR_FLAGS_BUTTON3 })
++		{
++			if ((_aiButtons & button) && input)
++				std::ignore = freerdp_input_send_mouse_event(input, button, static_cast<UINT16>(_aiX),
++				                                             static_cast<UINT16>(_aiY));
++		}
++		_aiButtons = 0;
++	}
++
++	void Control::stopAI(rdpContext* context, bool connected, const char* error)
++	{
++		s_aiGrant = 0;
++		if (_ai)
++		{
++			const auto id = _ai->id;
++			const auto sent = _ai->sent;
++			_ai.reset();
++			if (error && active())
++				sendLine("{\"id\":" + std::to_string(id) + ",\"ok\":false,\"error\":\"" + error +
++				         "\",\"sent\":" + std::to_string(sent) + "}\n");
++		}
++		releaseAI(connected ? context : nullptr);
++	}
+ } // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_control.hpp b/client/SDL/SDL3/soleil_control.hpp
+index 73d40b62b08d..9c6304021947 100644
+--- a/client/SDL/SDL3/soleil_control.hpp
++++ b/client/SDL/SDL3/soleil_control.hpp
+@@ -4,6 +4,9 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <deque>
++#include <functional>
++#include <set>
+ #include <mutex>
+ #include <optional>
+ #include <string>
+@@ -13,8 +16,19 @@
+ #include <freerdp/freerdp.h>
+ #include <winpr/wtypes.h>
+ 
++typedef struct json_t json_t;
++
+ namespace soleil
+ {
++	/* What a `capture` reply reports next to the pixels (read on the RDP thread). */
++	struct CaptureState
++	{
++		uint64_t layout = 0; /* the desktop buffer's generation: changes on resize or reconnect */
++		uint64_t frame = 0;  /* paints into it so far */
++		bool paused = false; /* the server was asked to stop sending output */
++		bool desktop = true; /* false in RemoteApp mode */
++	};
++
+ 	class Control
+ 	{
+ 	  public:
+@@ -33,12 +47,53 @@ namespace soleil
+ 		void cancelPixelAlignment(const char* error = nullptr);
+ 		[[nodiscard]] bool pixelAlignmentPending(Sint32 serial);
+ 		void finishPixelAlignment(Sint32 serial, const char* error);
++		void setCaptureProbe(std::function<CaptureState()> probe);
++		/* MCP control: true when the user's own key, button or wheel press in a session window
++		 * should be reported (an AI grant is active; at most every 500 ms). Any thread. */
++		[[nodiscard]] static bool noteLocalInput();
++		/* Ends AI input: drops what is queued and releases the keys and buttons it holds. */
++		void stopAI(rdpContext* context, bool connected, const char* error);
+ 
+ 	  private:
+ 		void readCommands(rdpContext* context, SDL_Surface* surface, bool connected);
+ 		void handleLine(rdpContext* context, SDL_Surface* surface, bool connected);
+ 		void reply(int64_t id, const char* error);
+ 		[[nodiscard]] const char* saveScreenshot(SDL_Surface* surface, const char* path);
++		void capture(int64_t id, SDL_Surface* surface, const char* path);
++		[[nodiscard]] const char* startAI(rdpContext* context, SDL_Surface* surface, int64_t id, json_t* body);
++		void sendNextAI(rdpContext* context, bool connected);
++		void releaseAI(rdpContext* context);
++
++		struct AIEvent
++		{
++			enum class Kind : uint8_t
++			{
++				Move,
++				Button,
++				Wheel,
++				Key,
++				Scalar,
++				Wait
++			};
++			Kind kind = Kind::Wait;
++			int32_t x = 0;
++			int32_t y = 0;
++			uint16_t flags = 0;
++			uint32_t scan = 0;
++			bool down = false;
++			WCHAR unit = 0;
++			WCHAR low = 0;
++			uint32_t ms = 0;
++		};
++
++		struct AIInput
++		{
++			int64_t id = 0;
++			std::deque<AIEvent> events;
++			Uint64 nextTick = 0;
++			size_t sent = 0;
++		};
++		void sendLine(const std::string& message);
+ 		[[nodiscard]] const char* startTyping(int64_t id, const char* text);
+ 		void sendNextScalar(rdpContext* context, bool connected);
+ 		[[nodiscard]] const char* startPixelAlignment(int64_t id);
+@@ -72,6 +127,12 @@ namespace soleil
+ 		mutable std::mutex _pixelMutex;
+ 		std::optional<PixelAlignment> _pixelAlignment;
+ 		Sint32 _pixelSerial = 0;
++		std::function<CaptureState()> _captureProbe;
++		std::optional<AIInput> _ai;
++		std::set<uint32_t> _aiKeys;
++		uint16_t _aiButtons = 0;
++		int32_t _aiX = 0;
++		int32_t _aiY = 0;
+ 	};
+ } // namespace soleil
+ 
+diff --git a/client/SDL/SDL3/soleil_menu_mac.mm b/client/SDL/SDL3/soleil_menu_mac.mm
+index 10135f66872a..900f53cee000 100644
+--- a/client/SDL/SDL3/soleil_menu_mac.mm
++++ b/client/SDL/SDL3/soleil_menu_mac.mm
+@@ -21,10 +21,14 @@
+ 		TagPrevious,
+ 		TagNext,
+ 		TagSettings,
+-		TagDevices
++		TagDevices,
++		TagShareWithAI,
++		TagAllowAIControl,
++		TagStopAI
+ 	};
+ 
+ 	std::unique_ptr<soleil::SessionMenuActions> s_actions;
++	id s_stopMonitor = nil;
+ 
+ 	constexpr NSEventModifierFlags hotkeyModifiers =
+ 	    NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
+@@ -112,6 +116,15 @@ - (void)perform:(NSMenuItem*)item
+ 		case TagNext:
+ 			hotkey("session-next");
+ 			break;
++		case TagShareWithAI:
++			hotkey("ai-share");
++			break;
++		case TagAllowAIControl:
++			hotkey("ai-control");
++			break;
++		case TagStopAI:
++			hotkey("ai-stop");
++			break;
+ 		case TagSettings:
+ 		case TagDevices:
+ 		{
+@@ -177,6 +190,24 @@ void installSessionMenu(SessionMenuActions actions)
+ 			s_actions = std::make_unique<SessionMenuActions>(std::move(actions));
+ 			if (!s_target)
+ 				s_target = [SoleilSessionMenu new];
++			/* AppKit turns Cmd+. into a cancel before SDL sees the key, so the Agent stop hotkey
++			 * (Ctrl+Alt+Cmd+.) is caught here, ahead of every other handler, and never reaches the
++			 * remote desktop. */
++			if (!s_stopMonitor)
++			{
++				s_stopMonitor = [NSEvent
++				    addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
++				                                 handler:^NSEvent*(NSEvent* event) {
++					                                 constexpr NSEventModifierFlags mask =
++					                                     hotkeyModifiers | NSEventModifierFlagShift;
++					                                 if (event.keyCode != 47 /* kVK_ANSI_Period */ ||
++					                                     (event.modifierFlags & mask) != hotkeyModifiers)
++						                                 return event;
++					                                 if (!event.isARepeat && s_actions && s_actions->hotkey)
++						                                 s_actions->hotkey("ai-stop");
++					                                 return nil;
++				                                 }];
++			}
+ 			const bool app = s_actions->app;
+ 			const bool keyboard = s_actions->keyboardMode && (s_actions->keyboardMode() >= 0);
+ 
+@@ -237,6 +268,10 @@ void installSessionMenu(SessionMenuActions actions)
+ 				           hotkeyModifiers);
+ 				addSession(session, @"下一个会话", TagNext, keyString(NSRightArrowFunctionKey),
+ 				           hotkeyModifiers);
++				[session addItem:NSMenuItem.separatorItem];
++				addSession(session, @"Agent 分享画面（只读）/ 停止分享", TagShareWithAI);
++				addSession(session, @"允许 Agent 操作此会话…", TagAllowAIControl);
++				addSession(session, @"立即停止 Agent 操作", TagStopAI, @".", hotkeyModifiers);
+ 			}
+ 			if (session.numberOfItems > 0)
+ 				[session addItem:NSMenuItem.separatorItem];
+diff --git a/client/SDL/SDL3/soleil_pasteboard_mac.hpp b/client/SDL/SDL3/soleil_pasteboard_mac.hpp
+new file mode 100644
+index 000000000000..a650a6dbb05f
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_pasteboard_mac.hpp
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++/* The macOS general pasteboard as it is now, read directly.
++ *
++ * SDL caches the pasteboard's types and refreshes them only when one of its windows becomes key,
++ * so a copy made while a session window stays key (pbcopy, a clipboard manager, Universal
++ * Clipboard) is invisible through SDL_GetClipboardMimeTypes. These read the pasteboard itself. */
++
++#include <string>
++#include <vector>
++
++namespace soleil
++{
++	/* NSPasteboard changeCount of the general pasteboard. */
++	[[nodiscard]] long pasteboardChangeCount();
++
++	/* The pasteboard's types the way SDL lists them: per type its preferred MIME type, if it has
++	 * one, then the type identifier itself, and text/uri-list when the pasteboard holds file URLs. */
++	[[nodiscard]] std::vector<std::string> pasteboardMimeTypes();
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_pasteboard_mac.mm b/client/SDL/SDL3/soleil_pasteboard_mac.mm
+new file mode 100644
+index 000000000000..3577c328b40e
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_pasteboard_mac.mm
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_pasteboard_mac.hpp"
++
++#import <AppKit/AppKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++
++namespace soleil
++{
++	long pasteboardChangeCount()
++	{
++		@autoreleasepool
++		{
++			return static_cast<long>([[NSPasteboard generalPasteboard] changeCount]);
++		}
++	}
++
++	std::vector<std::string> pasteboardMimeTypes()
++	{
++		std::vector<std::string> list;
++		@autoreleasepool
++		{
++			NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
++			bool hasTextUri = false;
++			for (NSPasteboardItem* item in [pasteboard pasteboardItems])
++			{
++				for (NSString* type in [item types])
++				{
++					NSString* mime = [[UTType typeWithIdentifier:type] preferredMIMEType];
++					if (mime)
++					{
++						list.emplace_back([mime UTF8String]);
++						if ([mime isEqualToString:@"text/uri-list"])
++							hasTextUri = true;
++					}
++					list.emplace_back([type UTF8String]);
++				}
++			}
++			NSDictionary* options = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
++			if (!hasTextUri && [pasteboard canReadObjectForClasses:@[ [NSURL class] ]
++			                                               options:options])
++				list.emplace_back("text/uri-list");
++		}
++		return list;
++	}
++} // namespace soleil

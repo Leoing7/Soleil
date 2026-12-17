@@ -1,0 +1,1207 @@
+From ee28edc86d326eb2df8e594045f3dda8bdae5c7b Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:00:47 +0800
+Subject: [PATCH 006/100] SDL3: report opt-in Soleil session telemetry
+
+Observe socket, channel, input and graphics work at its source and summarize interval deltas on a dedicated reporter thread. Emit only numeric measurements and fixed protocol labels, with a runtime interval setter for the host control channel.
+---
+ channels/drdynvc/client/drdynvc_main.c |   8 +
+ client/SDL/SDL3/CMakeLists.txt         |   2 +
+ client/SDL/SDL3/sdl_context.cpp        |  12 +-
+ client/SDL/SDL3/sdl_context.hpp        |   2 +-
+ client/SDL/SDL3/sdl_window.cpp         |   6 +-
+ client/SDL/SDL3/soleil_stats.cpp       | 613 +++++++++++++++++++++++++
+ client/SDL/SDL3/soleil_stats.hpp       |  15 +
+ include/freerdp/freerdp.h              |   2 +-
+ include/freerdp/metrics.h              |  15 +
+ libfreerdp/codec/h264.h                |   1 +
+ libfreerdp/codec/h264_videotoolbox.m   |   2 +
+ libfreerdp/core/autodetect.c           |   9 +
+ libfreerdp/core/channels.c             |  11 +
+ libfreerdp/core/input.c                |  21 +-
+ libfreerdp/core/tcp.c                  |  16 +
+ libfreerdp/gdi/gdi.c                   |  12 +
+ libfreerdp/gdi/gfx.c                   |  36 ++
+ 17 files changed, 770 insertions(+), 13 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_stats.cpp
+ create mode 100644 client/SDL/SDL3/soleil_stats.hpp
+
+diff --git a/channels/drdynvc/client/drdynvc_main.c b/channels/drdynvc/client/drdynvc_main.c
+index dd3e2008522e..bbe0cb1c9a23 100644
+--- a/channels/drdynvc/client/drdynvc_main.c
++++ b/channels/drdynvc/client/drdynvc_main.c
+@@ -777,6 +777,10 @@ static UINT dvcman_write_channel(IWTSVirtualChannel* pChannel, ULONG cbSize, con
+ 	EnterCriticalSection(&(channel->lock));
+ 	status = drdynvc_write_data(channel->dvcman->drdynvc, channel->channel_id, channel->tunnelType,
+ 	                            pBuffer, cbSize, &close, &channel->stats);
++	const rdpContext* rdp = channel->dvcman->drdynvc->rdpcontext;
++	const rdpMetricsObserver* observer = rdp ? rdp->metricsObserver : nullptr;
++	if (observer && (status == CHANNEL_RC_OK))
++		IFCALL(observer->channelBytes, channel->channel_name, TRUE, TRUE, (size_t)cbSize);
+ 	LeaveCriticalSection(&(channel->lock));
+ 	/* Close delayed, it removes the channel struct */
+ 	if (close)
+@@ -1330,6 +1334,10 @@ static UINT dvcman_receive_channel_data(DVCMAN_CHANNEL* channel, wStream* data,
+ 	WINPR_ASSERT(channel->dvcman);
+ 
+ 	channel->stats.bytesIn += Stream_Length(data);
++	const rdpContext* rdp = channel->dvcman->drdynvc->rdpcontext;
++	const rdpMetricsObserver* observer = rdp ? rdp->metricsObserver : nullptr;
++	if (observer)
++		IFCALL(observer->channelBytes, channel->channel_name, TRUE, FALSE, dataSize);
+ #if defined(WITH_RDPEUDP)
+ 	if (channel->staticBridge)
+ 		return dvcman_static_bridge_receive(channel, data);
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 1b04c1638e8c..a4c1502c9411 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -41,6 +41,8 @@ set(SRCS
+     sdl_freerdp.cpp
+     sdl_channels.hpp
+     sdl_channels.cpp
++    soleil_stats.hpp
++    soleil_stats.cpp
+     sdl_window.hpp
+     sdl_window.cpp
+     sdl_clip.hpp
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 883fad2fa146..00599f199f35 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -27,6 +27,7 @@
+ #include <string>
+ 
+ #include "sdl_context.hpp"
++#include "soleil_stats.hpp"
+ #include "sdl_config.hpp"
+ #include "sdl_channels.hpp"
+ #include "sdl_monitor.hpp"
+@@ -177,6 +178,7 @@ void SdlContext::setMetadata()
+ 
+ int SdlContext::start()
+ {
++	soleil::startStats(context());
+ 	_thread = std::thread(rdpThreadRun, this);
+ 	return 0;
+ }
+@@ -500,6 +502,7 @@ bool SdlContext::createPrimary()
+ 	SDL_FillSurfaceRect(_primary.get(), &surfaceRect,
+ 	                    SDL_MapSurfaceRGBA(_primary.get(), 0, 0, 0, 0xff));
+ 
++	soleil::statsResolution(gdi->width, gdi->height);
+ 	return true;
+ }
+ 
+@@ -1030,6 +1033,7 @@ DWORD SdlContext::rdpThreadRun(SdlContext* sdl)
+ 	int exit_code = sdl->sdl_client_thread_connect(error_msg);
+ 	if (exit_code == sdl::error::SUCCESS)
+ 		exit_code = sdl->sdl_client_thread_run(error_msg);
++	soleil::stopStats();
+ 	sdl->sdl_client_cleanup(exit_code, error_msg);
+ 
+ 	return static_cast<DWORD>(exit_code);
+@@ -1963,6 +1967,7 @@ bool SdlContext::useLocalScale() const
+ 
+ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ {
++	ScopeGuard clearStatsPaintTime([]() { soleil::statsUsePaintTime(0); });
+ 	/* RAIL damage is per-window (_gfxDamage), not in the rects queue: repaint every tick. */
+ 	if (_rail.enabled())
+ 	{
+@@ -2194,7 +2199,7 @@ int64_t SdlContext::monitorId(uint32_t index) const
+ void SdlContext::push(std::vector<SDL_Rect>&& rects)
+ {
+ 	std::unique_lock lock(_queue_mux);
+-	_queue.emplace(std::move(rects));
++	_queue.emplace(std::move(rects), soleil::statsPaintTime());
+ }
+ 
+ std::vector<SDL_Rect> SdlContext::pop()
+@@ -2204,9 +2209,10 @@ std::vector<SDL_Rect> SdlContext::pop()
+ 	{
+ 		return {};
+ 	}
+-	auto val = std::move(_queue.front());
++	auto [rects, paintTime] = std::move(_queue.front());
+ 	_queue.pop();
+-	return val;
++	soleil::statsUsePaintTime(paintTime);
++	return rects;
+ }
+ 
+ bool SdlContext::setFullscreen(bool enter, bool forceOriginalDisplay)
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 38202e178e75..da282b806661 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -229,7 +229,7 @@ class SdlContext
+ 	CursorType _cursorType = CURSOR_NULL;
+ 	std::vector<SDL_DisplayID> _monitorIds;
+ 	std::mutex _queue_mux;
+-	std::queue<std::vector<SDL_Rect>> _queue;
++	std::queue<std::pair<std::vector<SDL_Rect>, uint64_t>> _queue;
+ 	/* SDL */
+ 	bool _fullscreen = false;
+ 	bool _resizeable = false;
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 490fc3573326..4d5ef066d230 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include "sdl_window.hpp"
+ #include "sdl_utils.hpp"
++#include "soleil_stats.hpp"
+ 
+ #include <freerdp/utils/string.h>
+ 
+@@ -659,8 +660,7 @@ void SdlWindow::updateSurface()
+ 		return;
+ 	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
+ 		return;
+-	if (!SDL_RenderPresent(_renderer))
+-		return;
++	soleil::statsPresented(SDL_RenderPresent(_renderer));
+ }
+ 
+ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool contentChanged,
+@@ -743,7 +743,7 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
+ 	if (!SDL_SetRenderTarget(_renderer, nullptr))
+ 		return false;
+ 	std::ignore = SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
+-	std::ignore = SDL_RenderPresent(_renderer);
++	soleil::statsPresented(SDL_RenderPresent(_renderer));
+ 	return true;
+ }
+ 
+diff --git a/client/SDL/SDL3/soleil_stats.cpp b/client/SDL/SDL3/soleil_stats.cpp
+new file mode 100644
+index 000000000000..a880dfea63e8
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_stats.cpp
+@@ -0,0 +1,613 @@
++#include "soleil_stats.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <charconv>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++#include <locale>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <sstream>
++#include <string_view>
++#include <system_error>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include <freerdp/freerdp.h>
++#include <freerdp/channels/audin.h>
++#include <freerdp/channels/rdpecam.h>
++#include <freerdp/channels/rdpgfx.h>
++#include <freerdp/channels/rdpsnd.h>
++#include <winpr/sysinfo.h>
++
++#if defined(__APPLE__)
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#endif
++
++#include "sdl_context.hpp"
++
++namespace soleil
++{
++namespace
++{
++	constexpr std::array codecNames{ "avc444", "avc420", "progressive", "rfx", "planar",
++		                            "clear", "uncompressed", "av1", "alpha", "nsc" };
++	constexpr std::array channelNames{ "rdpgfx", "rdpsnd", "audin", "cliprdr",
++		                              "rdpdr", "rdpecam", "other" };
++	using Counter = std::atomic<uint64_t>;
++
++	std::atomic<uint32_t> interval{ 0 };
++	thread_local uint64_t paintTime = 0;
++	thread_local uint64_t frameDecodeTime = 0;
++	thread_local bool measureFrame = false;
++
++	BOOL statsActive()
++	{
++		return interval.load(std::memory_order_relaxed) != 0;
++	}
++
++	/* Bounded storage for duration samples. Slow consumers retain the most recent samples
++	 * rather than allocating memory or waiting in a decode or presentation callback. */
++	class Durations
++	{
++	  public:
++		void observe(uint64_t ns)
++		{
++			const auto slot = _next.fetch_add(1, std::memory_order_relaxed) % _samples.size();
++			_samples[slot].store(ns + 1, std::memory_order_relaxed);
++		}
++
++		void emit(std::ostream& out, std::string_view name)
++		{
++			std::vector<uint64_t> samples;
++			for (auto& slot : _samples)
++			{
++				const auto value = slot.exchange(0, std::memory_order_relaxed);
++				if (value)
++					samples.push_back(value - 1);
++			}
++			if (samples.empty())
++				return;
++			std::sort(samples.begin(), samples.end());
++			const auto index = [&](size_t pct) { return (samples.size() * pct + 99) / 100 - 1; };
++			const auto milliseconds = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
++			out << ",\"" << name << "\":{\"p50\":" << milliseconds(samples[index(50)])
++			    << ",\"p95\":" << milliseconds(samples[index(95)])
++			    << ",\"max\":" << milliseconds(samples.back()) << '}';
++		}
++
++	  private:
++		Counter _next{ 0 };
++		std::array<Counter, 8192> _samples{};
++	};
++
++	struct Traffic
++	{
++		Counter rx{ 0 };
++		Counter tx{ 0 };
++
++		void add(BOOL sent, size_t bytes)
++		{
++			(sent ? tx : rx).fetch_add(bytes, std::memory_order_relaxed);
++		}
++	};
++
++#if defined(__APPLE__)
++	std::optional<bool> isLoopback(int fd)
++	{
++		sockaddr_storage addr{};
++		socklen_t length = sizeof(addr);
++		if (getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &length) != 0)
++			return std::nullopt;
++		if (addr.ss_family == AF_INET)
++		{
++			const auto& ip = reinterpret_cast<const sockaddr_in&>(addr).sin_addr;
++			return (ntohl(ip.s_addr) >> 24) == 127;
++		}
++		if (addr.ss_family == AF_INET6)
++		{
++			const auto& ip = reinterpret_cast<const sockaddr_in6&>(addr).sin6_addr;
++			return IN6_IS_ADDR_LOOPBACK(&ip) ||
++			       (IN6_IS_ADDR_V4MAPPED(&ip) && (ip.s6_addr[12] == 127));
++		}
++		return std::nullopt;
++	}
++
++	struct TcpSocket
++	{
++		explicit TcpSocket(int fd)
++		{
++			if (statsActive())
++				start(fd);
++		}
++
++		struct Info
++		{
++			tcp_connection_info data{};
++			socklen_t length = sizeof(data);
++		};
++		struct Deltas
++		{
++			std::optional<uint64_t> packets;
++			std::optional<uint64_t> retransmitted;
++			std::optional<uint64_t> outOfOrder;
++
++			void merge(const Deltas& next)
++			{
++				const auto sum = [](auto& total, const auto& increment)
++				{
++					if (increment)
++						total = total.value_or(0) + *increment;
++				};
++				sum(packets, next.packets);
++				sum(retransmitted, next.retransmitted);
++				sum(outOfOrder, next.outOfOrder);
++			}
++		};
++
++		static Info read(int fd)
++		{
++			Info info;
++			if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info.data, &info.length) != 0)
++				info.length = 0;
++			return info;
++		}
++
++		void start(int fd)
++		{
++			baseline = read(fd);
++			loopback = isLoopback(fd);
++		}
++
++		Deltas update(const Info& current)
++		{
++			if (current.length == 0)
++				return {};
++			const auto previous = baseline;
++			baseline = current;
++#define TCP_DELTA(field) delta(current, previous, offsetof(tcp_connection_info, field), \
++                               &tcp_connection_info::field)
++			return { TCP_DELTA(tcpi_txpackets), TCP_DELTA(tcpi_txretransmitpackets),
++				     TCP_DELTA(tcpi_rxoutoforderbytes) };
++#undef TCP_DELTA
++		}
++
++		static void emitGauge(std::ostream& out, const Info& current)
++		{
++#define TCP_GAUGE(name, field)                                                                    \
++	if (current.length >= offsetof(tcp_connection_info, field) + sizeof(current.data.field))      \
++		out << ",\"" name "\":" << current.data.field
++			TCP_GAUGE("srtt", tcpi_srtt);
++			TCP_GAUGE("rttvar", tcpi_rttvar);
++			TCP_GAUGE("rto", tcpi_rto);
++			TCP_GAUGE("cwnd", tcpi_snd_cwnd);
++			TCP_GAUGE("sndQueued", tcpi_snd_sbbytes);
++#undef TCP_GAUGE
++		}
++
++		Info baseline{ {}, 0 };
++		std::optional<bool> loopback;
++
++	  private:
++		template <typename T>
++		static std::optional<uint64_t> delta(const Info& current, const Info& previous,
++		                                     size_t offset, T tcp_connection_info::*field)
++		{
++			if ((current.length < offset + sizeof(T)) || (previous.length < offset + sizeof(T)))
++				return std::nullopt;
++			const auto now = current.data.*field;
++			const auto before = previous.data.*field;
++			if (now < before)
++				return std::nullopt;
++			return now - before;
++		}
++	};
++#endif
++
++	class SessionStats
++	{
++	  public:
++		SessionStats() : _start(winpr_GetTickCount64NS())
++		{
++		}
++
++		~SessionStats()
++		{
++			stop();
++		}
++
++		bool setInterval(uint32_t next)
++		{
++			std::lock_guard lock(_schedule);
++			if (_stopped)
++				return false;
++			const auto previous = interval.load(std::memory_order_relaxed);
++			if (previous == next)
++				return true;
++			if (!_reporter.joinable() && next != 0)
++			{
++				try
++				{
++					_reporter = std::thread([this]() { report(); });
++				}
++				catch (const std::system_error&)
++				{
++					return false;
++				}
++			}
++			if (previous == 0)
++			{
++				std::ostringstream unused;
++				emitCounters(unused);
++#if defined(__APPLE__)
++				std::lock_guard sockets(_socketMutex);
++				_closedTcp = {};
++				for (auto& [fd, socket] : _sockets)
++					socket.start(fd);
++#endif
++			}
++			interval.store(next, std::memory_order_relaxed);
++			_scheduleChanged.notify_one();
++			return true;
++		}
++
++		void stop()
++		{
++			{
++				std::lock_guard lock(_schedule);
++				_stopped = true;
++				interval.store(0, std::memory_order_relaxed);
++				_scheduleChanged.notify_one();
++			}
++			if (_reporter.joinable())
++				_reporter.join();
++		}
++
++		void tcpSocket(int fd, bool opened)
++		{
++#if defined(__APPLE__)
++			std::lock_guard lock(_socketMutex);
++			if (opened)
++				_sockets.try_emplace(fd, fd);
++			else if (auto it = _sockets.find(fd); it != _sockets.end())
++			{
++				if (statsActive())
++					_closedTcp.merge(it->second.update(TcpSocket::read(fd)));
++				_sockets.erase(it);
++			}
++#else
++			WINPR_UNUSED(fd);
++#endif
++			if (opened)
++				sawTcp.store(true, std::memory_order_relaxed);
++		}
++
++		Traffic tcp;
++		std::array<Traffic, channelNames.size()> channels;
++		std::array<Counter, codecNames.size()> codecs{};
++		Counter input{ 0 };
++		Counter decoded{ 0 };
++		Counter presented{ 0 };
++		Counter resolution{ 0 };
++		Counter autodetect{ 0 };
++		std::atomic<bool> sawTcp{ false };
++		std::atomic<bool> sawDecoded{ false };
++		std::atomic<bool> sawPresented{ false };
++		std::atomic<bool> isConnected{ false };
++		std::atomic<int> hardwareDecode{ -1 };
++		Durations decodeTimes;
++		Durations presentTimes;
++
++	  private:
++		void emitTcp(std::ostream& out)
++		{
++#if defined(__APPLE__)
++			std::lock_guard lock(_socketMutex);
++			auto totals = std::exchange(_closedTcp, {});
++			for (auto& [fd, socket] : _sockets)
++			{
++				const auto current = TcpSocket::read(fd);
++				totals.merge(socket.update(current));
++				if (_sockets.size() == 1)
++				{
++					TcpSocket::emitGauge(out, current);
++					if (socket.loopback)
++						out << ",\"loopback\":" << (*socket.loopback ? "true" : "false");
++				}
++			}
++			if (totals.packets)
++				out << ",\"txPackets\":" << *totals.packets;
++			if (totals.retransmitted)
++				out << ",\"retxPackets\":" << *totals.retransmitted;
++			if (totals.outOfOrder)
++				out << ",\"oooBytes\":" << *totals.outOfOrder;
++#else
++			WINPR_UNUSED(out);
++#endif
++		}
++
++		void emitCounters(std::ostream& out)
++		{
++			if (sawTcp.load(std::memory_order_relaxed))
++			{
++				out << ",\"rxBytes\":" << tcp.rx.exchange(0, std::memory_order_relaxed)
++				    << ",\"txBytes\":" << tcp.tx.exchange(0, std::memory_order_relaxed);
++			}
++			out << ",\"input\":" << input.exchange(0, std::memory_order_relaxed);
++			if (sawDecoded.load(std::memory_order_relaxed))
++				out << ",\"framesDecoded\":" << decoded.exchange(0, std::memory_order_relaxed);
++			if (sawPresented.load(std::memory_order_relaxed))
++				out << ",\"framesPresented\":" << presented.exchange(0, std::memory_order_relaxed);
++			const auto hw = hardwareDecode.exchange(-1, std::memory_order_relaxed);
++			if (hw >= 0)
++				out << ",\"hwDecode\":" << (hw ? "true" : "false");
++
++			bool first = true;
++			for (size_t i = 0; i < codecs.size(); i++)
++			{
++				const auto count = codecs[i].exchange(0, std::memory_order_relaxed);
++				if (count == 0)
++					continue;
++				out << (std::exchange(first, false) ? ",\"cmds\":{" : ",")
++				    << '"' << codecNames[i] << "\":" << count;
++			}
++			if (!first)
++				out << '}';
++			first = true;
++			for (size_t i = 0; i < channels.size(); i++)
++			{
++				const auto rx = channels[i].rx.exchange(0, std::memory_order_relaxed);
++				const auto tx = channels[i].tx.exchange(0, std::memory_order_relaxed);
++				if ((rx == 0) && (tx == 0))
++					continue;
++				out << (std::exchange(first, false) ? ",\"ch\":{" : ",")
++				    << '"' << channelNames[i] << "\":[" << rx << ',' << tx << ']';
++			}
++			if (!first)
++				out << '}';
++			decodeTimes.emit(out, "decode");
++			presentTimes.emit(out, "present");
++		}
++
++		void emitAutodetect()
++		{
++			const auto result = autodetect.load(std::memory_order_acquire);
++			if (result && !_sentAutodetect)
++			{
++				emit("\"type\":\"autodetect\",\"bandwidthKbps\":" + std::to_string(result >> 32) +
++				     ",\"rttMs\":" + std::to_string(result & UINT32_MAX));
++				_sentAutodetect = true;
++			}
++		}
++
++		void report()
++		{
++			std::unique_lock lock(_schedule);
++			while (!_stopped)
++			{
++				const auto ms = interval.load(std::memory_order_relaxed);
++				const auto changed = [&]()
++				{ return _stopped || interval.load(std::memory_order_relaxed) != ms; };
++				if (!ms)
++				{
++					_scheduleChanged.wait(lock, changed);
++					continue;
++				}
++				if (_scheduleChanged.wait_for(lock, std::chrono::milliseconds(ms), changed))
++					continue;
++
++				std::ostringstream out;
++				out.imbue(std::locale::classic());
++				out << "\"type\":\"stats\",\"t\":" << (winpr_GetTickCount64NS() - _start) / 1000000;
++				emitCounters(out);
++				emitTcp(out);
++				const auto size = resolution.load(std::memory_order_relaxed);
++				if (size && size != _lastSize)
++				{
++					out << ",\"width\":" << (size >> 32) << ",\"height\":" << (size & UINT32_MAX);
++					_lastSize = size;
++				}
++				lock.unlock();
++				emitAutodetect();
++				emit(out.str());
++				lock.lock();
++			}
++			lock.unlock();
++			emitAutodetect();
++		}
++
++		const uint64_t _start;
++		std::mutex _schedule;
++		std::condition_variable _scheduleChanged;
++		std::thread _reporter;
++		bool _stopped = false;
++		uint64_t _lastSize = 0;
++		bool _sentAutodetect = false;
++#if defined(__APPLE__)
++		std::mutex _socketMutex;
++		std::map<int, TcpSocket> _sockets;
++		TcpSocket::Deltas _closedTcp;
++#endif
++	};
++
++	SessionStats& stats()
++	{
++		static SessionStats instance;
++		return instance;
++	}
++
++	void tcpSocket(int fd, BOOL opened)
++	{
++		stats().tcpSocket(fd, opened != FALSE);
++	}
++
++	void tcpBytes(BOOL sent, size_t bytes)
++	{
++		if (statsActive())
++			stats().tcp.add(sent, bytes);
++	}
++
++	void channelBytes(const char* rawName, BOOL dynamic, BOOL sent, size_t bytes)
++	{
++		if (!statsActive() || !rawName)
++			return;
++		const std::string_view name(rawName);
++		if (!dynamic && name == "drdynvc")
++			return; // Dynamic channel payloads are counted at their named endpoint.
++		if (name == RDPGFX_DVC_CHANNEL_NAME)
++			stats().channels[0].add(sent, bytes);
++		else if (name == "rdpsnd" || name == RDPSND_DVC_CHANNEL_NAME)
++			stats().channels[1].add(sent, bytes);
++		else if (name == AUDIN_DVC_CHANNEL_NAME)
++			stats().channels[2].add(sent, bytes);
++		else if (name == "cliprdr")
++			stats().channels[3].add(sent, bytes);
++		else if (name == "rdpdr")
++			stats().channels[4].add(sent, bytes);
++		else if (name == RDPECAM_DVC_CHANNEL_NAME)
++			stats().channels[5].add(sent, bytes);
++		else
++			stats().channels[6].add(sent, bytes);
++	}
++
++	void surface(const char* codec, BOOL framed, uint64_t elapsed)
++	{
++		if (!statsActive())
++			return;
++		const std::string_view name(codec);
++		if (name == "RDPGFX_CODECID_AVC444" || name == "RDPGFX_CODECID_AVC444v2")
++			stats().codecs[0].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_AVC420")
++			stats().codecs[1].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_CAPROGRESSIVE" || name == "RDPGFX_CODECID_CAPROGRESSIVE_V2")
++			stats().codecs[2].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_CAVIDEO" || name == "RDP_CODEC_ID_REMOTEFX" ||
++		         name == "RDP_CODEC_ID_IMAGE_REMOTEFX")
++			stats().codecs[3].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_PLANAR")
++			stats().codecs[4].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_CLEARCODEC")
++			stats().codecs[5].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_UNCOMPRESSED" || name == "RDP_CODEC_ID_NONE")
++			stats().codecs[6].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_AV1")
++			stats().codecs[7].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDPGFX_CODECID_ALPHA")
++			stats().codecs[8].fetch_add(1, std::memory_order_relaxed);
++		else if (name == "RDP_CODEC_ID_NSCODEC")
++			stats().codecs[9].fetch_add(1, std::memory_order_relaxed);
++		if (framed && measureFrame)
++			frameDecodeTime += elapsed;
++	}
++
++	void frame(BOOL start, BOOL success)
++	{
++		if (start)
++		{
++			measureFrame = statsActive();
++			frameDecodeTime = 0;
++			return;
++		}
++		if (success && statsActive())
++		{
++			stats().sawDecoded.store(true, std::memory_order_relaxed);
++			stats().decoded.fetch_add(1, std::memory_order_relaxed);
++			if (measureFrame && frameDecodeTime)
++				stats().decodeTimes.observe(frameDecodeTime);
++		}
++		measureFrame = false;
++	}
++
++	void hardwareDecode(BOOL hardware)
++	{
++		if (statsActive())
++			stats().hardwareDecode.store(hardware != FALSE, std::memory_order_relaxed);
++	}
++
++	void autoDetect(uint32_t bandwidth, uint32_t rtt)
++	{
++		if (!statsActive() || stats().isConnected.load(std::memory_order_relaxed))
++			return;
++		uint64_t empty = 0;
++		const uint64_t result = (static_cast<uint64_t>(bandwidth) << 32) | rtt;
++		stats().autodetect.compare_exchange_strong(empty, result, std::memory_order_release,
++		                                           std::memory_order_relaxed);
++	}
++
++	void input()
++	{
++		if (statsActive())
++			stats().input.fetch_add(1, std::memory_order_relaxed);
++	}
++
++	constexpr rdpMetricsObserver observer = { statsActive, tcpSocket, tcpBytes, channelBytes,
++		                                     surface, frame, hardwareDecode, autoDetect, input };
++} // namespace
++
++void startStats(rdpContext* context)
++{
++	if (!eventsEnabled())
++		return;
++	context->metricsObserver = &observer;
++	// Keep session time stable when a control command enables sampling later.
++	static_cast<void>(stats());
++	const auto* value = std::getenv("SOLEIL_STATS_INTERVAL_MS");
++	if (!value || !*value)
++		return;
++	uint32_t ms = 0;
++	const auto* end = value + std::strlen(value);
++	const auto parsed = std::from_chars(value, end, ms);
++	if (parsed.ec == std::errc{} && parsed.ptr == end)
++		static_cast<void>(setStatsInterval(ms));
++}
++
++void stopStats()
++{
++	if (eventsEnabled())
++		stats().stop();
++}
++
++bool setStatsInterval(uint32_t intervalMs)
++{
++	return eventsEnabled() && (intervalMs == 0 || (intervalMs >= 100 && intervalMs <= 60000)) &&
++	       stats().setInterval(intervalMs);
++}
++
++void statsResolution(uint32_t width, uint32_t height)
++{
++	if (!eventsEnabled())
++		return;
++	stats().resolution.store((static_cast<uint64_t>(width) << 32) | height,
++	                         std::memory_order_relaxed);
++	stats().isConnected.store(true, std::memory_order_relaxed);
++}
++
++uint64_t statsPaintTime()
++{
++	return statsActive() ? winpr_GetTickCount64NS() : 0;
++}
++
++void statsUsePaintTime(uint64_t time)
++{
++	paintTime = time;
++}
++
++void statsPresented(bool success)
++{
++	if (!statsActive())
++		return;
++	stats().sawPresented.store(true, std::memory_order_relaxed);
++	stats().presented.fetch_add(1, std::memory_order_relaxed);
++	if (success && paintTime)
++		stats().presentTimes.observe(winpr_GetTickCount64NS() - paintTime);
++}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_stats.hpp b/client/SDL/SDL3/soleil_stats.hpp
+new file mode 100644
+index 000000000000..ef4c44043f8e
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_stats.hpp
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include <cstdint>
++#include <freerdp/types.h>
++
++namespace soleil
++{
++	void startStats(rdpContext* context);
++	void stopStats();
++	[[nodiscard]] bool setStatsInterval(uint32_t intervalMs);
++	void statsResolution(uint32_t width, uint32_t height);
++	[[nodiscard]] uint64_t statsPaintTime();
++	void statsUsePaintTime(uint64_t time);
++	void statsPresented(bool success);
++} // namespace soleil
+diff --git a/include/freerdp/freerdp.h b/include/freerdp/freerdp.h
+index cf6d349d96c1..2573e544c82d 100644
+--- a/include/freerdp/freerdp.h
++++ b/include/freerdp/freerdp.h
+@@ -388,7 +388,7 @@ extern "C"
+ 		ALIGN64 rdpMetrics* metrics;       /* 41 */
+ 		ALIGN64 rdpCodecs* codecs;         /* 42 */
+ 		ALIGN64 rdpAutoDetect* autodetect; /* 43 owned by rdpRdp */
+-		UINT64 paddingC1[45 - 44];         /* 44 */
++		ALIGN64 const rdpMetricsObserver* metricsObserver; /* 44 */
+ 		ALIGN64 int disconnectUltimatum;   /* 45 */
+ 		UINT64 paddingC[64 - 46];          /* 46 */
+ 
+diff --git a/include/freerdp/metrics.h b/include/freerdp/metrics.h
+index 19953cc3a595..fce86dbc848f 100644
+--- a/include/freerdp/metrics.h
++++ b/include/freerdp/metrics.h
+@@ -40,6 +40,21 @@ extern "C"
+ 	};
+ 	typedef struct rdp_metrics rdpMetrics;
+ 
++	/* Optional client observer. Register before starting a connection and keep the observer
++	 * alive through context teardown. Callbacks may run concurrently and receive no payloads. */
++	typedef struct
++	{
++		BOOL (*active)(void);
++		void (*tcpSocket)(int fd, BOOL opened);
++		void (*tcpBytes)(BOOL sent, size_t bytes);
++		void (*channelBytes)(const char* name, BOOL dynamic, BOOL sent, size_t bytes);
++		void (*surface)(const char* codec, BOOL framed, UINT64 decodeNs);
++		void (*frame)(BOOL start, BOOL success);
++		void (*hardwareDecode)(BOOL hardware);
++		void (*autoDetect)(UINT32 bandwidthKbps, UINT32 rttMs);
++		void (*input)(void);
++	} rdpMetricsObserver;
++
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API double metrics_write_bytes(rdpMetrics* metrics, UINT32 UncompressedBytes,
+ 	                                       UINT32 CompressedBytes);
+diff --git a/libfreerdp/codec/h264.h b/libfreerdp/codec/h264.h
+index 574300b47762..7e9b8f20ea2a 100644
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -63,6 +63,7 @@ extern "C"
+ 		UINT32 QP;
+ 		UINT32 UsageType;
+ 		UINT32 hwAccel;
++		BOOL vtHardwareKnown;
+ 		UINT32 NumberOfThreads;
+ 
+ 		UINT32 iStride[3];
+diff --git a/libfreerdp/codec/h264_videotoolbox.m b/libfreerdp/codec/h264_videotoolbox.m
+index c5728d3b4008..9777a2598d70 100644
+--- a/libfreerdp/codec/h264_videotoolbox.m
++++ b/libfreerdp/codec/h264_videotoolbox.m
+@@ -372,6 +372,7 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
+ 	sys->pixelFormat = pixelFormat;
+ 	sys->ppsId = ppsId;
+ 	sys->parametersChanged = FALSE;
++	h264->vtHardwareKnown = FALSE;
+ 	/* RealTime is a scheduling hint, not permission to drop RDP subframes. */
+ 	(void)VTSessionSetProperty(sys->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+ 	if (__builtin_available(macOS 10.9, iOS 17.0, tvOS 17.0, *))
+@@ -383,6 +384,7 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
+ 		if (status == noErr)
+ 		{
+ 			h264->hwAccel = (hardware == kCFBooleanTrue);
++			h264->vtHardwareKnown = (hardware == kCFBooleanTrue) || (hardware == kCFBooleanFalse);
+ 			WLog_Print(h264->log, WLOG_DEBUG, "VideoToolbox H.264 decoder: %s",
+ 			           h264->hwAccel ? "hardware" : "software");
+ 		}
+diff --git a/libfreerdp/core/autodetect.c b/libfreerdp/core/autodetect.c
+index b7c86e9462bb..02aa8721fc1e 100644
+--- a/libfreerdp/core/autodetect.c
++++ b/libfreerdp/core/autodetect.c
+@@ -860,6 +860,15 @@ static BOOL autodetect_recv_netchar_request(rdpAutoDetect* autodetect, RDP_TRANS
+ 	/* [MS-RDPBCGR] 3.2.5.17: the metrics are kept for a Network Characteristics Sync */
+ 	autodetect->netCharAverageRTT = result.averageRTT;
+ 
++	/* The host only consumes the connection-time result with both actual measurements. */
++	const rdpMetricsObserver* observer = autodetect->context->metricsObserver;
++	if (observer && (autodetect->state != FREERDP_AUTODETECT_STATE_COMPLETE) &&
++	    (transport == RDP_TRANSPORT_TCP) &&
++	    ((result.type == RDP_NETCHAR_RESULT_TYPE_BW_AVG_RTT) ||
++	     (result.type == RDP_NETCHAR_RESULT_TYPE_BASE_RTT_BW_AVG_RTT)) &&
++	    (result.bandwidth > 0))
++		IFCALL(observer->autoDetect, result.bandwidth, result.averageRTT);
++
+ 	WLog_Print(autodetect->log, WLOG_TRACE,
+ 	           "received Network Characteristics Result PDU -> baseRTT=%" PRIu32
+ 	           ", bandwidth=%" PRIu32 ", averageRTT=%" PRIu32 "",
+diff --git a/libfreerdp/core/channels.c b/libfreerdp/core/channels.c
+index 05f1670ad8d8..76152a606bd1 100644
+--- a/libfreerdp/core/channels.c
++++ b/libfreerdp/core/channels.c
+@@ -104,6 +104,10 @@ BOOL freerdp_channel_send(rdpRdp* rdp, UINT16 channelId, const BYTE* data, size_
+ 		if (!freerdp_channel_send_packet(rdp, channelId, size, flags, data, chunkSize))
+ 			return FALSE;
+ 
++		const rdpMetricsObserver* observer = rdp->context->metricsObserver;
++		if (observer)
++			IFCALL(observer->channelBytes, channel->Name, FALSE, TRUE, chunkSize);
++
+ 		data += chunkSize;
+ 		left -= chunkSize;
+ 		flags = 0;
+@@ -154,6 +158,13 @@ BOOL freerdp_channel_process(freerdp* instance, wStream* s, UINT16 channelId, si
+ 		return FALSE;
+ 	}
+ 
++	const rdpMetricsObserver* observer = instance->context->metricsObserver;
++	if (observer && IFCALLRESULT(FALSE, observer->active))
++	{
++		const char* name = freerdp_channels_get_name_by_id(instance, channelId);
++		IFCALL(observer->channelBytes, name, FALSE, FALSE, chunkLength);
++	}
++
+ 	return Stream_SafeSeek(s, chunkLength);
+ }
+ 
+diff --git a/libfreerdp/core/input.c b/libfreerdp/core/input.c
+index 4a5e8c48a086..f4d68ab2ada7 100644
+--- a/libfreerdp/core/input.c
++++ b/libfreerdp/core/input.c
+@@ -1055,6 +1055,14 @@ BOOL freerdp_input_send_synchronize_event(rdpInput* input, UINT32 flags)
+ 	return IFCALLRESULT(TRUE, input->SynchronizeEvent, input, flags);
+ }
+ 
++static BOOL input_observe_result(const rdpInput* input, BOOL sent)
++{
++	const rdpMetricsObserver* observer = input->context->metricsObserver;
++	if (sent && observer)
++		IFCALL(observer->input);
++	return sent;
++}
++
+ BOOL freerdp_input_send_keyboard_event(rdpInput* input, UINT16 flags, UINT8 code)
+ {
+ 	if (!input || !input->context)
+@@ -1067,7 +1075,7 @@ BOOL freerdp_input_send_keyboard_event(rdpInput* input, UINT16 flags, UINT8 code
+ 
+ 	input_update_last_event(input, FALSE, 0, 0);
+ 
+-	return IFCALLRESULT(TRUE, input->KeyboardEvent, input, flags, code);
++	return input_observe_result(input, IFCALLRESULT(TRUE, input->KeyboardEvent, input, flags, code));
+ }
+ 
+ BOOL freerdp_input_send_keyboard_event_ex(rdpInput* input, BOOL down, BOOL repeat,
+@@ -1094,7 +1102,8 @@ BOOL freerdp_input_send_unicode_keyboard_event(rdpInput* input, UINT16 flags, UI
+ 
+ 	input_update_last_event(input, FALSE, 0, 0);
+ 
+-	return IFCALLRESULT(TRUE, input->UnicodeKeyboardEvent, input, flags, code);
++	return input_observe_result(input,
++	                            IFCALLRESULT(TRUE, input->UnicodeKeyboardEvent, input, flags, code));
+ }
+ 
+ BOOL freerdp_input_send_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
+@@ -1111,7 +1120,7 @@ BOOL freerdp_input_send_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UIN
+ 	    input, flags & (PTR_FLAGS_MOVE | PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 | PTR_FLAGS_BUTTON3),
+ 	    x, y);
+ 
+-	return IFCALLRESULT(TRUE, input->MouseEvent, input, flags, x, y);
++	return input_observe_result(input, IFCALLRESULT(TRUE, input->MouseEvent, input, flags, x, y));
+ }
+ 
+ BOOL freerdp_input_send_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xDelta, INT16 yDelta)
+@@ -1124,7 +1133,8 @@ BOOL freerdp_input_send_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xDe
+ 	               freerdp_input_mouse_flags_string(flags, true, buffer, ARRAYSIZE(buffer))))
+ 		return TRUE;
+ 
+-	return IFCALLRESULT(TRUE, input->RelMouseEvent, input, flags, xDelta, yDelta);
++	return input_observe_result(input,
++	                            IFCALLRESULT(TRUE, input->RelMouseEvent, input, flags, xDelta, yDelta));
+ }
+ 
+ BOOL freerdp_input_send_qoe_timestamp(rdpInput* input, UINT32 timestampMS)
+@@ -1150,7 +1160,8 @@ BOOL freerdp_input_send_extended_mouse_event(rdpInput* input, UINT16 flags, UINT
+ 
+ 	input_update_last_event(input, TRUE, x, y);
+ 
+-	return IFCALLRESULT(TRUE, input->ExtendedMouseEvent, input, flags, x, y);
++	return input_observe_result(input,
++	                            IFCALLRESULT(TRUE, input->ExtendedMouseEvent, input, flags, x, y));
+ }
+ 
+ BOOL freerdp_input_send_focus_in_event(rdpInput* input, UINT16 toggleStates)
+diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
+index 02e1f7ed0486..1f1c707c2ab5 100644
+--- a/libfreerdp/core/tcp.c
++++ b/libfreerdp/core/tcp.c
+@@ -1424,6 +1424,7 @@ struct rdp_tcp_layer
+ {
+ 	int sockfd;
+ 	HANDLE hEvent;
++	const rdpMetricsObserver* metricsObserver;
+ };
+ typedef struct rdp_tcp_layer rdpTcpLayer;
+ 
+@@ -1440,7 +1441,11 @@ static int freerdp_tcp_layer_read(void* userContext, void* data, int bytes)
+ 	const int status = _recv((SOCKET)tcpLayer->sockfd, data, bytes, 0);
+ 
+ 	if (status > 0)
++	{
++		if (tcpLayer->metricsObserver)
++			IFCALL(tcpLayer->metricsObserver->tcpBytes, FALSE, (size_t)status);
+ 		return status;
++	}
+ 
+ 	const int error = WSAGetLastError();
+ 
+@@ -1462,7 +1467,11 @@ static int freerdp_tcp_layer_write(void* userContext, const void* data, int byte
+ 
+ 	const int status = _send((SOCKET)tcpLayer->sockfd, data, bytes, 0);
+ 	if (status > 0)
++	{
++		if (tcpLayer->metricsObserver)
++			IFCALL(tcpLayer->metricsObserver->tcpBytes, TRUE, (size_t)status);
+ 		return status;
++	}
+ 
+ 	const int error = WSAGetLastError();
+ 
+@@ -1481,7 +1490,11 @@ static BOOL freerdp_tcp_layer_close(void* userContext)
+ 	rdpTcpLayer* tcpLayer = (rdpTcpLayer*)userContext;
+ 
+ 	if (tcpLayer->sockfd >= 0)
++	{
++		if (tcpLayer->metricsObserver)
++			IFCALL(tcpLayer->metricsObserver->tcpSocket, tcpLayer->sockfd, FALSE);
+ 		closesocket((SOCKET)tcpLayer->sockfd);
++	}
+ 	if (tcpLayer->hEvent)
+ 		(void)CloseHandle(tcpLayer->hEvent);
+ 
+@@ -1585,6 +1598,9 @@ rdpTransportLayer* freerdp_tcp_connect_layer(rdpContext* context, const char* ho
+ 	}
+ 
+ 	tcpLayer->sockfd = sockfd;
++	tcpLayer->metricsObserver = context->metricsObserver;
++	if (tcpLayer->metricsObserver)
++		IFCALL(tcpLayer->metricsObserver->tcpSocket, sockfd, TRUE);
+ 
+ 	return layer;
+ 
+diff --git a/libfreerdp/gdi/gdi.c b/libfreerdp/gdi/gdi.c
+index 8f781e6518f4..dedb1f0f48c7 100644
+--- a/libfreerdp/gdi/gdi.c
++++ b/libfreerdp/gdi/gdi.c
+@@ -27,6 +27,7 @@
+ #include <winpr/crt.h>
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <freerdp/api.h>
+ #include <freerdp/log.h>
+@@ -1066,12 +1067,17 @@ static BOOL gdi_surface_frame_marker(rdpContext* context,
+ 	WLog_Print(context->gdi->log, WLOG_DEBUG, "frameId %" PRIu32 " frameAction %" PRIu32 "",
+ 	           surfaceFrameMarker->frameId, surfaceFrameMarker->frameAction);
+ 
++	const rdpMetricsObserver* observer = context->metricsObserver;
+ 	switch (surfaceFrameMarker->frameAction)
+ 	{
+ 		case SURFACECMD_FRAMEACTION_BEGIN:
++			if (observer)
++				IFCALL(observer->frame, TRUE, TRUE);
+ 			break;
+ 
+ 		case SURFACECMD_FRAMEACTION_END:
++			if (observer)
++				IFCALL(observer->frame, FALSE, TRUE);
+ 			if (freerdp_settings_get_uint32(context->settings, FreeRDP_FrameAcknowledge) > 0)
+ 			{
+ 				if (!IFCALLRESULT(TRUE, context->update->SurfaceFrameAcknowledge, context,
+@@ -1149,6 +1155,9 @@ static BOOL gdi_surface_bits(rdpContext* context, const SURFACE_BITS_COMMAND* cm
+ 	if (!intersect_rect(gdi, cmd, &cmdRect))
+ 		goto out;
+ 
++	const rdpMetricsObserver* observer = context->metricsObserver;
++	const BOOL measure = observer && IFCALLRESULT(FALSE, observer->active);
++	const UINT64 begin = measure ? winpr_GetTickCount64NS() : 0;
+ 	switch (cmd->bmp.codecID)
+ 	{
+ 		case RDP_CODEC_ID_REMOTEFX:
+@@ -1243,6 +1252,9 @@ static BOOL gdi_surface_bits(rdpContext* context, const SURFACE_BITS_COMMAND* cm
+ 		}
+ 	}
+ 	result = TRUE;
++	if (measure)
++		IFCALL(observer->surface, freerdp_codec_id_to_str(cmd->bmp.codecID), TRUE,
++		       winpr_GetTickCount64NS() - begin);
+ out:
+ 	region16_uninit(&region);
+ 	return result;
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index 387ddc74a03f..0fb8b7f4fe68 100644
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -22,9 +22,11 @@
+ #include <freerdp/config.h>
+ 
+ #include "../core/update.h"
++#include "../codec/h264.h"
+ 
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <freerdp/api.h>
+ #include <freerdp/log.h>
+@@ -363,6 +365,9 @@ static UINT gdi_StartFrame(RdpgfxClientContext* context, const RDPGFX_START_FRAM
+ 	WINPR_ASSERT(gdi);
+ 	gdi->inGfxFrame = TRUE;
+ 	gdi->frameId = startFrame->frameId;
++	const rdpMetricsObserver* observer = gdi->context->metricsObserver;
++	if (observer)
++		IFCALL(observer->frame, TRUE, TRUE);
+ 	return CHANNEL_RC_OK;
+ }
+ 
+@@ -389,9 +394,32 @@ static UINT gdi_EndFrame(RdpgfxClientContext* context,
+ 	WINPR_ASSERT(gdi);
+ 	const UINT status = gdi_call_update_surfaces(context);
+ 	gdi->inGfxFrame = FALSE;
++	const rdpMetricsObserver* observer = gdi->context->metricsObserver;
++	if (observer)
++		IFCALL(observer->frame, FALSE, status == CHANNEL_RC_OK);
+ 	return status;
+ }
+ 
++#ifdef WITH_GFX_H264
++static void gdi_observe_h264(const rdpGdi* gdi, const H264_CONTEXT* h264)
++{
++	const rdpMetricsObserver* observer = gdi->context->metricsObserver;
++	if (!observer || !IFCALLRESULT(FALSE, observer->active))
++		return;
++#ifdef WITH_APPLE_VIDEOTOOLBOX
++	if (h264->subsystem == &g_Subsystem_VideoToolbox)
++	{
++		if (h264->vtHardwareKnown)
++			IFCALL(observer->hardwareDecode, h264->hwAccel != 0);
++		return;
++	}
++#else
++	WINPR_UNUSED(h264);
++#endif
++	IFCALL(observer->hardwareDecode, FALSE);
++}
++#endif
++
+ WINPR_ATTR_NODISCARD
+ static UINT gdi_interFrameUpdate(rdpGdi* gdi, RdpgfxClientContext* context)
+ {
+@@ -790,6 +818,7 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		WLog_WARN(TAG, "avc420_decompress failure: %" PRId32 ", ignoring update.", rc);
+ 		return CHANNEL_RC_OK;
+ 	}
++	gdi_observe_h264(gdi, surface->h264);
+ 
+ 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
+ 	{
+@@ -887,6 +916,7 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		WLog_WARN(TAG, "avc444_decompress failure: %" PRId32 ", ignoring update.", rc);
+ 		return CHANNEL_RC_OK;
+ 	}
++	gdi_observe_h264(gdi, surface->h264);
+ 
+ 	for (UINT32 i = 0; i < meta1->numRegionRects; i++)
+ 	{
+@@ -1236,6 +1266,9 @@ static UINT gdi_SurfaceCommand(RdpgfxClientContext* context, const RDPGFX_SURFAC
+ 	dump_cmd(cmd, gdi->frameId);
+ #endif
+ 
++	const rdpMetricsObserver* observer = gdi->context->metricsObserver;
++	const BOOL measure = observer && IFCALLRESULT(FALSE, observer->active);
++	const UINT64 begin = measure ? winpr_GetTickCount64NS() : 0;
+ 	switch (codecId)
+ 	{
+ 		case RDPGFX_CODECID_UNCOMPRESSED:
+@@ -1288,6 +1321,9 @@ static UINT gdi_SurfaceCommand(RdpgfxClientContext* context, const RDPGFX_SURFAC
+ 			break;
+ 	}
+ 
++	if (measure)
++		IFCALL(observer->surface, rdpgfx_get_codec_id_string(codecId), gdi->inGfxFrame,
++		       winpr_GetTickCount64NS() - begin);
+ 	LeaveCriticalSection(&context->mux);
+ 	return status;
+ }

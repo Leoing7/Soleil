@@ -1,0 +1,65 @@
+From ec70f1a6d597d4b6a6c49ad72e795893f8ce3abf Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:17:12 +0800
+Subject: [PATCH 032/100] SDL3: never announce a display from an unfinished
+ fullscreen probe
+
+On macOS with a second display the 64x64 probe window could still be
+pending its fullscreen Space switch after SDL_SyncWindow. It then reported
+128x128 pixels, the server dropped the connection right after the client
+info and the RemoteApp launch failed with CONNECT_TRANSPORT_FAILED.
+Fall back to the display bounds whenever the probe is below 200x200.
+---
+ client/SDL/SDL3/sdl_window.cpp | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 75690f14635a..a8fdd49f023b 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -540,6 +540,16 @@ rdpMonitor SdlWindow::query(SDL_Window* window, SDL_DisplayID id, bool forceAsPr
+ 	                   forceAsPrimary);
+ }
+ 
++/* The probe window is created at 64x64 points and then made fullscreen. On macOS
++ * with a second display the fullscreen Space switch can still be pending after
++ * SDL_SyncWindow, so the probe reports its creation size (128x128 pixels on
++ * Retina). RDP servers drop the connection after the client info for monitors
++ * below 200x200, so such a result must never be announced. */
++static bool probeTooSmall(int32_t width, int32_t height)
++{
++	return (width < 200) || (height < 200);
++}
++
+ /* Dummy windows report wrong sizes on Wayland and X11, use the display. */
+ static rdpMonitor queryDisplay(SDL_DisplayID id, bool forceAsPrimary)
+ {
+@@ -961,7 +971,14 @@ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ 	while (SDL_PollEvent(&event))
+ 		;
+ 
+-	return query(window.get(), id, forceAsPrimary);
++	auto monitor = query(window.get(), id, forceAsPrimary);
++	if (!probeTooSmall(monitor.width, monitor.height))
++		return monitor;
++	SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
++	            "display %" PRIu32 ": probe window reported %" PRId32 "x%" PRId32
++	            ", using the display bounds",
++	            id, monitor.width, monitor.height);
++	return queryDisplay(id, forceAsPrimary);
+ }
+ 
+ SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
+@@ -980,7 +997,11 @@ SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
+ 	while (SDL_PollEvent(&event))
+ 		;
+ 
+-	return rect(window.get(), forceAsPrimary);
++	const auto result = rect(window.get(), forceAsPrimary);
++	if (!probeTooSmall(result.w, result.h))
++		return result;
++	const auto monitor = queryDisplay(id, forceAsPrimary);
++	return { monitor.x, monitor.y, monitor.width, monitor.height };
+ }
+ 
+ bool SdlWindow::tryFallback(bool isFullscreen)

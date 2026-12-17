@@ -1,0 +1,123 @@
+From 253112912de06c00b82381c0f081f2ecd5662c24 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:25:40 +0800
+Subject: [PATCH 081/100] Count GFX backlog until the batch is presented
+
+take() cleared the backlog as soon as the main thread picked up the
+damage, so frames being uploaded and presented already looked done and
+the frame acknowledgement almost never reported a backlog. Keep the
+taken posts counted until the draw returns; posts that arrive meanwhile
+stay queued for the next batch.
+---
+ client/SDL/SDL3/sdl_update.cpp                |  8 ++++++--
+ client/SDL/SDL3/sdl_update.hpp                | 12 ++++++++---
+ .../SDL3/test/TestSoleilSdlPaintUpdates.cpp   | 20 ++++++++++++++++---
+ 3 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_update.cpp b/client/SDL/SDL3/sdl_update.cpp
+index 1bbd7d5d1e5e..7c11bf793389 100644
+--- a/client/SDL/SDL3/sdl_update.cpp
++++ b/client/SDL/SDL3/sdl_update.cpp
+@@ -19,7 +19,10 @@ bool sdl::PaintUpdates::post(const std::vector<SDL_Rect>& rectangles, SDL_Rect d
+ 		}
+ 
+ 		if (_backlog.load(std::memory_order_relaxed) < UINT32_MAX - 1)
++		{
++			_queued++;
+ 			_backlog.fetch_add(1, std::memory_order_relaxed);
++		}
+ 
+ 		/* All rectangles refer to the latest GDI buffer. Keep their union in a single
+ 		 * batch, even when the main thread is temporarily unable to service events. */
+@@ -52,7 +55,8 @@ bool sdl::PaintUpdates::post(const std::vector<SDL_Rect>& rectangles, SDL_Rect d
+ 	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+ 
+-sdl::PaintDamage sdl::PaintUpdates::take(const std::atomic_uint64_t& generation)
++sdl::PaintDamage sdl::PaintUpdates::take(const std::atomic_uint64_t& generation,
++                                          uint32_t& taken)
+ {
+ 	Region region;
+ 	PaintDamage damage;
+@@ -63,7 +67,7 @@ sdl::PaintDamage sdl::PaintUpdates::take(const std::atomic_uint64_t& generation)
+ 		full = std::exchange(_fullDamage, SDL_Rect{});
+ 		damage.generation = _generation;
+ 		damage.paintTime = std::exchange(_paintTime, 0);
+-		_backlog.store(0, std::memory_order_relaxed);
++		taken = std::exchange(_queued, 0);
+ 	}
+ 	if (damage.generation != generation.load())
+ 		return {};
+diff --git a/client/SDL/SDL3/sdl_update.hpp b/client/SDL/SDL3/sdl_update.hpp
+index a1a413a3e389..0d598b63196f 100644
+--- a/client/SDL/SDL3/sdl_update.hpp
++++ b/client/SDL/SDL3/sdl_update.hpp
+@@ -27,7 +27,8 @@ namespace sdl
+ 		[[nodiscard]] bool post(const std::vector<SDL_Rect>& rectangles, SDL_Rect desktop,
+ 		                        uint64_t generation, uint64_t paintTime);
+ 
+-		/* Number of posts not yet consumed by take(). Safe to call from any thread. */
++		/* Posts not yet presented: queued ones plus the batch being drawn. Safe to call from
++		 * any thread. */
+ 		[[nodiscard]] uint32_t backlog() const;
+ 
+ 		template <class Draw>
+@@ -36,11 +37,15 @@ namespace sdl
+ 			/* A producer can queue another event while we render. Clear before taking the
+ 			 * damage so every concurrent post either joins this batch or wakes us again. */
+ 			SdlUpdateEvent::acknowledge();
+-			return draw(take(generation));
++			uint32_t taken = 0;
++			const bool drawn = draw(take(generation, taken));
++			/* Only now are these posts on screen; until here they still count as backlog. */
++			_backlog.fetch_sub(taken, std::memory_order_relaxed);
++			return drawn;
+ 		}
+ 
+ 	private:
+-		[[nodiscard]] PaintDamage take(const std::atomic_uint64_t& generation);
++		[[nodiscard]] PaintDamage take(const std::atomic_uint64_t& generation, uint32_t& taken);
+ 
+ 		struct Region
+ 		{
+@@ -55,6 +60,7 @@ namespace sdl
+ 		SDL_Rect _fullDamage{};
+ 		uint64_t _generation = 0;
+ 		uint64_t _paintTime = 0;
++		uint32_t _queued = 0; /* posts since the last take(), under _mutex */
+ 		std::atomic_uint32_t _backlog{ 0 };
+ 	};
+ 
+diff --git a/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp b/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+index 63ab5605c7e4..2c3fa1b42911 100644
+--- a/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
++++ b/client/SDL/SDL3/test/TestSoleilSdlPaintUpdates.cpp
+@@ -163,11 +163,25 @@ namespace
+ 		if (!updates.post({ { 0, 0, 4, 4 } }, desktop, 0, 9) ||
+ 		    !expect(updates.backlog() == 3, "stale post was counted"))
+ 			return false;
+-		const bool drawn =
++		/* Frames being drawn still count until the draw returns; a post that arrives meanwhile
++		 * adds to them and stays queued for the next batch. */
++		uint32_t duringDraw = 0;
++		const bool drawn = updates.handle(
++		    generation,
++		    [&](const sdl::PaintDamage&)
++		    {
++			    duringDraw = updates.backlog();
++			    return updates.post({ { 0, 0, 1, 1 } }, desktop, 1, 0);
++		    });
++		if (!expect(drawn, "draw failed") ||
++		    !expect(duringDraw == 3, "frames being drawn were not counted") ||
++		    !expect(updates.backlog() == 1, "post during draw was lost or batch not released"))
++			return false;
++		const bool second =
+ 		    updates.handle(generation, [](const sdl::PaintDamage&) { return true; });
+ 		(void)queuedUpdates(SDL_GETEVENT);
+-		return expect(drawn, "draw failed") &&
+-		       expect(updates.backlog() == 0, "backlog was not cleared by take()");
++		return expect(second, "second draw failed") &&
++		       expect(updates.backlog() == 0, "backlog was not cleared after presenting");
+ 	}
+ 
+ 	bool testOutputVisibility()

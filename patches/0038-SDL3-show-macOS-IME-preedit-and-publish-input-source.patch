@@ -1,0 +1,567 @@
+From a65a186d883656ab897bb9509ca1c6c031527964 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:06:39 +0800
+Subject: [PATCH 038/100] SDL3: show macOS IME preedit and publish input source
+
+---
+ client/SDL/SDL3/CMakeLists.txt     |   4 +
+ client/SDL/SDL3/sdl_context.cpp    |   7 +
+ client/SDL/SDL3/sdl_input.hpp      |   6 +
+ client/SDL/SDL3/sdl_text_input.cpp |  29 ++-
+ client/SDL/SDL3/soleil_ime_mac.hpp |  29 +++
+ client/SDL/SDL3/soleil_ime_mac.mm  | 377 +++++++++++++++++++++++++++++
+ 6 files changed, 451 insertions(+), 1 deletion(-)
+ create mode 100644 client/SDL/SDL3/soleil_ime_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_ime_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 5d68bd64c221..10f5a9f0ee75 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -187,6 +187,10 @@ if(APPLE AND TARGET jansson::jansson)
+ endif()
+ 
+ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
++  target_sources(${MODULE_NAME} PRIVATE soleil_ime_mac.mm soleil_ime_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_IME)
++  set_source_files_properties(soleil_ime_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_link_libraries(${MODULE_NAME} PRIVATE "-framework Carbon")
+   target_sources(${MODULE_NAME} PRIVATE soleil_shortcuts_mac.mm soleil_shortcuts_mac.hpp soleil_shortcut_keys.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_SYSTEM_SHORTCUTS)
+   # The parent SDL project enables CXX. Select Apple's Objective-C++ dialect for this source alone.
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 9b0a2f8f776a..cfd9466bd85f 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1591,6 +1591,13 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 		_input.keyboardFocusLost(ev.windowID);
+ 	else if (ev.type == SDL_EVENT_WINDOW_DESTROYED)
+ 		_input.keyboardWindowDestroyed(ev.windowID);
++#if defined(WITH_SOLEIL_MAC_IME)
++	else if (ev.type == SDL_EVENT_WINDOW_MOVED || ev.type == SDL_EVENT_WINDOW_RESIZED ||
++	         ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
++	         ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
++	         ev.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || ev.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)
++		_input.updateTextInputArea(ev.windowID);
++#endif
+ 
+ 	if (!getDisplayChannelContext().handleEvent(ev))
+ 		return false;
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index 9091e41f9480..a0a8614986c4 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -36,6 +36,9 @@
+ 
+ #include "sdl_types.hpp"
+ #include "soleil_text_keys.hpp"
++#if defined(WITH_SOLEIL_MAC_IME)
++#include "soleil_ime_mac.hpp"
++#endif
+ 
+ class sdlInput
+ {
+@@ -118,6 +121,9 @@ class sdlInput
+ 
+ 	std::array<UINT32, SDL_SCANCODE_COUNT> _keyboardKeys{};
+ 	soleil::TextKeys _textKeys;
++#if defined(WITH_SOLEIL_MAC_IME)
++	soleil::MacIME _ime;
++#endif
+ 	std::map<SDL_WindowID, SDL_Point> _textClickAnchors;
+ 	std::optional<SDL_Point> _compositionAnchor;
+ 	SDL_WindowID _keyboardWindow = 0;
+diff --git a/client/SDL/SDL3/sdl_text_input.cpp b/client/SDL/SDL3/sdl_text_input.cpp
+index dbfeca02fa60..07a8a3b6dbd7 100644
+--- a/client/SDL/SDL3/sdl_text_input.cpp
++++ b/client/SDL/SDL3/sdl_text_input.cpp
+@@ -120,6 +120,9 @@ void sdlInput::announceKeyboardMode()
+ 		soleil::emit("\"type\":\"keyboard-mode\",\"mode\":\"text\"");
+ 	else
+ 		soleil::emit("\"type\":\"keyboard-mode\",\"mode\":\"scancode\"");
++#if defined(WITH_SOLEIL_MAC_IME)
++	_ime.setSourceReporting(_textMode);
++#endif
+ }
+ 
+ void sdlInput::keyboardModeReady(int unicodeCapability)
+@@ -138,6 +141,9 @@ void sdlInput::keyboardModeReady(int unicodeCapability)
+ 		_controlKeys.reset();
+ #endif
+ 		_textMode = false;
++#if defined(WITH_SOLEIL_MAC_IME)
++		_ime.setSourceReporting(false);
++#endif
+ 		stopTextInput();
+ 		return;
+ 	}
+@@ -189,6 +195,9 @@ void sdlInput::releaseKeyboardKeys()
+ 
+ void sdlInput::stopTextInput()
+ {
++#if defined(WITH_SOLEIL_MAC_IME)
++	_ime.hideComposition();
++#endif
+ 	_textKeys = {};
+ 	_compositionAnchor.reset();
+ 	if (_textWindow != 0)
+@@ -265,8 +274,13 @@ void sdlInput::updateTextInputArea(SDL_WindowID id)
+ 		return;
+ 	if (const auto point = textInputAnchor(id))
+ 	{
++		auto* window = SDL_GetWindowFromID(id);
++#if defined(WITH_SOLEIL_MAC_IME)
++		if (_ime.positionComposition(window, *point))
++			return;
++#endif
+ 		const SDL_Rect area{ point->x, point->y, 1, 1 };
+-		std::ignore = SDL_SetTextInputArea(SDL_GetWindowFromID(id), &area, 0);
++		std::ignore = SDL_SetTextInputArea(window, &area, 0);
+ 	}
+ }
+ 
+@@ -339,6 +353,16 @@ void sdlInput::handleTextEditing(const SDL_TextEditingEvent& ev)
+ 		_compositionAnchor.reset();
+ 	else if (!_compositionAnchor)
+ 		_compositionAnchor = textInputAnchor(ev.windowID);
++#if defined(WITH_SOLEIL_MAC_IME)
++	if (composing)
++	{
++		if (const auto point = textInputAnchor(ev.windowID);
++		    point && _ime.showComposition(SDL_GetWindowFromID(ev.windowID), *point, ev))
++			return;
++	}
++	else
++		_ime.hideComposition();
++#endif
+ 	updateTextInputArea(ev.windowID);
+ }
+ 
+@@ -346,6 +370,9 @@ void sdlInput::handleTextInput(const SDL_TextInputEvent& ev)
+ {
+ 	if (!_keyboardReady || !_textMode || ev.windowID != _textWindow || !ev.text)
+ 		return;
++#if defined(WITH_SOLEIL_MAC_IME)
++	_ime.hideComposition();
++#endif
+ 	_compositionAnchor.reset();
+ 	updateTextInputArea(ev.windowID);
+ 	if (!_textKeys.committing())
+diff --git a/client/SDL/SDL3/soleil_ime_mac.hpp b/client/SDL/SDL3/soleil_ime_mac.hpp
+new file mode 100644
+index 000000000000..c79016519c16
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_ime_mac.hpp
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <memory>
++
++#include <SDL3/SDL.h>
++
++namespace soleil
++{
++	// Used from the main SDL event loop. Composition stays in the native panel.
++	class MacIME
++	{
++	  public:
++		MacIME();
++		~MacIME();
++		MacIME(const MacIME&) = delete;
++		MacIME& operator=(const MacIME&) = delete;
++
++		void setSourceReporting(bool enabled);
++		[[nodiscard]] bool showComposition(SDL_Window* window, SDL_Point anchor,
++		                                   const SDL_TextEditingEvent& edit);
++		[[nodiscard]] bool positionComposition(SDL_Window* window, SDL_Point anchor);
++		void hideComposition();
++
++	  private:
++		struct State;
++		std::unique_ptr<State> _state;
++	};
++}
+diff --git a/client/SDL/SDL3/soleil_ime_mac.mm b/client/SDL/SDL3/soleil_ime_mac.mm
+new file mode 100644
+index 000000000000..450db78a42fc
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_ime_mac.mm
+@@ -0,0 +1,377 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#import <AppKit/AppKit.h>
++#import <Carbon/Carbon.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <string>
++#include <utility>
++
++#include "soleil_ime_mac.hpp"
++#include "sdl_context.hpp"
++
++@interface SoleilPreeditPanel : NSPanel
++@property(nonatomic, readonly) NSTextField *composition;
++- (void)showAbove:(NSWindow *)parent;
++- (void)hideComposition;
++@end
++
++@implementation SoleilPreeditPanel
++- (instancetype)init
++{
++	self =
++	    [super initWithContentRect:NSMakeRect(0, 0, 1, 1)
++	                     styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
++	                       backing:NSBackingStoreBuffered
++	                         defer:YES];
++	if (!self)
++		return nil;
++
++	self.floatingPanel = YES;
++	self.hidesOnDeactivate = YES;
++	self.ignoresMouseEvents = YES;
++	self.opaque = NO;
++	self.backgroundColor = NSColor.clearColor;
++	self.hasShadow = YES;
++	self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
++	                          NSWindowCollectionBehaviorFullScreenAuxiliary |
++	                          NSWindowCollectionBehaviorIgnoresCycle;
++
++	auto *background = [[NSVisualEffectView alloc] initWithFrame:self.contentView.bounds];
++	background.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++	background.material = NSVisualEffectMaterialPopover;
++	background.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++	background.state = NSVisualEffectStateActive;
++	background.wantsLayer = YES;
++	background.layer.cornerRadius = 8;
++	background.layer.masksToBounds = YES;
++	self.contentView = background;
++
++	_composition = [NSTextField wrappingLabelWithString:@""];
++	_composition.lineBreakMode = NSLineBreakByCharWrapping;
++	[background addSubview:_composition];
++	return self;
++}
++
++- (BOOL)canBecomeKeyWindow
++{
++	return NO;
++}
++
++- (BOOL)canBecomeMainWindow
++{
++	return NO;
++}
++
++- (void)showAbove:(NSWindow *)parent
++{
++	if (self.parentWindow != parent)
++	{
++		[parent addChildWindow:self ordered:NSWindowAbove];
++		auto *notifications = NSNotificationCenter.defaultCenter;
++		for (NSNotificationName name in @[
++			     NSWindowDidResignKeyNotification, NSWindowWillMiniaturizeNotification,
++			     NSWindowWillCloseNotification, NSWindowDidChangeOcclusionStateNotification
++		     ])
++		{
++			[notifications addObserver:self
++			                  selector:@selector(parentStoppedInput:)
++			                      name:name
++			                    object:parent];
++		}
++	}
++	if (!self.visible)
++		[self orderFront:nil];
++}
++
++- (void)parentStoppedInput:(NSNotification *)notification
++{
++	NSWindow *parent = self.parentWindow;
++	if (notification.object != parent)
++		return;
++	if ([notification.name isEqualToString:NSWindowDidChangeOcclusionStateNotification] &&
++	    (parent.occlusionState & NSWindowOcclusionStateVisible))
++		return;
++	[self hideComposition];
++}
++
++- (void)hideComposition
++{
++	if (auto *parent = self.parentWindow)
++	{
++		[NSNotificationCenter.defaultCenter removeObserver:self name:nil object:parent];
++		[parent removeChildWindow:self];
++	}
++	[self orderOut:nil];
++	_composition.stringValue = @"";
++}
++@end
++
++namespace
++{
++NSWindow *focusedNativeWindow(SDL_Window *window)
++{
++	if (!window || SDL_GetKeyboardFocus() != window || !NSApp.active)
++		return nil;
++	auto *parent = (__bridge NSWindow *)SDL_GetPointerProperty(
++	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++	return parent.keyWindow && parent.visible && !parent.miniaturized && !parent.attachedSheet
++	           ? parent
++	           : nil;
++}
++
++// SDL converts Cocoa's marked-text selection from UTF-16 to Unicode scalar
++// offsets. Convert back for NSAttributedString and clamp to the marked text.
++NSUInteger utf16Index(NSString *text, NSUInteger scalars)
++{
++	NSUInteger index = 0;
++	for (; index < text.length && scalars > 0; --scalars)
++		index += CFStringIsSurrogateHighCharacter([text characterAtIndex:index]) ? 2 : 1;
++	return std::min(index, text.length);
++}
++
++NSMutableAttributedString *styledComposition(NSString *text, Sint32 start, Sint32 length)
++{
++	auto *paragraph = [[NSMutableParagraphStyle alloc] init];
++	paragraph.lineBreakMode = NSLineBreakByCharWrapping;
++	auto *result = [[NSMutableAttributedString alloc]
++	    initWithString:text
++	        attributes:@{
++		        NSFontAttributeName: [NSFont systemFontOfSize:15],
++		        NSForegroundColorAttributeName: NSColor.labelColor,
++		        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
++		        NSParagraphStyleAttributeName: paragraph
++	        }];
++	if (start >= 0 && length > 0)
++	{
++		const auto begin = utf16Index(text, static_cast<NSUInteger>(start));
++		const auto end = utf16Index(text, static_cast<NSUInteger>(start) + length);
++		if (end > begin)
++		{
++			[result addAttributes:@{
++				NSForegroundColorAttributeName: NSColor.selectedTextColor,
++				NSBackgroundColorAttributeName: NSColor.selectedTextBackgroundColor
++			}
++			                range:NSMakeRange(begin, end - begin)];
++		}
++	}
++	return result;
++}
++
++bool positionPanel(SoleilPreeditPanel *panel, NSWindow *parent, SDL_Window *window,
++                   SDL_Point anchor)
++{
++	const CGFloat height = [parent contentRectForFrameRect:parent.frame].size.height;
++	const NSPoint point = [parent convertPointToScreen:NSMakePoint(anchor.x, height - anchor.y)];
++	NSScreen *screen = parent.screen;
++	for (NSScreen *candidate in NSScreen.screens)
++	{
++		if (!NSPointInRect(point, candidate.frame))
++			continue;
++		screen = candidate;
++		break;
++	}
++	const NSRect bounds =
++	    (parent.styleMask & NSWindowStyleMaskFullScreen) ? screen.frame : screen.visibleFrame;
++	constexpr CGFloat horizontalPadding = 10;
++	constexpr CGFloat verticalPadding = 5;
++	const CGFloat textWidth = std::min<CGFloat>(600, NSWidth(bounds) - 2 * horizontalPadding);
++	const CGFloat textHeight = NSHeight(bounds) - 2 * verticalPadding;
++	if (textWidth < 24 || textHeight < 20)
++		return false;
++
++	const auto textSize = [panel.composition.attributedStringValue
++	                          boundingRectWithSize:NSMakeSize(textWidth, textHeight)
++	                                       options:NSStringDrawingUsesLineFragmentOrigin |
++	                                               NSStringDrawingUsesFontLeading]
++	                          .size;
++	const CGFloat width = std::clamp<CGFloat>(std::ceil(textSize.width) + 2, 24, textWidth);
++	const CGFloat heightOfText =
++	    std::clamp<CGFloat>(std::ceil(textSize.height) + 2, 20, textHeight);
++	const CGFloat panelWidth = width + 2 * horizontalPadding;
++	const CGFloat panelHeight = heightOfText + 2 * verticalPadding;
++	const NSRect frame =
++	    NSMakeRect(std::clamp(point.x, NSMinX(bounds), NSMaxX(bounds) - panelWidth),
++	               std::clamp(point.y - panelHeight, NSMinY(bounds), NSMaxY(bounds) - panelHeight),
++	               panelWidth, panelHeight);
++	[panel setFrame:frame display:YES];
++	panel.composition.frame = NSMakeRect(horizontalPadding, verticalPadding, width, heightOfText);
++
++	// SDL Cocoa turns this window-local top-left rectangle back into a
++	// screen rectangle for firstRectForCharacterRange.
++	const NSRect local = [parent convertRectFromScreen:frame];
++	const auto candidateHeight = static_cast<int>(std::lround(NSHeight(local)));
++	const SDL_Rect area{ static_cast<int>(std::lround(NSMinX(local))),
++		                 static_cast<int>(std::lround(height - NSMinY(local))) - candidateHeight,
++		                 static_cast<int>(std::lround(NSWidth(local))), candidateHeight };
++	SDL_SetTextInputArea(window, &area, 0);
++	auto *responder = parent.firstResponder;
++	if ([responder isKindOfClass:NSView.class])
++		[static_cast<NSView *>(responder).inputContext invalidateCharacterCoordinates];
++	return true;
++}
++
++NSString *inputSourceLabel(NSString *sourceID, NSArray<NSString *> *languages, bool ascii)
++{
++	NSString *preferred = languages.firstObject;
++	NSString *language =
++	    preferred ? [NSLocale componentsFromLocaleIdentifier:preferred][NSLocaleLanguageCode] : nil;
++	if ([language isEqualToString:@"zh"] || [sourceID hasPrefix:@"com.apple.inputmethod.SCIM"] ||
++	    [sourceID hasPrefix:@"com.apple.inputmethod.TCIM"])
++		return @"中";
++	if ([language isEqualToString:@"en"] || [sourceID isEqualToString:@"com.apple.keylayout.ABC"] ||
++	    [sourceID isEqualToString:@"com.apple.keylayout.US"])
++		return @"英";
++	if (language.length > 0)
++		return language.uppercaseString;
++	return ascii ? @"英" : @"未知";
++}
++}
++
++namespace soleil
++{
++struct MacIME::State
++{
++	SoleilPreeditPanel *panel = nil;
++	bool reporting = false;
++	std::string lastSource;
++
++	void reportInputSource()
++	{
++		@autoreleasepool
++		{
++			auto source = TISCopyCurrentKeyboardInputSource();
++			if (!source)
++				return;
++			auto *asciiProperty = static_cast<CFBooleanRef>(
++			    TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable));
++			const bool ascii = asciiProperty && CFBooleanGetValue(asciiProperty);
++			NSString *sourceID =
++			    (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
++			NSString *name =
++			    (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyLocalizedName);
++			auto *languages = (__bridge NSArray<NSString *> *)TISGetInputSourceProperty(
++			    source, kTISPropertyInputSourceLanguages);
++			NSString *label = inputSourceLabel(sourceID, languages, ascii);
++			CFRelease(source);
++			if (name.length == 0 || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 512 ||
++			    [label lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 32)
++				return;
++			auto *json = [NSJSONSerialization dataWithJSONObject:@{
++				@"type": @"input-source",
++				@"ascii": @(ascii),
++				@"shortLabel": label,
++				@"name": name
++			}
++			                                             options:NSJSONWritingSortedKeys
++			                                               error:nullptr];
++			if (json.length <= 2)
++				return;
++			// emit adds the protocol version and the outer JSON object.
++			std::string fields(static_cast<const char *>(json.bytes) + 1, json.length - 2);
++			if (fields == lastSource)
++				return;
++			lastSource = std::move(fields);
++			emit(lastSource);
++		}
++	}
++
++	static void sourceChanged(CFNotificationCenterRef, void *observer, CFNotificationName,
++	                          const void *, CFDictionaryRef)
++	{
++		auto *state = static_cast<State *>(observer);
++		if (state->reporting)
++			state->reportInputSource();
++	}
++};
++
++MacIME::MacIME() : _state(std::make_unique<State>())
++{
++}
++
++MacIME::~MacIME()
++{
++	setSourceReporting(false);
++	hideComposition();
++}
++
++void MacIME::setSourceReporting(bool enabled)
++{
++	if (_state->reporting == enabled)
++		return;
++	_state->reporting = enabled;
++	auto center = CFNotificationCenterGetDistributedCenter();
++	if (enabled)
++	{
++		CFNotificationCenterAddObserver(center, _state.get(), State::sourceChanged,
++		                                kTISNotifySelectedKeyboardInputSourceChanged, nullptr,
++		                                CFNotificationSuspensionBehaviorDeliverImmediately);
++		_state->reportInputSource();
++	}
++	else
++	{
++		CFNotificationCenterRemoveObserver(center, _state.get(),
++		                                   kTISNotifySelectedKeyboardInputSourceChanged, nullptr);
++		_state->lastSource.clear();
++	}
++}
++
++bool MacIME::showComposition(SDL_Window *window, SDL_Point anchor, const SDL_TextEditingEvent &edit)
++{
++	@autoreleasepool
++	{
++		constexpr size_t maxBytes = 64 * 1024;
++		auto *parent = focusedNativeWindow(window);
++		const size_t length = edit.text ? strnlen(edit.text, maxBytes + 1) : 0;
++		if (!parent || length == 0 || length > maxBytes)
++		{
++			hideComposition();
++			return false;
++		}
++		auto *text = [[NSString alloc] initWithBytes:edit.text
++		                                      length:length
++		                                    encoding:NSUTF8StringEncoding];
++		if (!text)
++		{
++			hideComposition();
++			return false;
++		}
++		if (!_state->panel)
++			_state->panel = [[SoleilPreeditPanel alloc] init];
++		auto *panel = _state->panel;
++		if (!panel)
++			return false;
++		if (panel.parentWindow != parent)
++			[panel hideComposition];
++		panel.composition.attributedStringValue = styledComposition(text, edit.start, edit.length);
++		if (!positionPanel(panel, parent, window, anchor))
++		{
++			hideComposition();
++			return false;
++		}
++		[panel showAbove:parent];
++		return true;
++	}
++}
++
++bool MacIME::positionComposition(SDL_Window *window, SDL_Point anchor)
++{
++	@autoreleasepool
++	{
++		auto *panel = _state->panel;
++		if (!panel.parentWindow)
++			return false;
++		auto *parent = focusedNativeWindow(window);
++		if (parent && panel.parentWindow == parent && positionPanel(panel, parent, window, anchor))
++			return true;
++		hideComposition();
++		return false;
++	}
++}
++
++void MacIME::hideComposition()
++{
++	[_state->panel hideComposition];
++}
++}

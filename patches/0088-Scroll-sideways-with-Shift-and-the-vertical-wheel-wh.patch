@@ -1,0 +1,63 @@
+From 931fa10f54fcf5aa7f0027832cdf06e9ab70cf6f Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:09:51 +0800
+Subject: [PATCH 088/100] Scroll sideways with Shift and the vertical wheel
+ when the server has no horizontal wheel
+
+ProRDP doesn't announce INPUT_FLAG_MOUSE_HWHEEL, so horizontal wheel events
+were dropped with a warning on every step. Without it, send the step as a
+vertical wheel with Shift held, which Windows and macOS read as sideways.
+---
+ client/SDL/SDL3/sdl_touch.cpp | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_touch.cpp b/client/SDL/SDL3/sdl_touch.cpp
+index 1bbb2a2924b3..91ae0c62d71b 100644
+--- a/client/SDL/SDL3/sdl_touch.cpp
++++ b/client/SDL/SDL3/sdl_touch.cpp
+@@ -27,6 +27,7 @@
+ #include <winpr/assert.h>
+ 
+ #include <freerdp/freerdp.h>
++#include <freerdp/scancode.h>
+ #include <freerdp/gdi/gdi.h>
+ 
+ #include <SDL3/SDL.h>
+@@ -87,6 +88,23 @@
+ 	});
+ }
+ 
++/* Soleil: servers that do not announce INPUT_FLAG_MOUSE_HWHEEL (ProRDP on macOS) drop horizontal
++ * wheel events. Send them as Shift + vertical wheel instead, which Windows and macOS applications
++ * both scroll sideways. A horizontal rotation to the right is a vertical one downwards. Shift is only
++ * pressed and released here when the user is not already holding it. */
++[[nodiscard]] static bool send_shifted_wheel(SdlContext* sdl, INT32 value)
++{
++	WINPR_ASSERT(sdl);
++	auto* input = sdl->context()->input;
++	const bool held = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
++	if (!held && !freerdp_input_send_keyboard_event_ex(input, TRUE, FALSE, RDP_SCANCODE_LSHIFT))
++		return false;
++	const bool sent = send_mouse_wheel(sdl, PTR_FLAGS_WHEEL, -value);
++	if (!held && !freerdp_input_send_keyboard_event_ex(input, FALSE, FALSE, RDP_SCANCODE_LSHIFT))
++		return false;
++	return sent;
++}
++
+ [[nodiscard]] static UINT32 sdl_scale_pressure(const float pressure)
+ {
+ 	const float val = pressure * 0x400; /* [MS-RDPEI] 2.2.3.3.1.1 RDPINPUT_TOUCH_CONTACT */
+@@ -176,7 +194,12 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseWheelEvent& ev)
+ 
+ 	if (x != 0)
+ 	{
+-		if (!send_mouse_wheel(sdl, PTR_FLAGS_HWHEEL, x))
++		if (freerdp_settings_get_bool(sdl->context()->settings, FreeRDP_HasHorizontalWheel))
++		{
++			if (!send_mouse_wheel(sdl, PTR_FLAGS_HWHEEL, x))
++				return false;
++		}
++		else if (!send_shifted_wheel(sdl, x))
+ 			return false;
+ 	}
+ 	return TRUE;

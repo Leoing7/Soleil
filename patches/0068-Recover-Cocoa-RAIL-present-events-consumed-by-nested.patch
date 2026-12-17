@@ -1,0 +1,65 @@
+From 582ee0dc6ddb8877ef210961f135febcf5276603 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:17:43 +0800
+Subject: [PATCH 068/100] Recover Cocoa RAIL present events consumed by nested
+ dialogs
+
+---
+ client/SDL/SDL3/sdl_rail_platform_mac.mm       |  2 +-
+ client/SDL/SDL3/sdl_rail_present.hpp           |  5 ++++-
+ client/SDL/SDL3/test/TestSoleilRailPresent.cpp | 11 +++++++----
+ 3 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail_platform_mac.mm b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+index b9bfba9852c9..335752a81a8b 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_mac.mm
++++ b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+@@ -288,7 +288,7 @@ - (void)tick:(CADisplayLink*)link;
+ @implementation FreeRDPRailDisplayTarget
+ - (void)tick:(__unused CADisplayLink*)link
+ {
+-	(void)railPresentEvent.queue([]()
++	(void)railPresentEvent.queue(SDL_HasEvent(SDL_EVENT_USER_PRESENT), []()
+ 	{
+ 		SDL_Event event{};
+ 		event.type = SDL_EVENT_USER_PRESENT;
+diff --git a/client/SDL/SDL3/sdl_rail_present.hpp b/client/SDL/SDL3/sdl_rail_present.hpp
+index 94be2a3a86d6..9e7388c9ee2b 100644
+--- a/client/SDL/SDL3/sdl_rail_present.hpp
++++ b/client/SDL/SDL3/sdl_rail_present.hpp
+@@ -17,8 +17,11 @@ namespace soleil
+ 	{
+ 	public:
+ 		template <class Push>
+-		bool queue(Push push)
++		bool queue(bool inEventQueue, Push push)
+ 		{
++			/* Nested SDL dialogs can take the event without acknowledging it. */
++			if (!inEventQueue)
++				consume();
+ 			if (_queued.exchange(true))
+ 				return false;
+ 			if (push())
+diff --git a/client/SDL/SDL3/test/TestSoleilRailPresent.cpp b/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+index d9abd7996242..d2d7674dc367 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+@@ -18,11 +18,14 @@ int main()
+ 	soleil::RailPresentEvent event;
+ 	int pushed = 0;
+ 	const auto push = [&] { return ++pushed != 2; };
+-	require(event.queue(push), "the first display callback posts an event");
+-	require(!event.queue(push) && pushed == 1, "coalesce until the main loop consumes the event");
++	require(event.queue(false, push), "the first display callback posts an event");
++	require(!event.queue(true, push) && pushed == 1, "coalesce while the event is queued");
+ 	event.consume();
+-	require(!event.queue(push) && pushed == 2, "report a failed event insertion");
+-	require(event.queue(push) && pushed == 3, "a failed insertion must allow the next callback");
++	require(!event.queue(false, push) && pushed == 2, "report a failed event insertion");
++	require(event.queue(false, push) && pushed == 3, "a failed insertion allows the next callback");
++	require(event.queue(false, push) && pushed == 4,
++	        "the next callback replaces an event taken by a nested dialog");
++	require(!event.queue(true, push) && pushed == 4, "coalesce the replacement event");
+ 
+ 	using Pass = soleil::RailPaintPass;
+ 	soleil::RailPresentCadence cadence;

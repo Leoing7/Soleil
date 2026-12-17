@@ -1,0 +1,624 @@
+From deddf3126e9cce069e667a412e2bd04ed56d5565 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:38:52 +0800
+Subject: [PATCH 042/100] SDL3: align the Cocoa drag probe to negotiated
+ geometry and frame echoes
+
+(cherry picked from commit 7d62a8aa8e0e72fdafd1cab0f1c6dcba89daaf7a)
+---
+ client/SDL/SDL3/sdl_context.cpp               |   2 +-
+ client/SDL/SDL3/sdl_rail.cpp                  | 164 ++++++++++++++----
+ client/SDL/SDL3/sdl_rail.hpp                  |  20 ++-
+ client/SDL/SDL3/sdl_rail_platform.cpp         |  10 ++
+ client/SDL/SDL3/sdl_rail_platform.hpp         |   2 +
+ .../SDL/SDL3/sdl_rail_platform_geometry.hpp   |  32 ++++
+ client/SDL/SDL3/sdl_rail_window.cpp           |  14 ++
+ client/SDL/SDL3/sdl_rail_window.hpp           |   3 +
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  |  35 ++++
+ 9 files changed, 244 insertions(+), 38 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index f2e62cc457b7..4c72f30955f2 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1829,7 +1829,7 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 			/* Record the forwarded left press: it is the anchor of any server modal move/size
+ 			 * loop this press starts (the loop moves the window by release - anchor). */
+ 			if ((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) && (ev.button == SDL_BUTTON_LEFT))
+-				_rail.noteLeftPress(copy.button.x, copy.button.y);
++				_rail.noteLeftPress(ev, copy.button.x, copy.button.y);
+ 			return SdlTouch::handleEvent(this, copy.button);
+ 		}
+ 	}
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 522211a80643..b575a95d18da 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -66,6 +66,12 @@
+ 
+ static constexpr Uint32 kTrackedDragTickMs = 16;
+ 
++/* Non-zero edge means margins exist; all-zero means "no band". */
++static bool marginsSet(const SDL_Rect& m)
++{
++	return m.x || m.y || m.w || m.h;
++}
++
+ SdlRail::SdlRail(SdlContext* context) :
+     _context(context)
+ #if defined(WITH_SOLEIL_RAIL_TRAY)
+@@ -444,6 +450,27 @@ bool SdlRail::translateToServer(SDL_WindowID id, float& x, float& y)
+ 	return true;
+ }
+ 
++void SdlRail::noteLeftPress(const SDL_MouseButtonEvent& event, float x, float y)
++{
++	_lastPressServer = { static_cast<int>(x), static_cast<int>(y) };
++	_lastPointerServer = _lastPressServer;
++	if (!clientTrackedDrag() || event.which == SDL_TOUCH_MOUSEID)
++		return;
++
++	std::unique_lock lock(_windowsLock);
++	const auto* appWindow = getWindowBySdlId(event.windowID);
++	if (!appWindow || !appWindow->window() || appWindow->isDeleted())
++		return;
++	SDL_Rect local{};
++	if (!SDL_GetWindowPosition(appWindow->window(), &local.x, &local.y) ||
++	    !SDL_GetWindowSize(appWindow->window(), &local.w, &local.h))
++		return;
++	/* SDL's button coordinates describe the press even when START arrives after motion. */
++	const SDL_FPoint pointer = { static_cast<float>(local.x) + event.x,
++		                         static_cast<float>(local.y) + event.y };
++	_trackedPress = { event.windowID, pointer, local, appWindow->windowRect() };
++}
++
+ void SdlRail::notePopupMoved(SDL_WindowID id)
+ {
+ 	/* X11 input already matches the server rect; only Wayland lags behind it. */
+@@ -481,7 +508,7 @@ SdlRailWindow* SdlRail::addWindow(uint64_t id, const SDL_Rect& rect)
+ }
+ 
+ /* Caller holds _windowsLock or runs before any window exists. */
+-void SdlRail::updateCoordinates()
++void SdlRail::updateCoordinates(SDL_Point primaryOverride)
+ {
+ 	const auto* settings = _context->common()->context.settings;
+ 	_displayShift = { freerdp_settings_get_int32(settings, FreeRDP_MonitorLocalShiftX),
+@@ -500,6 +527,8 @@ void SdlRail::updateCoordinates()
+ 		if (mon->is_primary || (count == 1))
+ 			_primarySize = { mon->width, mon->height };
+ 	}
++	if (primaryOverride.x > 0 && primaryOverride.y > 0)
++		_primarySize = primaryOverride;
+ 	/* Soleil: the session sits below the menu bar on a notched Mac (other monitors keep the
+ 	 * primary's shift). */
+ 	_displayShift.y += soleil::railSessionTopInset(_primarySize.y);
+@@ -509,6 +538,37 @@ void SdlRail::updateCoordinates()
+ 	         _inputOrigin.y);
+ }
+ 
++void SdlRail::configureTrackedGeometry(SDL_Point desktop)
++{
++	_trackedGeometryConfigured = true;
++	SDL_Rect bounds{};
++	int count = 0;
++	SDL_DisplayID* displays = SDL_GetDisplays(&count);
++	if (displays && count == 1)
++		(void)SDL_GetDisplayBounds(displays[0], &bounds);
++	SDL_free(displays);
++
++	const float modeDensity = railScale();
++	const auto* settings = _context->common()->context.settings;
++	const bool usePoints = modeDensity > 1.0f &&
++	                       freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) == 1 &&
++	                       railTrackedDragUsesPointGeometry(bounds, desktop);
++	if (usePoints)
++	{
++		/* Choose once, before the SDL windows allocate their backing stores. */
++		railPlatformSetDragProbePointGeometry(true);
++		updateCoordinates(desktop);
++		for (auto& [id, window] : _windows)
++		{
++			window.setLocalShift(_localShift);
++			window.setDesktopOrigin(_inputOrigin);
++		}
++	}
++	WLog_DBG(TAG, "drag probe geometry displays=%d local=%dx%d desktop=%dx%d mode=%.1f scale=%.1f",
++	         count, bounds.w, bounds.h, desktop.x, desktop.y, static_cast<double>(modeDensity),
++	         static_cast<double>(railScale()));
++}
++
+ void SdlRail::enableRemoteAppMode(bool enable)
+ {
+ 	_enabled = enable;
+@@ -558,8 +618,17 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 		return true;
+ 
+ 	std::unique_lock lock(_windowsLock);
+-	if (clientTrackedDrag() && _localMove.id != 0)
+-		updateTrackedMove(false);
++	if (clientTrackedDrag())
++	{
++		if (!_trackedGeometryConfigured)
++		{
++			if (!primary)
++				return true; /* The negotiated drawable size is known in postConnect. */
++			configureTrackedGeometry({ primary->w, primary->h });
++		}
++		if (_localMove.id != 0)
++			updateTrackedMove(false);
++	}
+ 
+ 	/* Report workarea once (avoids maximizing under local panels). */
+ 	if (_sentWorkArea.w == 0)
+@@ -1223,7 +1292,10 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	/* Reset session and move state on reconnect. */
+ 	_localMove = {};
+ 	_moveLoop = {};
++	_trackedPress = {};
+ 	_trackedRelease = {};
++	_trackedGeometryConfigured = false;
++	railPlatformSetDragProbePointGeometry(false);
+ 	_sessionMargins = {};
+ 	_sentWorkArea = {};
+ 	_clientActiveId = 0;
+@@ -1571,12 +1643,16 @@ UINT SdlRail::server_local_move_size(RailClientContext* context,
+ 					WLog_DBG(TAG, "deferred snap resize id=0x%08" PRIx32 " rect=%d,%d %dx%d",
+ 					         localMoveSize->windowId, actions.snapRect.x, actions.snapRect.y,
+ 					         actions.snapRect.w, actions.snapRect.h);
+-					rail->sendClientWindowMove(appWindow, actions.snapRect);
+ 					if (clientTrackedDrag())
+ 					{
++						if (localMoveSize->moveSizeType == RAIL_WMSZ_MOVE &&
++						    rail->_trackedRelease.window == localMoveSize->windowId &&
++						    !marginsSet(appWindow->trackedDragFrameMargins()))
++							rail->_trackedRelease.pendingFrameCorrection = actions.snapRect;
+ 						appWindow->adoptLocalGeometry(actions.snapRect);
+ 						(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 					}
++					rail->sendClientWindowMove(appWindow, actions.snapRect);
+ 				}
+ 				/* WM resize can land after button-up (e.g. KDE tiling) while syncGeometry was
+ 				 * latched out. Sync post-loop geometry now; also needed for deferred snaps where
+@@ -1684,16 +1760,14 @@ SDL_Window* SdlRail::beginLocalMove(uint32_t windowId, uint16_t moveType)
+ 	if (!appWindow || !appWindow->window() || appWindow->isPopup())
+ 		return nullptr;
+ 	auto* sdlWindow = appWindow->window();
+-	SDL_FPoint pointer{};
+-	SDL_Rect initial{};
+ 	Uint64 trackedNextTick = 0;
+ 	if (tracked)
+ 	{
+ 		/* Cocoa reports NSEvent's global pointer and live pressed buttons in SDL points. */
+-		const bool held = (SDL_GetGlobalMouseState(&pointer.x, &pointer.y) & SDL_BUTTON_LMASK) != 0;
+-		if (!held || _moveLoop.id != windowId || _localMove.id != 0 || appWindow->isDeleted() ||
+-		    appWindow->railMinimized() || appWindow->effectivelyMaximized() ||
+-		    appWindow->loopEndPending())
++		const bool held = (SDL_GetGlobalMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
++		if (!held || _trackedPress.window != appWindow->sdlId() || _moveLoop.id != windowId ||
++		    _localMove.id != 0 || appWindow->isDeleted() || appWindow->railMinimized() ||
++		    appWindow->effectivelyMaximized() || appWindow->loopEndPending())
+ 		{
+ 			WLog_DBG(TAG,
+ 			         "drag probe skipped id=0x%08" PRIx32 " type=%" PRIu16
+@@ -1703,9 +1777,7 @@ SDL_Window* SdlRail::beginLocalMove(uint32_t windowId, uint16_t moveType)
+ 			return nullptr;
+ 		}
+ 		trackedNextTick = SDL_GetTicks() + kTrackedDragTickMs;
+-		if (!SDL_GetWindowPosition(sdlWindow, &initial.x, &initial.y) ||
+-		    !SDL_GetWindowSize(sdlWindow, &initial.w, &initial.h) ||
+-		    !sdl_push_update_after(kTrackedDragTickMs))
++		if (!sdl_push_update_after(kTrackedDragTickMs))
+ 			return nullptr;
+ 	}
+ 
+@@ -1721,10 +1793,14 @@ SDL_Window* SdlRail::beginLocalMove(uint32_t windowId, uint16_t moveType)
+ 		_localMove.type = moveType;
+ 		if (tracked)
+ 		{
+-			_localMove.trackedPointer = pointer;
+-			_localMove.trackedStart = initial;
++			_localMove.trackedPointer = _trackedPress.pointer;
++			_localMove.trackedStart = _trackedPress.local;
++			_localMove.trackedServerRect = _trackedPress.server;
+ 			_localMove.trackedNextTick = trackedNextTick;
+ 			_trackedRelease.window = windowId;
++			const SDL_FPoint pointer = _trackedPress.pointer;
++			const SDL_Rect initial = _trackedPress.local;
++			_trackedPress = {};
+ 			WLog_DBG(TAG,
+ 			         "drag probe start id=0x%08" PRIx32 " type=%" PRIu16
+ 			         " pointer=%.1f,%.1f local=%d,%d %dx%d anchor=%d,%d shift=%d,%d origin=%d,%d "
+@@ -1804,7 +1880,8 @@ void SdlRail::moveToDisplay(SdlRailWindow* appWindow, SDL_DisplayID display)
+  * _windowsLock). */
+ void SdlRail::sendClientWindowMove(SdlRailWindow* appWindow, const SDL_Rect& serverRect)
+ {
+-	const SDL_Rect fm = appWindow->frameMargins();
++	const SDL_Rect fm = railPlatformCaps().safeDragRelease ? appWindow->trackedDragFrameMargins()
++	                                                       : appWindow->frameMargins();
+ 	RAIL_WINDOW_MOVE_ORDER move = {};
+ 	move.windowId = static_cast<UINT32>(appWindow->id());
+ 	move.left = WINPR_ASSERTING_INT_CAST(INT16, serverRect.x - fm.x);
+@@ -2164,9 +2241,11 @@ bool SdlRail::handleTrackedMouseButton(const SDL_MouseButtonEvent& event)
+ 	if (!clientTrackedDrag() || event.button != SDL_BUTTON_LEFT || event.which == SDL_TOUCH_MOUSEID)
+ 		return false;
+ 	std::unique_lock lock(_windowsLock);
++	_trackedPress = {};
+ 	if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+ 	{
+ 		_trackedRelease.swallowLeftUp = false;
++		_trackedRelease.pendingFrameCorrection.reset();
+ 		return false;
+ 	}
+ 	if (_localMove.id != 0 && !_localMove.serverEnded)
+@@ -2267,20 +2346,23 @@ void SdlRail::updateTrackedMove(bool leftUpEvent)
+ 	const SDL_Rect initial = railToServer(start);
+ 	const SDL_Rect diff = { actual.x - initial.x, actual.y - initial.y, actual.w - initial.w,
+ 		                    actual.h - initial.h };
+-	SDL_Rect outer = appWindow->outerRect();
+-	outer.x += diff.x;
+-	outer.y += diff.y;
+-	outer.w += diff.w;
+-	outer.h += diff.h;
+-	const SDL_Rect rect = appWindow->serverRect(outer);
++	SDL_Rect rect = _localMove.trackedServerRect;
++	rect.x += diff.x;
++	rect.y += diff.y;
++	if (type != RAIL_WMSZ_MOVE)
++	{
++		rect.w += diff.w;
++		rect.h += diff.h;
++	}
+ 	const SDL_Point exact = railTrackedDragRelease(_localMove.anchor, diff, type, desktop);
+ 	const bool safe = railPlatformCaps().safeDragRelease;
+ 	const SDL_Point sent = safe ? railSafeDragRelease(exact, releaseArea) : exact;
++	const bool defer = safe && railTrackedDragNeedsWindowMove(type, exact, sent);
+ 	_localMove = {};
+ 	_trackedRelease.swallowLeftUp = !leftUpEvent;
+ 	_trackedRelease.observeUntil = now + 1500;
+ 	appWindow->armLoopEnd();
+-	if (safe)
++	if (defer)
+ 		appWindow->deferSnap(rect);
+ 	else
+ 		appWindow->adoptLocalGeometry(rect);
+@@ -2290,13 +2372,35 @@ void SdlRail::updateTrackedMove(bool leftUpEvent)
+ 	         " monitor=%d,%d %dx%d target=%d,%d %dx%d defer=%d",
+ 	         id, leftUpEvent, display, at.x, at.y, top, exact.x, exact.y, sent.x, sent.y,
+ 	         releaseArea.x, releaseArea.y, releaseArea.w, releaseArea.h, rect.x, rect.y, rect.w,
+-	         rect.h, safe);
++	         rect.h, defer);
+ 	if (!freerdp_client_send_button_event(_context->common(), FALSE, PTR_FLAGS_BUTTON1, sent.x,
+ 	                                      sent.y))
+ 		WLog_WARN(TAG, "drag probe left-up send failed id=0x%08" PRIx32, id);
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+ 
++bool SdlRail::correctTrackedDragFrame(SdlRailWindow* window, const SDL_Rect& rect)
++{
++	const auto& release = _trackedRelease;
++	if (!release.pendingFrameCorrection || release.window != window->id() ||
++	    SDL_GetTicks() > release.observeUntil || window->effectivelyMaximized() ||
++	    window->railMinimized() || marginsSet(window->trackedDragFrameMargins()))
++		return false;
++
++	const SDL_Rect target = *release.pendingFrameCorrection;
++	const auto measured = railTrackedDragObservedMargins(target, rect);
++	if (!measured)
++		return false;
++
++	/* One correction after the modal loop. The next drag can use this window's own margins. */
++	_trackedRelease.pendingFrameCorrection.reset();
++	window->setTrackedDragFrameMargins(*measured);
++	WLog_DBG(TAG, "drag probe frame correction id=0x%08" PRIx64 " margins=%d,%d,%d,%d",
++	         window->id(), measured->x, measured->y, measured->w, measured->h);
++	sendClientWindowMove(window, target);
++	return true;
++}
++
+ UINT SdlRail::server_power_display_request(RailClientContext* context,
+                                            const RAIL_POWER_DISPLAY_REQUEST* power)
+ {
+@@ -2338,12 +2442,6 @@ UINT SdlRail::server_min_max_info(RailClientContext* context,
+ 
+ /* --- window order callbacks --- */
+ 
+-/* Non-zero edge means margins exist; all-zero means "no band". */
+-static bool marginsSet(const SDL_Rect& m)
+-{
+-	return m.x || m.y || m.w || m.h;
+-}
+-
+ /* RESIZE_MARGIN fields: set this window's frame margins and seed/backfill the session BAND. */
+ void SdlRail::updateMargins(SdlRailWindow* appWindow, const WINDOW_ORDER_INFO* orderInfo,
+                             const WINDOW_STATE_ORDER* state)
+@@ -2500,7 +2598,9 @@ BOOL SdlRail::window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 		    SDL_GetTicks() <= rail->_trackedRelease.observeUntil)
+ 			WLog_DBG(TAG, "drag probe server rect id=0x%08" PRIx32 " rect=%d,%d %dx%d",
+ 			         orderInfo->windowId, r.x, r.y, r.w, r.h);
+-		appWindow->updateWindowRect(r);
++		if (!(fieldFlags & WINDOW_ORDER_FIELD_WND_SIZE) ||
++		    !rail->correctTrackedDragFrame(appWindow, r))
++			appWindow->updateWindowRect(r);
+ 	}
+ 	if (fieldFlags & WINDOW_ORDER_FIELD_OWNER)
+ 		appWindow->setOwner(windowState->ownerWindowId);
+@@ -2650,6 +2750,8 @@ BOOL SdlRail::window_delete(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 	rail->_windowSurface.erase(orderInfo->windowId);
+ 	if (rail->_localMove.id == orderInfo->windowId)
+ 		rail->_localMove = {};
++	if (rail->_trackedRelease.window == orderInfo->windowId)
++		rail->_trackedRelease.pendingFrameCorrection.reset();
+ 	if (rail->_clientActiveId == orderInfo->windowId)
+ 		rail->_clientActiveId = 0;
+ 	if (rail->_focusedAppId == orderInfo->windowId)
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index cc1f75aa4bbe..67b59e95b611 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -110,18 +110,13 @@ class SdlRail
+ 	/* Local focus change: send ClientActivate, like xf FocusIn/FocusOut. */
+ 	void handleFocus(SDL_WindowID id, bool gained);
+ 	void handleDisplayChanged(SDL_WindowID id, SDL_DisplayID display);
+-	void updateCoordinates();
+ 	/* Activate window on server if not already active. */
+ 	void ensureActive(SDL_WindowID id);
+ 	/* Rewrite window-local (x,y) to server-absolute; false if id is not a RAIL window. */
+ 	bool translateToServer(SDL_WindowID id, float& x, float& y);
+ 	void notePopupMoved(SDL_WindowID id);
+ 	/* Record position of last left button-down. */
+-	void noteLeftPress(float x, float y)
+-	{
+-		_lastPressServer = { static_cast<int>(x), static_cast<int>(y) };
+-		_lastPointerServer = _lastPressServer;
+-	}
++	void noteLeftPress(const SDL_MouseButtonEvent& event, float x, float y);
+ 	/* Record pointer position on server. */
+ 	void noteServerPointer(float x, float y)
+ 	{
+@@ -156,6 +151,9 @@ class SdlRail
+ 	[[nodiscard]] SDL_Window* beginLocalMove(uint32_t windowId, uint16_t moveType);
+ 	/* Run on the main thread with _windowsLock held. */
+ 	void updateTrackedMove(bool leftUpEvent);
++	bool correctTrackedDragFrame(SdlRailWindow* window, const SDL_Rect& rect);
++	void configureTrackedGeometry(SDL_Point desktop);
++	void updateCoordinates(SDL_Point primaryOverride = {});
+ 	/* _windows helpers: callers must hold _windowsLock. */
+ 	[[nodiscard]] SdlRailWindow* getWindow(uint64_t id);
+ 	[[nodiscard]] SdlRailWindow* getWindowBySdlId(SDL_WindowID id);
+@@ -300,6 +298,7 @@ class SdlRail
+ 	SDL_Rect _sentWorkArea = { 0, 0, 0, 0 };
+ 	/* Primary monitor size in server pixels; the work area must stay inside it. */
+ 	SDL_Point _primarySize = { 0, 0 };
++	bool _trackedGeometryConfigured = false;
+ 	/* Window id -> the surface the server mapped to it last (guarded by _windowsLock). */
+ 	std::map<uint64_t, uint16_t> _windowSurface;
+ 	/* startProgram() holds the exec back until this tick (guarded by _windowsLock). */
+@@ -331,14 +330,23 @@ class SdlRail
+ 		/* Cocoa: pointer and window geometry both use SDL global logical points. */
+ 		SDL_FPoint trackedPointer{};
+ 		SDL_Rect trackedStart{};
++		SDL_Rect trackedServerRect{};
+ 		Uint64 trackedNextTick = 0;
+ 	};
+ 	LocalMove _localMove;
+ 	struct
++	{
++		SDL_WindowID window = 0;
++		SDL_FPoint pointer{};
++		SDL_Rect local{};
++		SDL_Rect server{};
++	} _trackedPress;
++	struct
+ 	{
+ 		uint32_t window = 0;
+ 		Uint64 observeUntil = 0;
+ 		bool swallowLeftUp = false;
++		std::optional<SDL_Rect> pendingFrameCorrection;
+ 	} _trackedRelease;
+ 	/* Server move/size loop in progress (_windowsLock). */
+ 	struct
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index 93a16d080a2e..e13c471405fd 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -23,6 +23,7 @@
+ #include "sdl_win32.hpp"
+ #include "sdl_x11.hpp"
+ 
++#include <atomic>
+ #include <cmath>
+ #include <cstring>
+ #include <tuple>
+@@ -32,6 +33,13 @@
+ 
+ #define TAG CLIENT_TAG("sdl.rail")
+ 
++static std::atomic_bool dragProbePointGeometry{ false };
++
++void railPlatformSetDragProbePointGeometry(bool enabled)
++{
++	dragProbePointGeometry = enabled;
++}
++
+ static RailPlatformCaps detectRailPlatformCaps()
+ {
+ 	RailPlatformCaps caps;
+@@ -89,6 +97,8 @@ const RailPlatformCaps& railPlatformCaps()
+ 
+ float railScale()
+ {
++	if (dragProbePointGeometry)
++		return 1.0f;
+ 	const char* driver = SDL_GetCurrentVideoDriver();
+ 	if (!driver || (strcmp(driver, "cocoa") != 0))
+ 		return 1.0f;
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index 4a46967ef07e..39c421f35313 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -73,6 +73,8 @@ struct RailPlatformCaps
+  * rect on the way out and doubles it on the way back. 1 elsewhere, where windows are placed in
+  * pixels already. RAIL windows are high pixel density there, so their pixels are server pixels. */
+ [[nodiscard]] float railScale();
++/* The Cocoa drag probe can use a 1× backing when the negotiated screen is in logical points. */
++void railPlatformSetDragProbePointGeometry(bool enabled);
+ /* Server rect -> local window rect: positions rounded, sizes rounded up (nothing is cut off). */
+ [[nodiscard]] SDL_Rect railToLocal(const SDL_Rect& server);
+ [[nodiscard]] int railLengthToLocal(int server);
+diff --git a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+index 3b444a1e8d11..69740aff2fb7 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+@@ -4,10 +4,18 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <limits>
++#include <optional>
+ 
+ #include <SDL3/SDL_rect.h>
+ #include <freerdp/rail.h>
+ 
++/* A negotiated single-screen desktop may match Cocoa points even when the mode is HiDPI. */
++[[nodiscard]] inline bool railTrackedDragUsesPointGeometry(const SDL_Rect& display,
++                                                           const SDL_Point& desktop)
++{
++	return display.w > 0 && display.h > 0 && display.w == desktop.x && display.h == desktop.y;
++}
++
+ /* Active drag edges for RAIL_WMSZ_*. */
+ struct RailEdges
+ {
+@@ -92,3 +100,27 @@ struct RailEdges
+ 		std::clamp(requested.y, area.y + insetY, area.y + std::max(insetY, area.h - 1 - insetY))
+ 	};
+ }
++
++[[nodiscard]] inline bool railTrackedDragNeedsWindowMove(uint16_t moveType, SDL_Point exact,
++                                                         SDL_Point sent)
++{
++	return moveType != RAIL_WMSZ_MOVE || exact.x != sent.x || exact.y != sent.y;
++}
++
++/* A server can trim invisible frame edges even when it announced zero margins. */
++[[nodiscard]] inline std::optional<SDL_Rect> railTrackedDragObservedMargins(const SDL_Rect& sent,
++                                                                            const SDL_Rect& visible)
++{
++	constexpr int maxMargin = 64;
++	if (visible.w <= 0 || visible.h <= 0 || (visible.w >= sent.w && visible.h >= sent.h))
++		return std::nullopt;
++	const auto left = static_cast<int64_t>(visible.x) - sent.x;
++	const auto top = static_cast<int64_t>(visible.y) - sent.y;
++	const auto right = static_cast<int64_t>(sent.w) - visible.w - left;
++	const auto bottom = static_cast<int64_t>(sent.h) - visible.h - top;
++	const auto withinFrame = [](int64_t value) { return value >= 0 && value <= maxMargin; };
++	if (!withinFrame(left) || !withinFrame(top) || !withinFrame(right) || !withinFrame(bottom))
++		return std::nullopt;
++	return SDL_Rect{ static_cast<int>(left), static_cast<int>(top), static_cast<int>(right),
++		             static_cast<int>(bottom) };
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 005910e519b0..1d6bdd86edc5 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -389,6 +389,20 @@ SDL_Rect SdlRailWindow::frameMargins() const
+ 	return _frameMargins;
+ }
+ 
++void SdlRailWindow::setTrackedDragFrameMargins(const SDL_Rect& margins)
++{
++	std::unique_lock lock(_gfxLock);
++	_trackedDragFrameMargins = margins;
++}
++
++SDL_Rect SdlRailWindow::trackedDragFrameMargins() const
++{
++	std::unique_lock lock(_gfxLock);
++	if (_frameMargins.x || _frameMargins.y || _frameMargins.w || _frameMargins.h)
++		return _frameMargins;
++	return _trackedDragFrameMargins;
++}
++
+ bool SdlRailWindow::takeUnconfirmedReport(SDL_Rect& rect)
+ {
+ 	std::unique_lock lock(_gfxLock);
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 56de3b0d8962..0fe6f619cfbb 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -115,6 +115,8 @@ class SdlRailWindow
+ 	/* Raw server frame margins. */
+ 	void setFrameMargins(const SDL_Rect& m);
+ 	[[nodiscard]] SDL_Rect frameMargins() const;
++	void setTrackedDragFrameMargins(const SDL_Rect& margins);
++	[[nodiscard]] SDL_Rect trackedDragFrameMargins() const;
+ 	[[nodiscard]] bool takeUnconfirmedReport(SDL_Rect& rect);
+ 
+ 	/* Owning window id (WINDOW_ORDER_FIELD_OWNER); popups position relative to it. */
+@@ -303,6 +305,7 @@ class SdlRailWindow
+ 	uint64_t _ownerId = 0;
+ 	SDL_Rect _resizeMargins = { 0, 0, 0, 0 }; /* x=left y=top w=right h=bottom */
+ 	SDL_Rect _frameMargins = { 0, 0, 0, 0 };  /* raw server margins, for ClientWindowMove */
++	SDL_Rect _trackedDragFrameMargins{}; /* observed only from this window's Cocoa probe echo */
+ 	/* Insets applied to active SDL window; stripped to recover server coordinates. */
+ 	SDL_Rect _appliedInsets = { 0, 0, 0, 0 };
+ 	bool _wasMaximized = false; /* refresh insets on the maximize rising edge */
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index 2dd583770c34..b3e1ebe8cfb6 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -5,6 +5,14 @@
+ #include <cstdlib>
+ #include <limits>
+ 
++static void expect(const char* label, bool condition)
++{
++	if (condition)
++		return;
++	std::fprintf(stderr, "%s\n", label);
++	std::exit(EXIT_FAILURE);
++}
++
+ static void expect(const char* label, SDL_Rect actual, SDL_Rect expected)
+ {
+ 	if (actual.x == expected.x && actual.y == expected.y && actual.w == expected.w &&
+@@ -26,6 +34,14 @@ static void expect(const char* label, SDL_Point actual, SDL_Point expected)
+ 
+ int main()
+ {
++	const SDL_Rect virtualDisplay{ 0, 0, 1920, 1080 };
++	expect("a 1920×1080 negotiated desktop covers the virtual display in points",
++	       railTrackedDragUsesPointGeometry(virtualDisplay, { 1920, 1080 }));
++	expect("a Retina desktop keeps backing-pixel geometry",
++	       !railTrackedDragUsesPointGeometry({ 0, 0, 2560, 1440 }, { 5120, 2880 }));
++	expect("a missing display cannot select point geometry",
++	       !railTrackedDragUsesPointGeometry({}, {}));
++
+ 	const SDL_Rect start{ 200, 100, 300, 200 };
+ 	const auto resize = [&](uint16_t type)
+ 	{ return railTrackedDragRect(start, { 25, 30 }, type, {}, {}, 0); };
+@@ -84,5 +100,24 @@ int main()
+ 	       { 96, 983 });
+ 	expect("safe release in tiny area", railSafeDragRelease({ 100, 50 }, { 20, 10, 1, 2 }),
+ 	       { 20, 11 });
++	expect("a normal move already lands at the raw release point",
++	       !railTrackedDragNeedsWindowMove(RAIL_WMSZ_MOVE, { 1923, 553 }, { 1923, 553 }));
++	expect("a safe release shifted inward needs a final move",
++	       railTrackedDragNeedsWindowMove(RAIL_WMSZ_MOVE, { 35, 511 }, { 96, 511 }));
++	expect("a resize still reports the entire resulting rectangle",
++	       railTrackedDragNeedsWindowMove(RAIL_WMSZ_TOPLEFT, { 1923, 553 }, { 1923, 553 }));
++
++	const SDL_Rect moved{ 1531, 525, 944, 821 };
++	const auto hiddenFrame = railTrackedDragObservedMargins(moved, { 1542, 525, 922, 810 });
++	expect("a visible echo can reveal unreported invisible margins", hiddenFrame.has_value());
++	expect("measured Windows trim", hiddenFrame.value(), { 11, 0, 11, 11 });
++	expect("an exact echo never learns margins", !railTrackedDragObservedMargins(moved, moved));
++	expect("a modal release echo may move the window without trimming it",
++	       !railTrackedDragObservedMargins(moved, { 1592, 525, 944, 821 }));
++	expect("a snap-sized change cannot be interpreted as an invisible frame",
++	       !railTrackedDragObservedMargins(moved, { 1542, 525, 480, 810 }));
++	expect(
++	    "out-of-range server coordinates cannot be interpreted as a trim",
++	    !railTrackedDragObservedMargins(moved, { std::numeric_limits<int>::min(), 525, 922, 810 }));
+ 	return EXIT_SUCCESS;
+ }

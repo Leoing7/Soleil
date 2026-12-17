@@ -1,0 +1,213 @@
+From 23a1c4d865eae4bf4de1f66437b2fb176ead6188 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:25:40 +0800
+Subject: [PATCH 082/100] Resynchronise the keyboard after wake and on
+ RemoteApp focus
+
+A key held when the lid closes never sends its release, and the
+connection can survive a short sleep. After the Mac wakes, its screens
+wake, or this user session becomes active again, release every key the
+session holds and send a focus-in synchronisation (Tab up, toggle
+states, which also resets the server's key state).
+
+Desktop windows already resynchronised on focus in sdlDispContext;
+RemoteApp and crop windows did not, so Caps Lock changed in another
+app, or a key the server still held, stayed wrong. They now send the
+same focus-in when the session regains keyboard focus.
+
+Reconnects were already covered: the core requests a focus resync when
+control is granted again.
+---
+ client/SDL/SDL3/CMakeLists.txt      |  3 +++
+ client/SDL/SDL3/sdl_context.cpp     | 12 ++++++++++
+ client/SDL/SDL3/sdl_input.hpp       |  3 +++
+ client/SDL/SDL3/sdl_text_input.cpp  | 14 +++++++++++
+ client/SDL/SDL3/sdl_utils.cpp       |  1 +
+ client/SDL/SDL3/sdl_utils.hpp       |  1 +
+ client/SDL/SDL3/soleil_wake_mac.hpp | 12 ++++++++++
+ client/SDL/SDL3/soleil_wake_mac.mm  | 37 +++++++++++++++++++++++++++++
+ 8 files changed, 83 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_wake_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_wake_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 856bb0943768..000d157515e7 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -195,6 +195,9 @@ endif()
+ 
+ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_sources(${MODULE_NAME} PRIVATE soleil_ime_mac.mm soleil_ime_mac.hpp)
++  target_sources(${MODULE_NAME} PRIVATE soleil_wake_mac.mm soleil_wake_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_WAKE)
++  set_source_files_properties(soleil_wake_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_IME)
+   set_source_files_properties(soleil_ime_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_link_libraries(${MODULE_NAME} PRIVATE "-framework Carbon")
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 3e5b4d0b9cf1..ab02e3a641a1 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -44,6 +44,9 @@
+ #if defined(WITH_SOLEIL_MAC_SCHEDULING)
+ #include "soleil_scheduling.h"
+ #endif
++#if defined(WITH_SOLEIL_MAC_WAKE)
++#include "soleil_wake_mac.hpp"
++#endif
+ 
+ #include <sdl_common_utils.hpp>
+ #include <scoped_guard.hpp>
+@@ -2563,9 +2566,18 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ {
+ 	if (ev.type == SDL_EVENT_USER_SOLEIL_KEYBOARD_READY)
+ 	{
++#if defined(WITH_SOLEIL_MAC_WAKE)
++		if (ev.user.code >= 0)
++			soleil::observeWake();
++#endif
+ 		_input.keyboardModeReady(ev.user.code);
+ 		return true;
+ 	}
++	if (ev.type == SDL_EVENT_USER_SOLEIL_KEYBOARD_RESYNC)
++	{
++		_input.resyncKeyboard();
++		return true;
++	}
+ 	if ((ev.type >= SDL_EVENT_DISPLAY_FIRST) && (ev.type <= SDL_EVENT_DISPLAY_LAST))
+ 	{
+ 		const auto& dev = ev.display;
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index 2f4c287f7412..eb5bdde473a7 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -56,6 +56,9 @@ class sdlInput
+ 
+ 	[[nodiscard]] bool keyboard_sync_state();
+ 	[[nodiscard]] bool keyboard_focus_in();
++	/* The Mac woke or this user session became active: held keys may never send their
++	 * release. Release what the server holds and resynchronise toggles. */
++	void resyncKeyboard();
+ 	void keyboardFocusGained(SDL_WindowID id);
+ 	void keyboardFocusLost(SDL_WindowID id);
+ 	void keyboardWindowDestroyed(SDL_WindowID id);
+diff --git a/client/SDL/SDL3/sdl_text_input.cpp b/client/SDL/SDL3/sdl_text_input.cpp
+index 1676518e7eaa..4480a1638c46 100644
+--- a/client/SDL/SDL3/sdl_text_input.cpp
++++ b/client/SDL/SDL3/sdl_text_input.cpp
+@@ -183,6 +183,14 @@ void sdlInput::applyKeyboardMode()
+ 	announceKeyboardMode();
+ }
+ 
++void sdlInput::resyncKeyboard()
++{
++	if (!_sdl->isConnected() || (keyboardModeManaged() && !_keyboardReady))
++		return;
++	releaseKeyboardKeys();
++	std::ignore = keyboard_focus_in();
++}
++
+ void sdlInput::releaseKeyboardKeys()
+ {
+ 	releaseMacShortcuts();
+@@ -214,9 +222,15 @@ void sdlInput::keyboardFocusGained(SDL_WindowID id)
+ {
+ 	if (!keyboardModeManaged() || !ownsKeyboardWindow(id))
+ 		return;
++	const bool regained = _keyboardWindow == 0;
+ 	if (_keyboardWindow != id)
+ 		keyboardFocusLost(_keyboardWindow);
+ 	_keyboardWindow = id;
++	/* Desktop windows already resynchronise in sdlDispContext. RemoteApp and crop windows
++	 * did not, so a toggle changed in another app (Caps Lock) or a key the server still
++	 * held stayed wrong until the next mode switch. */
++	if (regained && _keyboardReady && !_sdl->getWindowForId(id))
++		std::ignore = keyboard_focus_in();
+ 	if (!_textMode || id == _textWindow)
+ 		return;
+ 	stopTextInput();
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index a17d6cddbb7b..1e417ac3cae4 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -417,6 +417,7 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN);
+ 			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_KEYBOARD_READY);
+ 			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE);
++			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_KEYBOARD_RESYNC);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_MINIMIZE);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_NULL);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_DEFAULT);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index 3704b76eaa60..b3eb37bace6c 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -56,6 +56,7 @@ enum
+ 	SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN,
+ 	SDL_EVENT_USER_SOLEIL_KEYBOARD_READY,
+ 	SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE,
++	SDL_EVENT_USER_SOLEIL_KEYBOARD_RESYNC,
+ 	SDL_EVENT_USER_SYSTEM_SHORTCUT,
+ 	SDL_EVENT_USER_RAIL_NATIVE_UP,
+ 	SDL_EVENT_USER_RAIL_UP_TIMEOUT,
+diff --git a/client/SDL/SDL3/soleil_wake_mac.hpp b/client/SDL/SDL3/soleil_wake_mac.hpp
+new file mode 100644
+index 000000000000..8b674eb2f346
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_wake_mac.hpp
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++namespace soleil
++{
++	/* After the Mac wakes, or this user session becomes active again (fast user switching),
++	 * push SDL_EVENT_USER_SOLEIL_KEYBOARD_RESYNC so the main loop can release held keys and
++	 * resynchronise the server's keyboard. Keys pressed when the lid closed never send their
++	 * release. Call from the main thread; repeated calls do nothing. The observers live as long
++	 * as the session process. */
++	void observeWake();
++}
+diff --git a/client/SDL/SDL3/soleil_wake_mac.mm b/client/SDL/SDL3/soleil_wake_mac.mm
+new file mode 100644
+index 000000000000..54255a968b62
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_wake_mac.mm
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_wake_mac.hpp"
++
++#import <AppKit/AppKit.h>
++#include <SDL3/SDL.h>
++
++#include "sdl_utils.hpp"
++
++namespace soleil
++{
++	namespace
++	{
++		NSMutableArray<id<NSObject>>* observers = nil;
++	}
++
++	void observeWake()
++	{
++		if (observers)
++			return;
++		observers = [NSMutableArray array];
++		NSNotificationCenter* center = NSWorkspace.sharedWorkspace.notificationCenter;
++		for (NSNotificationName name in @[ NSWorkspaceDidWakeNotification,
++		                                   NSWorkspaceScreensDidWakeNotification,
++		                                   NSWorkspaceSessionDidBecomeActiveNotification ])
++		{
++			id<NSObject> token = [center addObserverForName:name
++			                                         object:nil
++			                                          queue:NSOperationQueue.mainQueue
++			                                     usingBlock:^(NSNotification*) {
++				                                     SDL_Event event{};
++				                                     event.type = SDL_EVENT_USER_SOLEIL_KEYBOARD_RESYNC;
++				                                     (void)SDL_PushEvent(&event);
++			                                     }];
++			[observers addObject:token];
++		}
++	}
++}

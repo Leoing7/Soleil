@@ -1,0 +1,436 @@
+From c33d59777caa7f2a533bc3d284d4235c86535900 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:16:22 +0800
+Subject: [PATCH 026/100] Show one RemoteApp tray menu per device
+
+---
+ client/SDL/SDL3/soleil_tray.hpp         |  22 +++
+ client/SDL/SDL3/soleil_tray_mac.mm      | 217 ++++++++++++++----------
+ client/SDL/SDL3/test/TestSoleilTray.cpp |  63 +++++++
+ 3 files changed, 213 insertions(+), 89 deletions(-)
+
+diff --git a/client/SDL/SDL3/soleil_tray.hpp b/client/SDL/SDL3/soleil_tray.hpp
+index cae9b090c7eb..7c4a32a94399 100644
+--- a/client/SDL/SDL3/soleil_tray.hpp
++++ b/client/SDL/SDL3/soleil_tray.hpp
+@@ -8,6 +8,7 @@
+ #include <optional>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "soleil_rail_icon.hpp"
+ 
+@@ -46,6 +47,11 @@ constexpr Messages messages(Click click, uint32_t version)
+ 	return {};
+ }
+ 
++constexpr Click menuClick(bool showRemoteMenu, bool optionDown)
++{
++	return showRemoteMenu || optionDown ? Click::right : Click::left;
++}
++
+ using Key = uint64_t;
+ constexpr Key key(uint32_t window, uint32_t icon)
+ {
+@@ -116,6 +122,22 @@ class Model
+ 
+ 	const std::map<Key, Item>& items() const { return _items; }
+ 
++	using MenuEntries = std::vector<std::pair<Key, Item>>;
++
++	MenuEntries menuEntries() const
++	{
++		MenuEntries entries;
++		for (const auto& [id, item] : _items)
++		{
++			if (!item.hidden)
++				entries.emplace_back(id, item);
++		}
++		std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
++			return a.second.serial < b.second.serial;
++		});
++		return entries;
++	}
++
+   private:
+ 	static constexpr size_t maxIcons = 128;
+ 	std::map<Key, Item> _items;
+diff --git a/client/SDL/SDL3/soleil_tray_mac.mm b/client/SDL/SDL3/soleil_tray_mac.mm
+index b03e9b584d60..838f5aa41fed 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.mm
++++ b/client/SDL/SDL3/soleil_tray_mac.mm
+@@ -19,19 +19,30 @@
+ 
+ #define TAG CLIENT_TAG("sdl.tray")
+ 
+-@interface SoleilTrayAction : NSObject
++@interface SoleilTrayAction : NSObject <NSMenuDelegate>
+ {
+   @public
+-	std::function<void(NSStatusBarButton*)> invoke;
++	std::function<void(NSMenu*)> updateMenu;
++	std::function<void(soleil::tray::Key, uint64_t, soleil::tray::Click)> invoke;
+ }
+-- (void)clicked:(NSStatusBarButton*)sender;
++- (void)clicked:(NSMenuItem*)sender;
+ @end
+ 
+ @implementation SoleilTrayAction
+-- (void)clicked:(NSStatusBarButton*)sender
++- (void)menuNeedsUpdate:(NSMenu*)menu
+ {
+-	if (invoke)
+-		invoke(sender);
++	if (updateMenu)
++		updateMenu(menu);
++}
++
++- (void)clicked:(NSMenuItem*)sender
++{
++	NSArray<NSNumber*>* selection = sender.representedObject;
++	if (!invoke || selection.count != 3)
++		return;
++	const bool optionDown = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;
++	invoke(selection[0].unsignedLongLongValue, selection[1].unsignedLongLongValue,
++	       soleil::tray::menuClick(selection[2].boolValue, optionDown));
+ }
+ @end
+ 
+@@ -158,28 +169,20 @@ void removed(Key id)
+ 
+ 	void clear(bool disable, bool detach = false)
+ 	{
+-		bool hadItems = false;
+ 		{
+ 			const std::lock_guard lock(mutex);
+-			hadItems = !model.items().empty();
+ 			model.clear();
+ 			if (disable)
+ 				enabled = false;
+ 			if (detach)
+ 				rail = nullptr;
+ 		}
+-		if (hadItems || detach)
+-			schedule();
++		schedule();
+ 	}
+ 
+-	void clicked(Key id, uint64_t serial, NSStatusBarButton* button)
++	void clicked(Key id, uint64_t serial, Click click)
+ 	{
+-		auto* event = NSApp.currentEvent;
+-		const bool secondary = event.type == NSEventTypeRightMouseUp ||
+-		                       (event.modifierFlags & NSEventModifierFlagControl);
+-		const auto click = secondary ? Click::right
+-		                            : event.clickCount == 2 ? Click::doubleClick : Click::left;
+-
++		auto* button = statusItem.button;
+ 		auto* window = button.window;
+ 		auto* primary = NSScreen.screens.firstObject;
+ 		if (!window || !primary)
+@@ -202,101 +205,131 @@ void clicked(Key id, uint64_t serial, NSStatusBarButton* button)
+ 			[NSApp activate];
+ 	}
+ 
+-	/* Main thread only. Apply a complete snapshot to coalesce bursts and resets. */
++	NSMenuItem* menuItem(Key id, const Item& item, NSString* title, NSImage* image, bool rightClick)
++	{
++		auto* row = [[NSMenuItem alloc] initWithTitle:title action:@selector(clicked:) keyEquivalent:@""];
++		row.target = action;
++		row.image = image;
++		row.representedObject = @[ @(id), @(item.serial), @(rightClick) ];
++		return row;
++	}
++
++	/* Snapshot when opened, so remote updates cannot replace the row under the pointer. */
++	void fillMenu(NSMenu* menu)
++	{
++		Model::MenuEntries entries;
++		{
++			const std::lock_guard lock(mutex);
++			if (enabled)
++				entries = model.menuEntries();
++		}
++		[menu removeAllItems];
++		if (entries.empty())
++		{
++			[menu addItemWithTitle:@"暂无可用的托盘程序" action:nil keyEquivalent:@""];
++			return;
++		}
++		auto* secondary = [[NSMenu alloc] initWithTitle:@"显示它的菜单…"];
++		for (const auto& [id, item] : entries)
++		{
++			auto* title = toNSString(item.tooltip);
++			if (title.length == 0)
++				title = [NSString stringWithFormat:@"托盘程序 %llu", static_cast<unsigned long long>(item.serial)];
++			auto* image = item.image ? statusImage(*item.image) : nil;
++			[menu addItem:menuItem(id, item, title, image, false)];
++			[secondary addItem:menuItem(id, item, title, image, true)];
++		}
++		[menu addItem:NSMenuItem.separatorItem];
++		[menu addItemWithTitle:secondary.title action:nil keyEquivalent:@""].submenu = secondary;
++	}
++
++	void reportVisibility() const
++	{
++		auto* window = statusItem.button.window;
++		const bool statusVisible = statusItem.isVisible;
++		const auto occlusion = window.occlusionState;
++		const bool visible = statusVisible && (occlusion & NSWindowOcclusionStateVisible);
++		WLog_INFO(TAG, "tray menu bar: item=%d statusVisible=%d buttonWindow=%d occlusion=0x%lx visible=%d",
++		          statusItem != nil, statusVisible, window != nil, static_cast<unsigned long>(occlusion), visible);
++	}
++
++	/* Main thread only. Keep one status item for the lifetime of the enabled RemoteApp session. */
+ 	void present()
+ 	{
+-		std::map<Key, Item> snapshot;
+ 		std::string label;
++		std::string symbol;
++		std::string identifier;
++		bool show = false;
+ 		{
+ 			const std::lock_guard lock(mutex);
+ 			queued = false;
+-			snapshot = model.items();
++			show = enabled;
+ 			label = deviceName;
++			symbol = deviceSymbol;
++			identifier = deviceID;
+ 		}
+ 
+ 		auto* menuBar = NSStatusBar.systemStatusBar;
+-		for (auto it = presented.begin(); it != presented.end();)
++		if (!show)
+ 		{
+-			const auto item = snapshot.find(it->first);
+-			if (item == snapshot.end() || item->second.hidden ||
+-			    item->second.serial != it->second.serial)
+-			{
+-				[menuBar removeStatusItem:it->second.item];
+-				it = presented.erase(it);
+-			}
+-			else
+-				++it;
+-		}
+-		for (const auto& [id, item] : snapshot)
+-		{
+-			if (item.hidden)
+-				continue;
+-			auto& entry = presented[id];
+-			const bool creating = !entry.item;
+-			if (creating)
+-			{
+-				entry.item = [menuBar statusItemWithLength:NSVariableStatusItemLength];
+-				entry.action = [[SoleilTrayAction alloc] init];
+-				entry.action->invoke = [weak = weak_from_this(), key = id, serial = item.serial](
+-				                           NSStatusBarButton* button) {
+-					if (auto state = weak.lock())
+-						state->clicked(key, serial, button);
+-				};
+-				entry.serial = item.serial;
+-				entry.item.button.target = entry.action;
+-				entry.item.button.action = @selector(clicked:);
+-				[entry.item.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
+-			}
+-			auto* button = entry.item.button;
+-			if (creating || item.image != entry.image)
++			if (statusItem)
+ 			{
+-				button.image = item.image ? statusImage(*item.image) : nil;
+-				button.title = button.image ? @"" : @"◈";
+-				entry.image = item.image;
++				[menuBar removeStatusItem:statusItem];
++				statusItem = nil;
++				action = nil;
++				reportVisibility();
+ 			}
+-			auto* device = label.empty() ? @"远程程序" : toNSString(label);
+-			auto* tip = item.tooltip.empty() ? device
+-			                                : [NSString stringWithFormat:@"%@ · %@", device,
+-			                                                             toNSString(item.tooltip)];
+-			button.toolTip = tip;
+-			[button setAccessibilityLabel:tip];
++			return;
+ 		}
+ 
+-		/* A RAIL order can be accepted while a crowded Mac menu bar hides the native item. */
+-		if (WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
+-		{
+-			size_t attached = 0;
+-			size_t shown = 0;
+-			for (const auto& pair : presented)
+-			{
+-				const auto& entry = pair.second;
+-				auto* button = entry.item.button;
+-				if (!button.window)
+-					continue;
+-				++attached;
+-				if (entry.item.isVisible && button.window.isVisible)
+-					++shown;
+-			}
+-			WLog_DBG(TAG, "tray presentation: known=%zu native=%zu attached=%zu visible=%zu",
+-			         snapshot.size(), presented.size(), attached, shown);
+-		}
+-	}
++		if (statusItem)
++			return;
+ 
+-	struct Presented
+-	{
+-		__strong NSStatusItem* item = nil;
+-		__strong SoleilTrayAction* action = nil;
+-		uint64_t serial = 0;
+-		std::shared_ptr<const SdlRailIcon> image;
+-	};
++		auto* item = [menuBar statusItemWithLength:NSSquareStatusItemLength];
++		statusItem = item;
++		if (auto* uuid = [[NSUUID alloc] initWithUUIDString:toNSString(identifier)])
++			item.autosaveName = [@"Soleil.RemoteAppTray." stringByAppendingString:uuid.UUIDString];
++
++		auto* device = label.empty() ? @"远程设备" : toNSString(label);
++		auto* tip = [NSString stringWithFormat:@"%@ 的托盘程序", device];
++		auto* image = [NSImage imageWithSystemSymbolName:toNSString(symbol) accessibilityDescription:tip];
++		if (!image)
++			image = [NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:tip];
++		item.button.image = image;
++		item.button.title = image ? @"" : @"◈";
++		item.button.toolTip = tip;
++		[item.button setAccessibilityLabel:tip];
++
++		action = [[SoleilTrayAction alloc] init];
++		const auto weak = weak_from_this();
++		action->updateMenu = [weak](NSMenu* menu) {
++			if (const auto state = weak.lock())
++				state->fillMenu(menu);
++		};
++		action->invoke = [weak](Key id, uint64_t serial, Click click) {
++			if (const auto state = weak.lock())
++				state->clicked(id, serial, click);
++		};
++		auto* menu = [[NSMenu alloc] initWithTitle:tip];
++		menu.delegate = action;
++		fillMenu(menu);
++		item.menu = menu;
++		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++			if (const auto state = weak.lock(); state && state->statusItem == item)
++				state->reportVisibility();
++		});
++	}
+ 
+ 	std::mutex mutex;
+ 	SdlRail* rail;
+ 	Model model;
+ 	std::string deviceName;
++	std::string deviceSymbol;
++	std::string deviceID;
+ 	bool enabled = false;
+ 	bool queued = false;
+-	std::map<Key, Presented> presented;
++	__strong NSStatusItem* statusItem = nil;
++	__strong SoleilTrayAction* action = nil;
+ };
+ 
+ Tray::Tray(SdlRail& rail) : _state(std::make_shared<State>(rail)) {}
+@@ -311,13 +344,19 @@ void present()
+ 	reset();
+ 	const char* mode = SDL_getenv("SOLEIL_RAIL_TRAY");
+ 	const char* device = SDL_getenv("SOLEIL_RAIL_DEVICE_NAME");
++	const char* symbol = SDL_getenv("SOLEIL_RAIL_DEVICE_SYMBOL");
++	const char* identity = SDL_getenv("SOLEIL_RAIL_DEVICE_ID");
+ 	const bool isRemoteApp = freerdp_settings_get_bool(context->settings, FreeRDP_RemoteApplicationMode);
+ 	const bool enabled = isRemoteApp && mode && std::strcmp(mode, "on") == 0;
+ 	{
+ 		const std::lock_guard lock(_state->mutex);
+ 		_state->enabled = enabled;
+ 		_state->deviceName.assign(device ? device : "", device ? strnlen(device, 1024) : 0);
++		_state->deviceSymbol.assign(symbol ? symbol : "", symbol ? strnlen(symbol, 64) : 0);
++		_state->deviceID.assign(identity ? identity : "", identity ? strnlen(identity, 36) : 0);
+ 	}
++	if (enabled)
++		_state->schedule();
+ 	WLog_DBG(TAG, "NotifyIcon callbacks registered (RAIL=%d, status items=%d, window support=%" PRIu32
+ 	             ", icon caches=%" PRIu32 ", cache entries=%" PRIu32 ")",
+ 	         isRemoteApp, enabled,
+diff --git a/client/SDL/SDL3/test/TestSoleilTray.cpp b/client/SDL/SDL3/test/TestSoleilTray.cpp
+index df423b4dd198..42952ae1f9ab 100644
+--- a/client/SDL/SDL3/test/TestSoleilTray.cpp
++++ b/client/SDL/SDL3/test/TestSoleilTray.cpp
+@@ -96,6 +96,66 @@ soleil::RailIconBytes bytes(const std::array<uint8_t, N>& array)
+ 	return { array.data(), N };
+ }
+ 
++void testMenuFollowsServerOrderAndUpdates()
++{
++	Model model;
++	const auto first = key(8, 2);
++	const auto second = key(3, 1);
++	const auto third = key(5, 4);
++
++	Update firstUpdate;
++	firstUpdate.tooltip = "first";
++	check(model.apply(first, true, firstUpdate), "create first item");
++	check(model.apply(second, true, {}), "create second item");
++	check(model.apply(third, true, {}), "create third item");
++	auto shown = model.menuEntries();
++	check(shown.size() == 3 && shown[0].first == first && shown[1].first == second &&
++	        shown[2].first == third, "initial rows follow RAIL create order");
++	check(shown[0].second.tooltip == "first", "initial tooltip retained");
++
++	Update update;
++	update.tooltip = "renamed";
++	update.hidden = true;
++	check(model.apply(first, false, std::move(update)), "hide and update first item");
++	shown = model.menuEntries();
++	check(shown.size() == 2 && shown[0].first == second && shown[1].first == third, "hidden first row omitted");
++	Update unhide;
++	unhide.hidden = false;
++	check(model.apply(first, false, std::move(unhide)), "show first item again");
++	check(model.erase(second), "delete second item");
++	shown = model.menuEntries();
++	check(shown.size() == 2 && shown[0].first == first && shown[1].first == third, "unhidden item keeps its position and deleted item is gone");
++	check(shown[0].second.tooltip == "renamed", "updated tooltip appears in snapshot");
++}
++
++void testStaleMenuSelectionIsRejected()
++{
++	Model model;
++	const auto id = key(9, 5);
++	check(model.apply(id, true, {}), "create selected item");
++	const auto serial = model.menuEntries().front().second.serial;
++	check(model.clickable(id, serial) != nullptr, "current serial is accepted");
++	Update hide;
++	hide.hidden = true;
++	check(model.apply(id, false, std::move(hide)), "hide selected item");
++	check(model.clickable(id, serial) == nullptr, "a hidden row cannot send");
++	check(model.erase(id), "delete selected item");
++	check(model.clickable(id, serial) == nullptr, "a removed row cannot send");
++	check(model.apply(id, true, {}), "recreate the same icon key");
++	check(model.clickable(id, serial) == nullptr, "a recreated icon rejects the old serial");
++	check(model.clickable(id, model.menuEntries().front().second.serial) != nullptr, "recreated icon accepts its new serial");
++	model.clear();
++	check(model.menuEntries().empty(), "clearing session removes all rows");
++}
++
++void testMenuClickChoice()
++{
++	check(menuClick(false, false) == Click::left, "ordinary click sends left click");
++	check(menuClick(false, true) == Click::right, "Option click sends right click");
++	check(menuClick(true, false) == Click::right, "submenu sends right click");
++	check(menuClick(true, true) == Click::right, "Option and submenu still send one right click");
++}
++
+ void testDecodeIcon()
+ {
+ 	using soleil::decodeRailIcon;
+@@ -134,6 +194,9 @@ int main()
+ 	testIconLifecycle();
+ 	testCreatesIconWithoutImage();
+ 	testUpdateSuppliesMissingImage();
++	testMenuFollowsServerOrderAndUpdates();
++	testStaleMenuSelectionIsRejected();
++	testMenuClickChoice();
+ 	testDecodeIcon();
+ 	return 0;
+ }

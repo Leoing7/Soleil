@@ -1,0 +1,710 @@
+From b2e7c34a3f021079b141a59e829b1a98d1e17d69 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:34:29 +0800
+Subject: [PATCH 021/100] SDL3: crop mode, remote windows cut out of a hidden
+ desktop
+
+Mac RDP servers (ProRDP) have no RemoteApp. With SOLEIL_CROP_WINDOWS=1 the
+desktop window is created hidden and stays hidden; the control command
+crop-windows (x, y, scale, title, windows [{id, x, y, w, h, popup}] in
+desktop pixels) names the remote windows to show. Each becomes its own
+borderless, high pixel density SDL window placed at origin + pixel * scale,
+filled from the GDI primary surface on damage. Popups float and never take
+focus. Mouse input maps back to desktop pixels, and as for RemoteApp
+windows the first click on an unfocused window reaches the program. A focus
+gain reports crop-focus (id) so the app can bring the program forward on
+the server.
+---
+ client/SDL/SDL3/CMakeLists.txt     |   4 +-
+ client/SDL/SDL3/sdl_context.cpp    |  60 ++++-
+ client/SDL/SDL3/sdl_context.hpp    |   2 +
+ client/SDL/SDL3/sdl_input.cpp      |   3 +-
+ client/SDL/SDL3/soleil_control.cpp |   6 +-
+ client/SDL/SDL3/soleil_crop.cpp    | 412 +++++++++++++++++++++++++++++
+ client/SDL/SDL3/soleil_crop.hpp    |  31 +++
+ 7 files changed, 510 insertions(+), 8 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_crop.cpp
+ create mode 100644 client/SDL/SDL3/soleil_crop.hpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index a9a499c5533f..86c4b68a85db 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -176,8 +176,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+ endif()
+ 
+ if(APPLE AND TARGET jansson::jansson)
+-  target_sources(${MODULE_NAME} PRIVATE soleil_control.cpp soleil_control.hpp)
+-  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_CONTROL)
++  target_sources(${MODULE_NAME} PRIVATE soleil_control.cpp soleil_control.hpp soleil_crop.cpp soleil_crop.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_CONTROL WITH_SOLEIL_CROP)
+   target_compile_definitions(sdl3-dialogs PRIVATE WITH_SOLEIL_CONTROL)
+   target_link_libraries(${MODULE_NAME} PRIVATE jansson::jansson)
+ endif()
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 9bc35fb69cdf..be05f8a44a07 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -30,6 +30,9 @@
+ 
+ #include "sdl_context.hpp"
+ #include "soleil_stats.hpp"
++#if defined(WITH_SOLEIL_CROP)
++#include "soleil_crop.hpp"
++#endif
+ #include "sdl_config.hpp"
+ #include "sdl_channels.hpp"
+ #include "sdl_monitor.hpp"
+@@ -655,6 +658,11 @@ bool SdlContext::createWindows()
+ 		/* RemoteApp: the desktop only shows when needed (drawToWindows). */
+ 		if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
+ 			flags |= SDL_WINDOW_HIDDEN;
++#if defined(WITH_SOLEIL_CROP)
++		/* Crop mode never shows the desktop window. */
++		if (soleil::crop::enabled())
++			flags |= SDL_WINDOW_HIDDEN;
++#endif
+ 
+ 		auto did = WINPR_ASSERTING_INT_CAST(SDL_DisplayID, id);
+ 		auto window = SdlWindow::create(did, title, flags, w, h);
+@@ -1448,6 +1456,15 @@ SdlRail& SdlContext::getRailChannelContext()
+ 	return _rail;
+ }
+ 
++bool SdlContext::ownsCropWindow([[maybe_unused]] SDL_WindowID id)
++{
++#if defined(WITH_SOLEIL_CROP)
++	return soleil::crop::owns(id);
++#else
++	return false;
++#endif
++}
++
+ SdlConnectionDialogWrapper& SdlContext::getDialog()
+ {
+ 	return _dialog;
+@@ -1465,6 +1482,8 @@ bool SdlContext::moveMouseTo(const SDL_FPoint& pos)
+ 		return true;
+ 
+ 	const auto id = SDL_GetWindowID(window);
++	if (ownsCropWindow(id))
++		return true;
+ 	const auto spos = pixelToScreen(id, pos);
+ 	SDL_WarpMouseInWindow(window, spos.x, spos.y);
+ 	return true;
+@@ -1503,6 +1522,10 @@ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
+ 		_rail.noteServerPointer(copy.motion.x, copy.motion.y);
+ 		return SdlTouch::handleEvent(this, copy.motion);
+ 	}
++#if defined(WITH_SOLEIL_CROP)
++	if (soleil::crop::toServer(ev.windowID, copy.motion.x, copy.motion.y))
++		return SdlTouch::handleEvent(this, copy.motion);
++#endif
+ 
+ 	if (!getWindowForId(ev.windowID))
+ 		return true; /* Event for an untracked window (e.g. closed dialog) */
+@@ -1522,6 +1545,10 @@ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
+ 	if (_rail.enabled() &&
+ 	    _rail.translateToServer(ev.windowID, copy.wheel.mouse_x, copy.wheel.mouse_y))
+ 		return SdlTouch::handleEvent(this, copy.wheel);
++#if defined(WITH_SOLEIL_CROP)
++	if (soleil::crop::toServer(ev.windowID, copy.wheel.mouse_x, copy.wheel.mouse_y))
++		return SdlTouch::handleEvent(this, copy.wheel);
++#endif
+ 
+ 	if (!getWindowForId(ev.windowID))
+ 		return true;
+@@ -1536,13 +1563,21 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 	if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+ 		_input.keyboardFocusGained(ev.windowID);
+ 	else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST &&
+-	         (getWindowForId(ev.windowID) || _rail.ownsWindow(ev.windowID)))
++	         (getWindowForId(ev.windowID) || _rail.ownsWindow(ev.windowID) ||
++	          ownsCropWindow(ev.windowID)))
+ 		_input.keyboardFocusLost();
+ 
+ 	if (!getDisplayChannelContext().handleEvent(ev))
+ 		return false;
+ 
+ 	auto window = getWindowForId(ev.windowID);
++#if defined(WITH_SOLEIL_CROP)
++	if (!window && soleil::crop::owns(ev.windowID))
++	{
++		soleil::crop::windowEvent(ev);
++		return true;
++	}
++#endif
+ 	if (!window)
+ 	{
+ 		/* RAIL windows aren't in _windows; handle their events here. */
+@@ -1761,6 +1796,10 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 			return SdlTouch::handleEvent(this, copy.button);
+ 		}
+ 	}
++#if defined(WITH_SOLEIL_CROP)
++	if (soleil::crop::toServer(ev.windowID, copy.button.x, copy.button.y))
++		return SdlTouch::handleEvent(this, copy.button);
++#endif
+ 
+ 	if (!getWindowForId(ev.windowID))
+ 		return true;
+@@ -1888,7 +1927,7 @@ SDL_FPoint SdlContext::screenToPixel(SDL_WindowID id, const SDL_FPoint& pos)
+ 	if (!w)
+ 	{
+ 		/* RAIL windows are server-authoritative 1:1 (no local scaling) and not in _windows. */
+-		if (_rail.enabled() && _rail.ownsWindow(id))
++		if ((_rail.enabled() && _rail.ownsWindow(id)) || ownsCropWindow(id))
+ 			return pos;
+ 		return {};
+ 	}
+@@ -1910,7 +1949,7 @@ SDL_FPoint SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FPoint& pos)
+ 	auto w = getWindowForId(id);
+ 	if (!w)
+ 	{
+-		if (_rail.enabled() && _rail.ownsWindow(id))
++		if ((_rail.enabled() && _rail.ownsWindow(id)) || ownsCropWindow(id))
+ 			return pos;
+ 		return {};
+ 	}
+@@ -2051,7 +2090,8 @@ void SdlContext::handleDrop(const SDL_DropEvent& ev)
+ {
+ 	if (ev.type == SDL_EVENT_DROP_BEGIN)
+ 		_dropPaths.clear();
+-	if (!controlEventsEnabled() || (!getWindowForId(ev.windowID) && !_rail.ownsWindow(ev.windowID)))
++	if (!controlEventsEnabled() ||
++	    (!getWindowForId(ev.windowID) && !_rail.ownsWindow(ev.windowID) && !ownsCropWindow(ev.windowID)))
+ 		return;
+ 	if (ev.type == SDL_EVENT_DROP_COMPLETE)
+ 		emitDrop();
+@@ -2270,6 +2310,18 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 		_rail.paint(_primary.get(), pixelFormat(), rects);
+ 		return true;
+ 	}
++#if defined(WITH_SOLEIL_CROP)
++	if (soleil::crop::enabled())
++	{
++		for (auto& window : _windows)
++		{
++			if ((SDL_GetWindowFlags(window.second.window()) & SDL_WINDOW_HIDDEN) == 0)
++				SDL_HideWindow(window.second.window());
++		}
++		std::unique_lock lock(_critical);
++		return soleil::crop::paint(_primary.get(), rects);
++	}
++#endif
+ 
+ 	/* Non-RAIL mode (e.g. Non-Monitored Desktop during UAC / Consent UI): show the desktop window.
+ 	 * Before the RemoteApp starts, only when the logon needs the user. */
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 2c98fc899109..8bc42c3fff35 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -151,6 +151,8 @@ class SdlContext
+ 	[[nodiscard]] sdlInput& getInputChannelContext();
+ 	[[nodiscard]] sdlClip& getClipboardChannelContext();
+ 	[[nodiscard]] SdlRail& getRailChannelContext();
++	/* Soleil crop mode (soleil_crop): the SDL window shows a cut-out remote window. */
++	[[nodiscard]] bool ownsCropWindow(SDL_WindowID id);
+ 
+ 	[[nodiscard]] SdlConnectionDialogWrapper& getDialog();
+ 
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index acf4f60ba0ac..1576e185d47c 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -792,7 +792,8 @@ bool sdlInput::mouse_focus(Uint32 windowID)
+ 		if (window)
+ 			window->raise();
+ 		else
+-			return _sdl->getRailChannelContext().ownsWindow(windowID);
++			return _sdl->getRailChannelContext().ownsWindow(windowID) ||
++			       _sdl->ownsCropWindow(windowID);
+ 	}
+ 	return true;
+ }
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index e189bbdf3696..09bbeb7fad45 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include <jansson.h>
+ 
++#include "soleil_crop.hpp"
++
+ #include <freerdp/input.h>
+ #include <freerdp/scancode.h>
+ #include <winpr/crt.h>
+@@ -314,7 +316,7 @@ namespace soleil
+ 		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
+ 		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
+ 		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec" &&
+-		    name != "drive-add" && name != "drive-remove")
++		    name != "drive-add" && name != "drive-remove" && name != "crop-windows")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -364,6 +366,8 @@ namespace soleil
+ 		}
+ 		else if (name == "rail-exec")
+ 			error = executeRemoteApp(context, body.get());
++		else if (name == "crop-windows")
++			error = soleil::crop::set(body.get());
+ 		else if (name == "drive-add")
+ 			error = addSessionDrive(context, _directory, _directoryPrefix,
+ 			                        json_string_value(json_object_get(body.get(), "name")),
+diff --git a/client/SDL/SDL3/soleil_crop.cpp b/client/SDL/SDL3/soleil_crop.cpp
+new file mode 100644
+index 000000000000..8739967fdc94
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_crop.cpp
+@@ -0,0 +1,412 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_crop.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++
++#include <jansson.h>
++
++#include <freerdp/log.h>
++
++#include "sdl_context.hpp"
++#include "sdl_utils.hpp"
++
++#define TAG CLIENT_TAG("SDL.soleil.crop")
++
++namespace
++{
++	constexpr size_t maximumWindows = 64;
++	constexpr json_int_t maximumSide = 16384;
++	constexpr size_t maximumTitle = 256;
++
++	struct Wanted
++	{
++		uint32_t id = 0;
++		SDL_Rect rect = {};
++		bool popup = false;
++	};
++
++	struct Layout
++	{
++		std::vector<Wanted> windows; /* front to back */
++		double originX = 0;
++		double originY = 0;
++		double scale = 1;
++		std::string title = "Soleil";
++		uint64_t serial = 0;
++	};
++
++	struct Live
++	{
++		uint32_t id = 0;
++		SDL_Window* window = nullptr;
++		SDL_Renderer* renderer = nullptr;
++		SDL_Texture* texture = nullptr;
++		SDL_Rect rect = {};   /* desktop pixels */
++		SDL_Rect placed = {}; /* local points last applied */
++		bool popup = false;
++		bool dirty = true;
++	};
++
++	std::mutex wantedLock;
++	Layout wanted; /* guarded by wantedLock */
++
++	/* Main thread only. */
++	uint64_t appliedSerial = 0;
++	Layout applied;
++	std::vector<Live> live; /* front to back */
++	bool shownAny = false;
++
++	void destroy(Live& w)
++	{
++		if (w.texture)
++			SDL_DestroyTexture(w.texture);
++		if (w.renderer)
++			SDL_DestroyRenderer(w.renderer);
++		if (w.window)
++			SDL_DestroyWindow(w.window);
++		w.texture = nullptr;
++		w.renderer = nullptr;
++		w.window = nullptr;
++	}
++
++	/* Desktop pixels to local points; neighbours share edges after rounding. */
++	SDL_Rect localRect(const SDL_Rect& r)
++	{
++		const auto at = [](double origin, int pixel) {
++			return static_cast<int>(std::lround(origin + pixel * applied.scale));
++		};
++		const int x = at(applied.originX, r.x);
++		const int y = at(applied.originY, r.y);
++		return { x, y, std::max(1, at(applied.originX, r.x + r.w) - x),
++			     std::max(1, at(applied.originY, r.y + r.h) - y) };
++	}
++
++	bool create(Live& w, const SDL_Rect& local, bool activate)
++	{
++		/* As for RemoteApp windows: the first click on a window that is not focused reaches the
++		 * program too, instead of only focusing the window. */
++		(void)SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
++		const SDL_PropertiesID props = SDL_CreateProperties();
++		if (props == 0)
++			return false;
++		SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, applied.title.c_str());
++		SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, local.x);
++		SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, local.y);
++		SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, local.w);
++		SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, local.h);
++		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN, true);
++		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
++		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
++		if (w.popup)
++		{
++			/* Menus, tooltips and popovers: above the app's windows, never focused. */
++			SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_ALWAYS_ON_TOP_BOOLEAN, true);
++			SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false);
++		}
++		w.window = SDL_CreateWindowWithProperties(props);
++		SDL_DestroyProperties(props);
++		if (!w.window)
++		{
++			WLog_WARN(TAG, "crop window %" PRIu32 ": %s", w.id, SDL_GetError());
++			return false;
++		}
++		w.renderer = SDL_CreateRenderer(w.window, nullptr);
++		if (!w.renderer)
++		{
++			WLog_WARN(TAG, "crop renderer %" PRIu32 ": %s", w.id, SDL_GetError());
++			destroy(w);
++			return false;
++		}
++		(void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, activate ? "1" : "0");
++		(void)SDL_ShowWindow(w.window);
++		if (activate)
++			(void)SDL_RaiseWindow(w.window);
++		w.placed = local;
++		w.dirty = true;
++		shownAny = true;
++		WLog_DBG(TAG, "window %" PRIu32 "%s at %dx%d+%d+%d", w.id, w.popup ? " (popup)" : "", local.w,
++		         local.h, local.x, local.y);
++		return true;
++	}
++
++	/* Applies the newest layout: drops gone windows, creates new ones (back to front, so the
++	 * frontmost ends on top) and moves the rest. */
++	void reconcile()
++	{
++		{
++			std::unique_lock lock(wantedLock);
++			if (wanted.serial == appliedSerial)
++				return;
++			applied = wanted;
++			appliedSerial = wanted.serial;
++		}
++		/* A new window takes the focus only while the user works in these windows, or for the
++		 * first window of the session (the user just asked for the program). */
++		const bool active = SDL_GetKeyboardFocus() != nullptr;
++		std::vector<Live> next;
++		next.reserve(applied.windows.size());
++		for (const auto& want : applied.windows)
++		{
++			auto found = std::find_if(live.begin(), live.end(),
++			                          [&](const Live& w) { return w.id == want.id; });
++			if (found != live.end())
++			{
++				next.push_back(*found);
++				found->window = nullptr;
++				found->renderer = nullptr;
++				found->texture = nullptr;
++			}
++			else
++			{
++				Live fresh;
++				fresh.id = want.id;
++				fresh.popup = want.popup;
++				next.push_back(fresh);
++			}
++		}
++		for (auto& gone : live)
++			destroy(gone);
++		live = std::move(next);
++
++		for (size_t index = live.size(); index-- > 0;)
++		{
++			auto& w = live[index];
++			const auto& want = applied.windows[index];
++			const auto local = localRect(want.rect);
++			if (!w.window)
++			{
++				w.rect = want.rect;
++				(void)create(w, local, !want.popup && (!shownAny || active));
++				continue;
++			}
++			if ((w.rect.w != want.rect.w) || (w.rect.h != want.rect.h))
++			{
++				if (w.texture)
++					SDL_DestroyTexture(w.texture);
++				w.texture = nullptr;
++			}
++			if ((w.rect.x != want.rect.x) || (w.rect.y != want.rect.y) ||
++			    (w.rect.w != want.rect.w) || (w.rect.h != want.rect.h))
++				w.dirty = true;
++			w.rect = want.rect;
++			if ((local.x != w.placed.x) || (local.y != w.placed.y))
++				(void)SDL_SetWindowPosition(w.window, local.x, local.y);
++			if ((local.w != w.placed.w) || (local.h != w.placed.h))
++				(void)SDL_SetWindowSize(w.window, local.w, local.h);
++			w.placed = local;
++		}
++	}
++
++	Live* find(SDL_WindowID id)
++	{
++		if (id == 0)
++			return nullptr;
++		for (auto& w : live)
++		{
++			if (w.window && (SDL_GetWindowID(w.window) == id))
++				return &w;
++		}
++		return nullptr;
++	}
++
++	bool integer(const json_t* object, const char* key, json_int_t low, json_int_t high,
++	             json_int_t& value)
++	{
++		const json_t* item = json_object_get(object, key);
++		if (!json_is_integer(item))
++			return false;
++		value = json_integer_value(item);
++		return (value >= low) && (value <= high);
++	}
++
++	bool number(const json_t* object, const char* key, double low, double high, double& value)
++	{
++		const json_t* item = json_object_get(object, key);
++		if (!json_is_number(item))
++			return false;
++		value = json_number_value(item);
++		return std::isfinite(value) && (value >= low) && (value <= high);
++	}
++} // namespace
++
++namespace soleil::crop
++{
++	bool enabled()
++	{
++		static const bool on = [] {
++			const char* value = getenv("SOLEIL_CROP_WINDOWS");
++			return value && (strcmp(value, "1") == 0);
++		}();
++		return on;
++	}
++
++	const char* set(const json_t* body)
++	{
++		if (!enabled())
++			return "crop mode is off";
++		auto* list = json_object_get(body, "windows");
++		if (!json_is_array(list) || (json_array_size(list) > maximumWindows))
++			return "bad windows";
++		Layout next;
++		if (!number(body, "scale", 0.05, 8.0, next.scale) ||
++		    !number(body, "x", -100000.0, 100000.0, next.originX) ||
++		    !number(body, "y", -100000.0, 100000.0, next.originY))
++			return "bad placement";
++		if (const char* title = json_string_value(json_object_get(body, "title")))
++		{
++			if (strnlen(title, maximumTitle + 1) > maximumTitle)
++				return "bad title";
++			next.title = title;
++		}
++		size_t index = 0;
++		json_t* item = nullptr;
++		json_array_foreach(list, index, item)
++		{
++			json_int_t id = 0;
++			json_int_t x = 0;
++			json_int_t y = 0;
++			json_int_t w = 0;
++			json_int_t h = 0;
++			if (!json_is_object(item) || !integer(item, "id", 1, UINT32_MAX, id) ||
++			    !integer(item, "x", -maximumSide, 2 * maximumSide, x) ||
++			    !integer(item, "y", -maximumSide, 2 * maximumSide, y) ||
++			    !integer(item, "w", 1, maximumSide, w) || !integer(item, "h", 1, maximumSide, h))
++				return "bad window";
++			const auto key = static_cast<uint32_t>(id);
++			if (std::any_of(next.windows.begin(), next.windows.end(),
++			                [&](const Wanted& other) { return other.id == key; }))
++				return "duplicate window";
++			Wanted want;
++			want.id = key;
++			want.rect = { static_cast<int>(x), static_cast<int>(y), static_cast<int>(w),
++				          static_cast<int>(h) };
++			want.popup = json_is_true(json_object_get(item, "popup"));
++			next.windows.push_back(want);
++		}
++		{
++			std::unique_lock lock(wantedLock);
++			next.serial = wanted.serial + 1;
++			wanted = std::move(next);
++		}
++		(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++		return nullptr;
++	}
++
++	bool paint(SDL_Surface* primary, const std::vector<SDL_Rect>& damage)
++	{
++		reconcile();
++		if (!primary || !primary->pixels)
++			return true;
++		const SDL_Rect bounds = { 0, 0, primary->w, primary->h };
++		const int bytes = SDL_BYTESPERPIXEL(primary->format);
++		for (auto& w : live)
++		{
++			if (!w.window || !w.renderer)
++				continue;
++			if (!w.texture)
++			{
++				w.texture = SDL_CreateTexture(w.renderer, primary->format,
++				                              SDL_TEXTUREACCESS_STREAMING, w.rect.w, w.rect.h);
++				if (!w.texture)
++				{
++					WLog_WARN(TAG, "crop texture %" PRIu32 ": %s", w.id, SDL_GetError());
++					continue;
++				}
++				(void)SDL_SetTextureScaleMode(w.texture, SDL_SCALEMODE_LINEAR);
++				SDL_Rect inside = {};
++				if (!SDL_GetRectIntersection(&w.rect, &bounds, &inside) || (inside.w != w.rect.w) ||
++				    (inside.h != w.rect.h))
++				{
++					/* Parts off the desktop stay black. */
++					const std::vector<uint8_t> black(static_cast<size_t>(w.rect.w) *
++					                                     static_cast<size_t>(w.rect.h) *
++					                                     static_cast<size_t>(bytes),
++					                                 0);
++					(void)SDL_UpdateTexture(w.texture, nullptr, black.data(), w.rect.w * bytes);
++				}
++				w.dirty = true;
++			}
++			bool changed = false;
++			const auto upload = [&](const SDL_Rect& area) {
++				SDL_Rect part = {};
++				SDL_Rect clipped = {};
++				if (!SDL_GetRectIntersection(&area, &w.rect, &part) ||
++				    !SDL_GetRectIntersection(&part, &bounds, &clipped))
++					return;
++				const auto* source = static_cast<const uint8_t*>(primary->pixels) +
++				                     static_cast<ptrdiff_t>(clipped.y) * primary->pitch +
++				                     static_cast<ptrdiff_t>(clipped.x) * bytes;
++				const SDL_Rect target = { clipped.x - w.rect.x, clipped.y - w.rect.y, clipped.w,
++					                      clipped.h };
++				if (SDL_UpdateTexture(w.texture, &target, source, primary->pitch))
++					changed = true;
++			};
++			if (w.dirty)
++			{
++				upload(w.rect);
++				w.dirty = false;
++				changed = true;
++			}
++			else
++			{
++				for (const auto& area : damage)
++					upload(area);
++			}
++			if (!changed)
++				continue;
++			(void)SDL_SetRenderDrawColor(w.renderer, 0, 0, 0, 255);
++			(void)SDL_RenderClear(w.renderer);
++			(void)SDL_RenderTexture(w.renderer, w.texture, nullptr, nullptr);
++			(void)SDL_RenderPresent(w.renderer);
++		}
++		return true;
++	}
++
++	bool owns(SDL_WindowID id)
++	{
++		return enabled() && (find(id) != nullptr);
++	}
++
++	bool toServer(SDL_WindowID id, float& x, float& y)
++	{
++		if (!enabled())
++			return false;
++		const auto* w = find(id);
++		if (!w)
++			return false;
++		x = static_cast<float>(w->rect.x + x / applied.scale);
++		y = static_cast<float>(w->rect.y + y / applied.scale);
++		return true;
++	}
++
++	void windowEvent(const SDL_WindowEvent& ev)
++	{
++		auto* w = find(ev.windowID);
++		if (!w)
++			return;
++		switch (ev.type)
++		{
++			case SDL_EVENT_WINDOW_FOCUS_GAINED:
++				/* Soleil brings the program to the front on the server, so clicks reach it. */
++				soleil::emit("\"type\":\"crop-focus\",\"id\":" + std::to_string(w->id));
++				break;
++			case SDL_EVENT_WINDOW_EXPOSED:
++			case SDL_EVENT_WINDOW_SHOWN:
++			case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
++			case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
++				w->dirty = true;
++				(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++				break;
++			default:
++				/* Close requests and the like belong to the program on the server. */
++				break;
++		}
++	}
++} // namespace soleil::crop
+diff --git a/client/SDL/SDL3/soleil_crop.hpp b/client/SDL/SDL3/soleil_crop.hpp
+new file mode 100644
+index 000000000000..eff2286289d2
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_crop.hpp
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <vector>
++
++#include <SDL3/SDL.h>
++
++struct json_t;
++
++/* Soleil crop mode (SOLEIL_CROP_WINDOWS=1), for servers without RemoteApp (a Mac): a desktop
++ * session that shows no desktop window, only the remote windows Soleil names with the control
++ * command crop-windows, each cut out of the desktop into a borderless local window. Soleil
++ * tracks the remote windows itself; geometry is desktop pixels, and the command says where
++ * desktop pixel 0,0 sits on this Mac (points) and how many points one desktop pixel takes. */
++namespace soleil::crop
++{
++	[[nodiscard]] bool enabled();
++
++	/* Control thread: replaces the windows. nullptr, or why the command was refused. */
++	[[nodiscard]] const char* set(const json_t* body);
++
++	/* Main thread, with the primary surface locked: creates, moves and drops the local windows
++	 * and copies the damaged desktop pixels into them. */
++	[[nodiscard]] bool paint(SDL_Surface* primary, const std::vector<SDL_Rect>& damage);
++
++	/* Main thread. */
++	[[nodiscard]] bool owns(SDL_WindowID id);
++	/* Window-local point to desktop pixel; false when `id` is not a crop window. */
++	[[nodiscard]] bool toServer(SDL_WindowID id, float& x, float& y);
++	void windowEvent(const SDL_WindowEvent& ev);
++} // namespace soleil::crop

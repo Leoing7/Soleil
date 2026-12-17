@@ -1,0 +1,210 @@
+From f2656a6e2bbabf35a401511045cbc931f540ab7f Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:57:38 +0800
+Subject: [PATCH 078/100] Exchange Rich Text Format and PNG with the server
+ clipboard
+
+Windows apps put "Rich Text Format" and "PNG" on the clipboard next to
+CF_UNICODETEXT and CF_DIB. Map them to text/rtf and image/png in both
+directions, so formatted text keeps its formatting and images keep
+their alpha without a DIB round trip. The server's PNG is preferred for
+image/png requests; RTF is trimmed at its first NUL.
+
+Only plain-text MIME types map to NSPasteboardTypeString for file
+offers, so text/rtf and text/html keep their own pasteboard types.
+---
+ client/SDL/SDL3/sdl_clip.cpp              | 57 +++++++++++++++++++++--
+ client/common/client_cliprdr_file_apple.m |  7 ++-
+ 2 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_clip.cpp b/client/SDL/SDL3/sdl_clip.cpp
+index 379d88503cb5..b48ca68086f1 100644
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -79,6 +79,8 @@ static const char s_mime_uri_list[] = "text/uri-list";
+ /* SDL reports the native pasteboard types on macOS, Finder files have no MIME type */
+ static const char s_type_file_url[] = "public.file-url";
+ static const char s_mime_html[] = "text/html";
++/* macOS maps it to public.rtf; Windows calls the same bytes "Rich Text Format" */
++static const char s_mime_rtf[] = "text/rtf";
+ 
+ #define BMP_MIME_LIST "image/bmp", "image/x-bmp", "image/x-MS-bmp", "image/x-win-bitmap"
+ 
+@@ -125,6 +127,10 @@ static const char s_mime_html[] = "text/html";
+ 			v.push_back(s_mime_webp);
+ 		if (winpr_image_format_is_supported(WINPR_IMAGE_JPEG))
+ 			v.push_back(s_mime_jpg);
++#if defined(WINPR_UTILS_IMAGE_APPLE)
++		/* Many macOS applications copy images as TIFF only; ImageIO reads it. */
++		v.push_back(s_mime_tiff);
++#endif
+ 		return v;
+ 	}();
+ 	return values;
+@@ -189,6 +195,9 @@ static const char s_mime_mate_copied_files[] = "x-special/mate-copied-files";
+ static const char s_mime_freerdp_update[] = "x-special/freerdp-clipboard-update";
+ 
+ static const char* s_type_HtmlFormat = "HTML Format";
++static const char* s_type_RichTextFormat = "Rich Text Format";
++/* Registered by Office, browsers and most image tools: the PNG file itself, alpha included */
++static const char* s_type_Png = "PNG";
+ static const char* s_type_FileGroupDescriptorW = "FileGroupDescriptorW";
+ 
+ class ClipboardLockGuard
+@@ -427,6 +436,8 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 		else if (local_mime == mime_html)
+ 			/* html */
+ 			clientFormatNames.emplace_back(s_type_HtmlFormat);
++		else if (local_mime == s_mime_rtf)
++			clientFormatNames.emplace_back(s_type_RichTextFormat);
+ 		else if ((std::find(mime_bitmap.begin(), mime_bitmap.end(), local_mime) !=
+ 		          mime_bitmap.end()) ||
+ 		         (std::find(mime_images.begin(), mime_images.end(), local_mime) !=
+@@ -456,6 +467,8 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 				clientFormatNames.emplace_back(s_type_HtmlFormat);
+ 				imgPushed = true;
+ 			}
++			if (local_mime == mime_png)
++				clientFormatNames.emplace_back(s_type_Png);
+ 			clientFormatNames.emplace_back(local_mime);
+ 		}
+ 		else if (mime_is_file(local_mime) || (local_mime == s_type_file_url))
+@@ -637,6 +650,17 @@ uint32_t sdlClip::serverIdForMime(const std::string& mime)
+ 		cmp = s_type_HtmlFormat;
+ 	if (mime_is_file(mime))
+ 		cmp = s_type_FileGroupDescriptorW;
++	if (mime == s_mime_rtf)
++		cmp = s_type_RichTextFormat;
++	if (mime == s_mime_png)
++	{
++		/* The server's own PNG is lossless and keeps transparency: prefer it to a CF_DIB. */
++		for (auto& format : _serverFormats)
++		{
++			if (format.formatName() && (strcmp(format.formatName(), s_type_Png) == 0))
++				return format.formatId();
++		}
++	}
+ 
+ 	for (auto& format : _serverFormats)
+ 	{
+@@ -656,7 +680,8 @@ uint32_t sdlClip::serverIdForMime(const std::string& mime)
+ 			if ((format.formatId() == CF_DIB) || (format.formatId() == CF_DIBV5))
+ 				return format.formatId();
+ 			if (!named && format.formatName() &&
+-			    (mime_is_image(format.formatName()) || mime_is_bmp(format.formatName())))
++			    (mime_is_image(format.formatName()) || mime_is_bmp(format.formatName()) ||
++			     (strcmp(format.formatName(), s_type_Png) == 0)))
+ 				named = format.formatId();
+ 		}
+ 		return named ? named : CF_DIB;
+@@ -705,6 +730,7 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
+                                       const CLIPRDR_FORMAT_LIST* formatList)
+ {
+ 	BOOL html = FALSE;
++	BOOL rtf = FALSE;
+ 	BOOL text = FALSE;
+ 	BOOL image = FALSE;
+ 	BOOL file = FALSE;
+@@ -743,6 +769,10 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
+ 				file = TRUE;
+ 				text = TRUE;
+ 			}
++			else if (strcmp(format->formatName, s_type_RichTextFormat) == 0)
++				rtf = TRUE;
++			else if (strcmp(format->formatName, s_type_Png) == 0)
++				image = TRUE;
+ 			else if (mime_is_image(format->formatName) || mime_is_bmp(format->formatName))
+ 			{
+ 				/* e.g. GNOME Remote Desktop offers image/png alone for PNG-only sources */
+@@ -793,6 +823,8 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
+ 	{
+ 		clipboard->_current_mimetypes.emplace_back(s_mime_html);
+ 	}
++	if (rtf)
++		clipboard->_current_mimetypes.emplace_back(s_mime_rtf);
+ 	if (file)
+ 	{
+ 		clipboard->_current_mimetypes.emplace_back(s_mime_uri_list);
+@@ -859,6 +891,8 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
+ 
+ 	UINT32 fileFormatId = 0;
+ 	UINT32 htmlFormatId = 0;
++	UINT32 rtfFormatId = 0;
++	UINT32 pngFormatId = 0;
+ 	{
+ 		ClipboardLockGuard systemlock(_system);
+ 		std::scoped_lock lock(_lock);
+@@ -867,6 +901,8 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
+ 		           ClipboardGetFormatName(_system, formatId));
+ 		fileFormatId = ClipboardGetFormatId(_system, s_type_FileGroupDescriptorW);
+ 		htmlFormatId = ClipboardGetFormatId(_system, s_type_HtmlFormat);
++		rtfFormatId = ClipboardGetFormatId(_system, s_type_RichTextFormat);
++		pngFormatId = ClipboardGetFormatId(_system, s_type_Png);
+ 	}
+ 
+ 	/* Local mime types to try, in order, and the _system format each is stored as for winpr to
+@@ -914,6 +950,10 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
+ 		default:
+ 			if (formatId == fileFormatId)
+ 				candidates.push_back({ s_mime_uri_list, Store::Lookup });
++			else if ((formatId == rtfFormatId) && hasMime(offered, s_mime_rtf))
++				candidates.push_back({ s_mime_rtf, Store::Requested });
++			else if ((formatId == pngFormatId) && hasMime(offered, s_mime_png))
++				candidates.push_back({ s_mime_png, Store::Requested });
+ 			else if (formatId == htmlFormatId)
+ 			{
+ 				/* In case HTML format was requested but we only have images in local clipboard */
+@@ -1191,6 +1231,16 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
+ 					{
+ 						srcFormatId = ClipboardGetFormatId(clipboard->_system, s_type_HtmlFormat);
+ 					}
++					else if (name == s_type_RichTextFormat)
++					{
++						/* RTF is the same bytes on both sides */
++						srcFormatId = ClipboardRegisterFormat(clipboard->_system, s_mime_rtf);
++					}
++					else if (name == s_type_Png)
++					{
++						/* a PNG file: WinPR converts it on to BMP, JPEG ... when those are asked */
++						srcFormatId = ClipboardRegisterFormat(clipboard->_system, s_mime_png);
++					}
+ 					else if (mime_is_image(name) || mime_is_bmp(name))
+ 					{
+ 						srcFormatId = ClipboardGetFormatId(clipboard->_system, name.c_str());
+@@ -1263,7 +1313,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
+ 		if (fptr)
+ 		{
+ 			auto ptr = std::shared_ptr<void>(fptr, free);
+-			if (mime_is_text(mime_type))
++			if (mime_is_text(mime_type) || (strcmp(mime_type, s_mime_rtf) == 0))
+ 				fsize = textLength(fptr, fsize);
+ 			clip->_cache_data.emplace(mime_type, cache_entry{ fsize, ptr });
+ 
+@@ -1342,7 +1392,8 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
+ 			}
+ 
+ 			auto ptr = std::shared_ptr<void>(data, free);
+-			if (mime_is_text(mime_type))
++			/* Windows ends RTF with a '\0' too */
++			if (mime_is_text(mime_type) || (strcmp(mime_type, s_mime_rtf) == 0))
+ 				len = textLength(data, len);
+ 			clip->_cache_data.emplace(mime_type, cache_entry{ len, ptr });
+ 			*size = len;
+diff --git a/client/common/client_cliprdr_file_apple.m b/client/common/client_cliprdr_file_apple.m
+index 3d160cd8d031..28d83f01293a 100644
+--- a/client/common/client_cliprdr_file_apple.m
++++ b/client/common/client_cliprdr_file_apple.m
+@@ -139,7 +139,12 @@ - (void)pasteboard:(NSPasteboard *)pasteboard
+ 		if (!mime || (strcmp(mime, s_mime_uri_list) == 0))
+ 			continue;
+ 
+-		if (strncmp(mime, "text/", 5) == 0)
++		/* Plain text in any of its spellings becomes the native string. Other text types
++		 * (text/html, text/rtf) keep their own pasteboard type, or rich text would be
++		 * flattened into, or replace, the plain string. */
++		if ((strncmp(mime, "text/plain", 10) == 0) || (strcmp(mime, "UTF8_STRING") == 0) ||
++		    (strcmp(mime, "COMPOUND_TEXT") == 0) || (strcmp(mime, "TEXT") == 0) ||
++		    (strcmp(mime, "STRING") == 0))
+ 		{
+ 			types[NSPasteboardTypeString] = @(s_mime_text_utf8);
+ 			continue;

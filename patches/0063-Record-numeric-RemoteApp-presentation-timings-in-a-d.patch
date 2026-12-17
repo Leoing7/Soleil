@@ -1,0 +1,301 @@
+From f9cbc5363e9083d96257faf2a0b2b17ccfffb577 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:07:34 +0800
+Subject: [PATCH 063/100] Record numeric RemoteApp presentation timings in a
+ dedicated category
+
+---
+ client/SDL/SDL3/CMakeLists.txt           |  1 +
+ client/SDL/SDL3/sdl_channels.cpp         |  1 +
+ client/SDL/SDL3/sdl_rail.cpp             | 28 +++++++++++++++++++++++-
+ client/SDL/SDL3/sdl_rail.hpp             |  5 +++++
+ client/SDL/SDL3/sdl_rail_performance.hpp | 11 ++++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp      | 25 ++++++++++++++++-----
+ client/SDL/SDL3/sdl_rail_window.hpp      |  4 +++-
+ client/SDL/SDL3/sdl_window.cpp           | 15 ++++++++-----
+ client/SDL/SDL3/sdl_window.hpp           |  2 +-
+ 9 files changed, 78 insertions(+), 14 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_performance.hpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 31b3be38f635..eeea4bc7ec5a 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -63,6 +63,7 @@ set(SRCS
+     sdl_rail_platform.hpp
+     sdl_rail_platform.cpp
+     sdl_rail_platform_geometry.hpp
++    sdl_rail_performance.hpp
+     sdl_rail_window.hpp
+     sdl_rail_window.cpp
+     sdl_rail_window_style.hpp
+diff --git a/client/SDL/SDL3/sdl_channels.cpp b/client/SDL/SDL3/sdl_channels.cpp
+index 554de8fe8227..8dfd7ad4ceed 100644
+--- a/client/SDL/SDL3/sdl_channels.cpp
++++ b/client/SDL/SDL3/sdl_channels.cpp
+@@ -74,6 +74,7 @@ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
+ 		{
+ 			gfx->UpdateWindowFromSurface = SdlRail::UpdateWindowFromSurface;
+ 			gfx->MapWindowForSurface = SdlRail::MapWindowForSurface;
++			sdl->getRailChannelContext().instrumentGfxFrames(gfx);
+ 		}
+ 	}
+ 	else
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 3bf8f55f97ee..43698c60e349 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include "sdl_rail.hpp"
+ #include "sdl_context.hpp"
++#include "sdl_rail_performance.hpp"
+ #include "sdl_rail_platform.hpp"
+ #include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_types.hpp"
+@@ -1237,13 +1238,38 @@ UINT SdlRail::updateWindowFromSurface(gdiGfxSurface* surface, int64_t frame)
+ 	if (pendingMap)
+ 		mapping->second.needsRefresh = false;
+ 	appWindow->updateGfxSurface(surface->data, surface->scanline, w, h, rects, nbRects,
+-	                            surface->format, refreshMapping, frame);
++	                            surface->format, refreshMapping, frame, _perfEndFrameNs);
+ 	region16_clear(&surface->invalidRegion);
+ 
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return CHANNEL_RC_OK;
+ }
+ 
++void SdlRail::instrumentGfxFrames(RdpgfxClientContext* gfx)
++{
++	if (gfx->EndFrame && gfx->EndFrame != EndFrame &&
++	    WLog_IsLevelActive(WLog_Get(soleil::railPerformanceTag), WLOG_DEBUG))
++	{
++		_endFrame = gfx->EndFrame;
++		gfx->EndFrame = EndFrame;
++	}
++}
++
++UINT SdlRail::EndFrame(RdpgfxClientContext* context, const RDPGFX_END_FRAME_PDU* frame)
++{
++	const auto now = SDL_GetTicksNS();
++	auto gdi = static_cast<rdpGdi*>(context->custom);
++	WINPR_ASSERT(gdi);
++	auto sdl = get_context(gdi->context);
++	WINPR_ASSERT(sdl);
++	auto& rail = sdl->getRailChannelContext();
++	WINPR_ASSERT(rail._endFrame);
++	rail._perfEndFrameNs = now;
++	const auto result = rail._endFrame(context, frame);
++	rail._perfEndFrameNs = 0;
++	return result;
++}
++
+ UINT SdlRail::UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurface* surface)
+ {
+ 	WINPR_ASSERT(context);
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index d26a6316da92..d95babddb783 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -94,6 +94,7 @@ class SdlRail
+ 
+ 	/* Called from the GFX pipeline when a window-mapped surface updated (RDP thread). */
+ 	UINT updateWindowFromSurface(gdiGfxSurface* surface, int64_t frame);
++	void instrumentGfxFrames(RdpgfxClientContext* gfx);
+ 
+ 	/* GFX callback: install as gfx->UpdateWindowFromSurface after gdi_graphics_pipeline_init. */
+ 	static UINT UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurface* surface);
+@@ -153,6 +154,10 @@ class SdlRail
+ 	void settleWaylandResize();
+ 
+   private:
++	/* GFX callbacks run on the RDP thread. */
++	static UINT EndFrame(RdpgfxClientContext* context, const RDPGFX_END_FRAME_PDU* frame);
++	pcRdpgfxEndFrame _endFrame = nullptr;
++	uint64_t _perfEndFrameNs = 0;
+ 	void syncLegacyLayouts(SDL_Point size); /* caller holds _windowsLock */
+ 	void legacyLayoutChanged();             /* caller holds _windowsLock */
+ 	bool translateToServerLocked(SDL_WindowID id, float& x, float& y);
+diff --git a/client/SDL/SDL3/sdl_rail_performance.hpp b/client/SDL/SDL3/sdl_rail_performance.hpp
+new file mode 100644
+index 000000000000..8584aa03fbd6
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_performance.hpp
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <freerdp/log.h>
++
++namespace soleil
++{
++	/* Numeric samples: kind, monotonic nanoseconds, local window ID, duration in nanoseconds.
++	 * Kind 1 is a successful SDL present. A duration of zero means no associated GFX frame. */
++	inline constexpr const char* railPerformanceTag = CLIENT_TAG("sdl.rail.performance");
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index dac73107bb3a..aed36b4a0dd7 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -27,6 +27,7 @@
+ #include <freerdp/window.h>
+ 
+ #include "sdl_rail_gfx.hpp"
++#include "sdl_rail_performance.hpp"
+ #include "sdl_rail_platform.hpp"
+ #include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_rail_window.hpp"
+@@ -1497,7 +1498,7 @@ bool SdlRailWindow::takeSurfaceChange(uint32_t surfaceId)
+ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t width,
+                                      uint32_t height, const RECTANGLE_16* damage, uint32_t nbDamage,
+                                      WINPR_ATTR_UNUSED uint32_t format, bool mappingChanged,
+-                                     int64_t frame)
++                                     int64_t frame, uint64_t endFrameNs)
+ {
+ 	std::unique_lock lock(_gfxLock);
+ 	/* The copies below are byte-for-byte; gdi_CreateSurface yields nothing else. */
+@@ -1512,6 +1513,7 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 		_gfxBuffer.clear();
+ 		_hasGfx = false;
+ 		_gfxDamage.clear();
++		_gfxEndFrameNs = 0;
+ 		_gfxStride = stride;
+ 		_gfxW = width;
+ 		_gfxH = height;
+@@ -1576,6 +1578,7 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 		_gfxVisOrigin = { 0, 0 };
+ 	}
+ 	_hasGfx = true;
++	_gfxEndFrameNs = endFrameNs;
+ 	_gfxStride = stride;
+ 	_gfxW = width;
+ 	_gfxH = height;
+@@ -1916,8 +1919,7 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		const bool showDashes = _localMoveActive && _localMoveIsResize;
+ 		/* Only fill revealed area during resize, not move drag. */
+ 		const bool fillRevealed = showDashes || awaitingServerResize;
+-		std::ignore =
+-		    _win->paintResizeFrame(s, off, !_gfxDamage.empty(), bi, fillRevealed, showDashes);
++		logPresent(_win->paintResizeFrame(s, off, !_gfxDamage.empty(), bi, fillRevealed, showDashes));
+ 	}
+ 	else
+ 	{
+@@ -2001,7 +2003,7 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 			std::ignore = _win->drawRects(s, dst, _gfxDamage);
+ 		}
+ 
+-		_win->updateSurface();
++		logPresent(_win->updateSurface());
+ 		_gfxPresented = true; /* First frame rendered; paint() may map the window. */
+ 		commitPlacement();
+ 	}
+@@ -2031,6 +2033,19 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	return true;
+ }
+ 
++void SdlRailWindow::logPresent(bool presented)
++{
++	if (!presented)
++		return;
++	const uint64_t end = std::exchange(_gfxEndFrameNs, 0);
++	auto* log = WLog_Get(soleil::railPerformanceTag);
++	if (!WLog_IsLevelActive(log, WLOG_DEBUG))
++		return;
++	const auto now = SDL_GetTicksNS();
++	WLog_Print(log, WLOG_DEBUG, "1,%" PRIu64 ",%" PRIu32 ",%" PRIu64, now, sdlId(),
++	           end != 0 ? now - end : 0);
++}
++
+ int SdlRailWindow::hitAt(float x, float y) const
+ {
+ 	/* Never wait: the caller is a timer that may run while this thread paints. */
+@@ -2138,7 +2153,7 @@ bool SdlRailWindow::paintLegacy()
+ 		return false;
+ 	}
+ 
+-	_win->updateSurface();
++	logPresent(_win->updateSurface());
+ 	commitPlacement();
+ 	if (!_legacyPresented)
+ 	{
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 23104ebab3db..76a08928256f 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -200,7 +200,7 @@ class SdlRailWindow
+ 	[[nodiscard]] bool takeSurfaceChange(uint32_t surfaceId);
+ 	void updateGfxSurface(const void* data, uint32_t stride, uint32_t width, uint32_t height,
+ 	                      const RECTANGLE_16* damage, uint32_t nbDamage, uint32_t format,
+-	                      bool mappingChanged, int64_t frame);
++	                      bool mappingChanged, int64_t frame, uint64_t endFrameNs = 0);
+ 	/* Mark the whole window dirty for re-blit (e.g. on expose). */
+ 	void invalidateAll();
+ 
+@@ -268,6 +268,7 @@ class SdlRailWindow
+ 	[[nodiscard]] int hitAt(float x, float y) const;
+ 
+   private:
++	void logPresent(bool presented);
+ 	/* One maximize/minimize state pair: local (sent to server), server-reported, pending apply. */
+ 	struct StateSync
+ 	{
+@@ -426,6 +427,7 @@ class SdlRailWindow
+ 	} _gfxDiagnosticTarget; /* main thread samples SDL before the RDP thread can log it */
+ 	uint64_t _gfxFrameSequence = 0;
+ 	int64_t _gfxProtocolFrame = -1; /* -1 for updates outside a protocol frame */
++	uint64_t _gfxEndFrameNs = 0;
+ 	uint32_t _gfxW = 0;
+ 	uint32_t _gfxH = 0;
+ 	bool _hasGfx = false;
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 2b842266f5e5..7eb56475782d 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -828,16 +828,18 @@ bool SdlWindow::copyToBackBuffer()
+ 	       SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
+ }
+ 
+-void SdlWindow::updateSurface()
++bool SdlWindow::updateSurface()
+ {
+ 	if (!_renderer)
+-		return;
++		return false;
+ 	ensureRenderTarget();
+ 	if (!copyToBackBuffer())
+-		return;
++		return false;
+ 	const auto flags = SDL_GetWindowFlags(window());
+ 	const bool visible = (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) == 0;
+-	soleil::statsPresented(SDL_RenderPresent(_renderer), visible);
++	const bool presented = SDL_RenderPresent(_renderer);
++	soleil::statsPresented(presented, visible);
++	return presented;
+ }
+ 
+ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool contentChanged,
+@@ -920,8 +922,9 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
+ 	if (!SDL_SetRenderTarget(_renderer, nullptr))
+ 		return false;
+ 	std::ignore = SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
+-	soleil::statsPresented(SDL_RenderPresent(_renderer));
+-	return true;
++	const bool presented = SDL_RenderPresent(_renderer);
++	soleil::statsPresented(presented);
++	return presented;
+ }
+ 
+ SdlWindow SdlWindow::create(SDL_DisplayID id, const std::string& title, Uint32 flags, Uint32 width,
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index e2bbd12a161a..b491b6c35236 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -113,7 +113,7 @@ class SdlWindow
+ 	bool paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool contentChanged,
+ 	                      const SDL_Rect& inset = { 0, 0, 0, 0 }, bool fillRevealed = true,
+ 	                      bool dashedBorder = true);
+-	void updateSurface();
++	bool updateSurface();
+ 
+   protected:
+ 	SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect, Uint32 flags);

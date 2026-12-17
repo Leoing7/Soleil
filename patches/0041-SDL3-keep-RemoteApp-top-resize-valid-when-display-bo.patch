@@ -1,0 +1,58 @@
+From b40978019bd85ccb74e86cf96d3b477f792801f3 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:15:02 +0800
+Subject: [PATCH 041/100] SDL3: keep RemoteApp top resize valid when display
+ bounds disappear
+
+(cherry picked from commit 267033bc3605cbdd568afe8cdf15b45fc760eb53)
+---
+ client/SDL/SDL3/sdl_rail_platform_geometry.hpp      | 9 +++++----
+ client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp | 8 ++++++++
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+index 29e6e0a3310f..3b444a1e8d11 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+@@ -54,10 +54,11 @@ struct RailEdges
+ 	if (edges.top)
+ 	{
+ 		const int bottom = start.y + start.h;
+-		/* Preserve the bottom edge and the reported minimum height when they conflict with top. */
+-		const int available = std::max(bottom - top, std::max(1, minimum.y));
+-		result.h = std::min(result.h, available);
+-		result.y = bottom - result.h;
++		const int requestedTop = bottom - result.h;
++		const int lastTop = bottom - std::max(1, minimum.y);
++		/* Clamp before subtracting: top can be INT_MIN when no display bounds are available. */
++		result.y = std::clamp(top, requestedTop, lastTop);
++		result.h = bottom - result.y;
+ 	}
+ 	return result;
+ }
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index 3e835293a6ac..2dd583770c34 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdio>
+ #include <cstdlib>
++#include <limits>
+ 
+ static void expect(const char* label, SDL_Rect actual, SDL_Rect expected)
+ {
+@@ -44,6 +45,13 @@ int main()
+ 	       { -50, -60, 300, 200 });
+ 	expect("resize to menu bar", railTrackedDragRect(start, { 0, -140 }, RAIL_WMSZ_TOP, {}, {}, 24),
+ 	       { 200, 24, 300, 276 });
++	expect("resize after display query fails",
++	       railTrackedDragRect(start, { -250, -140 }, RAIL_WMSZ_TOPLEFT, {}, {},
++	                           std::numeric_limits<int>::min()),
++	       { -50, -40, 550, 340 });
++	expect("display boundary below fixed bottom edge",
++	       railTrackedDragRect(start, { 0, -140 }, RAIL_WMSZ_TOP, { 0, 60 }, {}, 316),
++	       { 200, 240, 300, 60 });
+ 	expect("minimum size",
+ 	       railTrackedDragRect(start, { 400, 400 }, RAIL_WMSZ_TOPLEFT, { 150, 120 }, {}, 24),
+ 	       { 350, 180, 150, 120 });

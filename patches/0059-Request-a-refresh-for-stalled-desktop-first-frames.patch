@@ -1,0 +1,256 @@
+From 619633730a0dcb7f2006808b11cf899227d6b43c Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:03:49 +0800
+Subject: [PATCH 059/100] Request a refresh for stalled desktop first frames
+
+---
+ client/SDL/SDL3/sdl_context.cpp               | 50 ++++++++++++++++++-
+ client/SDL/SDL3/sdl_context.hpp               |  1 +
+ client/SDL/SDL3/sdl_desktop_startup.hpp       | 22 ++++++++
+ client/SDL/SDL3/sdl_window.cpp                | 13 +++++
+ client/SDL/SDL3/sdl_window.hpp                |  1 +
+ .../SDL3/test/TestSoleilDesktopStartup.cpp    | 27 ++++++++++
+ 6 files changed, 113 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 84612506aad0..2667501dd6f5 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -523,6 +523,9 @@ BOOL SdlContext::postConnect(freerdp* instance)
+ 	if (!sdl->setFullscreen(showFullscreen, true))
+ 		return FALSE;
+ 	sdl->setConnected(true);
++	/* Start the first-frame wait even when the server never sends any damage. */
++	if (sdl::utils::isCocoaDriver() && !sdl->desktopPlaceholder())
++		std::ignore = sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	soleil::emit(
+ 	    "\"type\":\"connected\",\"width\":" +
+ 	    std::to_string(freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth)) +
+@@ -1501,6 +1504,7 @@ bool SdlContext::syncCocoaDisplayWindows()
+ 	if (std::none_of(matches.begin(), matches.end(), [](auto id) { return id != 0; }))
+ 		return true;
+ 
++	bool addedWindow = false;
+ 	for (size_t i = 0; i < matches.size(); ++i)
+ 	{
+ 		const auto id = matches[i];
+@@ -1522,6 +1526,7 @@ bool SdlContext::syncCocoaDisplayWindows()
+ 			window.setMonitor(monitor);
+ 			const auto windowId = window.id();
+ 			_windows.emplace(windowId, std::move(window));
++			addedWindow = true;
+ 			WLog_Print(getWLog(), WLOG_DEBUG,
+ 			           "Restored negotiated desktop window %" PRIu32 " for display %" PRIu32,
+ 			           windowId, id);
+@@ -1565,6 +1570,8 @@ bool SdlContext::syncCocoaDisplayWindows()
+ 		window.setOffsetX(single ? 0 : originX - monitor.x);
+ 		window.setOffsetY(single ? 0 : originY - monitor.y);
+ 	}
++	if (addedWindow)
++		std::ignore = sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return updateWindowList();
+ }
+ 
+@@ -2741,6 +2748,34 @@ bool SdlContext::useLocalScale() const
+ 	return !dynResize && !fs && !multimon;
+ }
+ 
++bool SdlContext::requestDesktopRefresh()
++{
++	auto* ctx = context();
++	const auto* update = ctx->update;
++	if (!update)
++		return false;
++
++	SDL_Point size{};
++	{
++		std::unique_lock lock(_critical);
++		if (!_primary)
++			return false;
++		size = { _primary->w, _primary->h };
++	}
++	if (size.x <= 0 || size.y <= 0 || size.x - 1 > UINT16_MAX || size.y - 1 > UINT16_MAX)
++		return false;
++	const RECTANGLE_16 all{ 0, 0, static_cast<UINT16>(size.x - 1),
++	                       static_cast<UINT16>(size.y - 1) };
++	if (freerdp_settings_get_bool(ctx->settings, FreeRDP_RefreshRect) && update->RefreshRect)
++		return update->RefreshRect(ctx, 1, &all);
++	if (!freerdp_settings_get_bool(ctx->settings, FreeRDP_SuppressOutput) || !update->SuppressOutput)
++		return false;
++	/* Always resend Allow Display Updates, even if the suppress call reports failure. */
++	const bool suppressed = update->SuppressOutput(ctx, 0, nullptr);
++	const bool resumed = update->SuppressOutput(ctx, 1, &all);
++	return suppressed && resumed;
++}
++
+ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ {
+ 	const auto& rects = damage.rectangles;
+@@ -2811,12 +2846,25 @@ bool SdlContext::drawToWindows(const PaintDamage& damage)
+ 
+ 	if (cocoa)
+ 	{
++		const auto now = SDL_GetTicks();
++		const bool connected = isConnected();
++		const bool refreshMissingFrame = connected && !desktopPlaceholder();
++		std::optional<bool> requested;
+ 		for (auto& [id, window] : _windows)
+ 		{
+ 			const bool hidden = (SDL_GetWindowFlags(window.window()) & SDL_WINDOW_HIDDEN) != 0;
+ 			if (hidden)
+ 			{
+-				if (!isConnected() || !window.desktopFrameReady(generation))
++				if (refreshMissingFrame && window.takeDesktopFrameRefresh(now, generation))
++				{
++					if (!requested)
++						requested = requestDesktopRefresh();
++					WLog_DBG(DESKTOP_STARTUP_TAG,
++					         "Desktop first frame refresh: window=%" PRIu32 " display=%" PRIu32
++					         " generation=%" PRIu64 " ms=%" PRIu64 " sent=%d",
++					         id, window.initialDisplay(), generation, now, *requested ? 1 : 0);
++				}
++				if (!connected || !window.desktopFrameReady(generation))
+ 					continue;
+ 				if (!drawToWindow(window, {}, generation))
+ 					return false;
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 8872d201350e..2ac9fab876e1 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -238,6 +238,7 @@ class SdlContext
+ 	void deleteDisplay(SDL_DisplayID id);
+ 
+ 	[[nodiscard]] bool createPrimary();
++	[[nodiscard]] bool requestDesktopRefresh();
+ 	void recordDesktopStartupDamage(const PaintDamage& damage);
+ 	void logDesktopStartupDamage(SDL_WindowID id, uint64_t generation, SDL_Rect viewport) const;
+ 	[[nodiscard]] std::string windowTitle() const;
+diff --git a/client/SDL/SDL3/sdl_desktop_startup.hpp b/client/SDL/SDL3/sdl_desktop_startup.hpp
+index b1a753d92278..67389383fde9 100644
+--- a/client/SDL/SDL3/sdl_desktop_startup.hpp
++++ b/client/SDL/SDL3/sdl_desktop_startup.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <optional>
+ #include <vector>
+ 
+ #include <SDL3/SDL.h>
+@@ -85,6 +86,8 @@ matchDesktopDisplays(const std::vector<DesktopDisplaySlot>& negotiated,
+ class DesktopFrameGate
+ {
+   public:
++	static constexpr uint32_t refreshDelayMs = 3000;
++
+ 	void observe(uint64_t generation)
+ 	{
+ 		_generation = generation;
+@@ -95,7 +98,26 @@ class DesktopFrameGate
+ 		return generation != 0 && _generation == generation;
+ 	}
+ 
++	[[nodiscard]] bool startWait(uint64_t now, uint64_t generation)
++	{
++		if (_waitingSince || ready(generation))
++			return false;
++		_waitingSince = now;
++		return true;
++	}
++
++	[[nodiscard]] bool takeRefresh(uint64_t now, uint64_t generation)
++	{
++		if (_refreshRequested || ready(generation) || !_waitingSince ||
++		    now - *_waitingSince < refreshDelayMs)
++			return false;
++		_refreshRequested = true;
++		return true;
++	}
++
+   private:
+ 	uint64_t _generation = 0;
++	std::optional<uint64_t> _waitingSince;
++	bool _refreshRequested = false;
+ };
+ } // namespace soleil
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 272e9021e029..2b842266f5e5 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -26,6 +26,7 @@
+ #include "sdl_utils.hpp"
+ #include "soleil_stats.hpp"
+ 
++#include <freerdp/log.h>
+ #include <freerdp/utils/string.h>
+ 
+ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
+@@ -281,6 +282,18 @@ bool SdlWindow::waitingForDesktopFrame() const
+ 	return _stagedDesktop && !_desktopFrameShown;
+ }
+ 
++bool SdlWindow::takeDesktopFrameRefresh(uint64_t now, uint64_t generation)
++{
++	if (!waitingForDesktopFrame())
++		return false;
++	/* The timer only wakes the SDL thread. It can outlive a destroyed window. */
++	if (_desktopFrame.startWait(now, generation) &&
++	    !sdl_push_update_after(soleil::DesktopFrameGate::refreshDelayMs + 1))
++		WLog_WARN(CLIENT_TAG("sdl.desktop-startup"), "Could not schedule first frame refresh: %s",
++		          SDL_GetError());
++	return _desktopFrame.takeRefresh(now, generation);
++}
++
+ SdlWindow::DesktopFramePresentation SdlWindow::showDesktopFrame()
+ {
+ 	const auto retry = [this]()
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index a36d3dd78fe6..e2bbd12a161a 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -80,6 +80,7 @@ class SdlWindow
+ 	void noteDesktopFrame(uint64_t generation);
+ 	[[nodiscard]] bool desktopFrameReady(uint64_t generation) const;
+ 	[[nodiscard]] bool waitingForDesktopFrame() const;
++	[[nodiscard]] bool takeDesktopFrameRefresh(uint64_t now, uint64_t generation);
+ 	enum class DesktopFramePresentation
+ 	{
+ 		Pending,
+diff --git a/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp b/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+index 96ab39c0b47e..43aea6a7c147 100644
+--- a/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
++++ b/client/SDL/SDL3/test/TestSoleilDesktopStartup.cpp
+@@ -49,6 +49,33 @@ int main()
+ 	primaryFrame.observe(0);
+ 	require(!primaryFrame.ready(2), "entering RAIL invalidates the desktop frame");
+ 
++	soleil::DesktopFrameGate startup;
++	require(!startup.takeRefresh(5000, 1), "refresh waits for connection");
++	require(startup.startWait(0, 1), "a connected window starts its own wait");
++	require(!startup.startWait(1000, 1), "intervening wakes do not restart the wait");
++	require(!startup.takeRefresh(2999, 1), "startup waits three seconds for normal damage");
++	require(startup.takeRefresh(3000, 1), "startup requests one whole desktop refresh");
++	require(!startup.ready(1), "the refresh request itself does not make the window displayable");
++	require(!startup.takeRefresh(6000, 1), "the hidden window does not send another refresh");
++	startup.observe(1);
++	require(startup.ready(1), "matching damage still enables presentation after the request");
++
++	soleil::DesktopFrameGate normalStartup;
++	require(normalStartup.startWait(8000, 1), "timely startup starts waiting");
++	normalStartup.observe(1);
++	require(normalStartup.ready(1) && !normalStartup.takeRefresh(11000, 1),
++	        "normal presentation cancels the refresh even if its timer wakes");
++
++	soleil::DesktopFrameGate replacement;
++	require(replacement.startWait(12000, 2), "a replacement window starts its own wait");
++	replacement.observe(1);
++	require(!replacement.takeRefresh(14999, 2) && replacement.takeRefresh(15000, 2),
++	        "a frame from an older primary does not prevent the replacement refresh");
++	require(!replacement.ready(2) && !replacement.takeRefresh(18000, 2),
++	        "a replacement requests refresh once and stays hidden while waiting");
++	replacement.observe(2);
++	require(replacement.ready(2), "a matching frame enables replacement presentation");
++
+ 	int oldBuffer = 0;
+ 	int replacementBuffer = 0;
+ 	const soleil::DesktopPrimaryIdentity current{ &oldBuffer, 1000, 500, 4000,

@@ -1,0 +1,158 @@
+From eccc33c2b9b92f63365671aae9e4f6f96b6d4f75 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:33:25 +0800
+Subject: [PATCH 090/100] Keep older clipboard download folders until they have
+ been quiet
+
+A new file offer used to delete the folder from two offers back at once,
+even while a paste download was filling it or Finder was copying out of it.
+Older folders now go only when no paste download runs and nothing in them
+has changed for 30 minutes.
+---
+ client/common/client_cliprdr_file_apple.h     |  5 ++
+ client/common/client_cliprdr_file_apple.m     | 61 +++++++++++++++++--
+ .../common/test/TestClientCliprdrFileApple.m  | 34 +++++++++++
+ 3 files changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/client/common/client_cliprdr_file_apple.h b/client/common/client_cliprdr_file_apple.h
+index 79214894d109..3db4804a4f0a 100644
+--- a/client/common/client_cliprdr_file_apple.h
++++ b/client/common/client_cliprdr_file_apple.h
+@@ -57,6 +57,11 @@ extern "C"
+ 	WINPR_ATTR_NODISCARD
+ 	char* cliprdr_file_apple_new_download_dir(void);
+ 
++	/** Testing: removes offer folders under \a root numbered below \a keepFrom that have been
++	 *  quiet for the retention period at \a nowSinceReferenceDate. \return folders removed. */
++	unsigned cliprdr_file_apple_prune_downloads_for_testing(const char* root, unsigned keepFrom,
++	                                                        double nowSinceReferenceDate);
++
+ 	/** Stop answering for offered items and remove all downloaded files. */
+ 	void cliprdr_file_apple_detach(void);
+ 
+diff --git a/client/common/client_cliprdr_file_apple.m b/client/common/client_cliprdr_file_apple.m
+index ee56e3566d9c..2157e94d6edd 100644
+--- a/client/common/client_cliprdr_file_apple.m
++++ b/client/common/client_cliprdr_file_apple.m
+@@ -722,6 +722,62 @@ BOOL cliprdr_file_apple_offer(size_t count, cliprdr_file_apple_provide_file_fkt
+ 	return [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+ }
+ 
++/* How long an older offer's files stay after the last write into them: Finder may still be
++ * copying a large paste out of them, or a paste download may still be filling them. */
++static const NSTimeInterval kDownloadRetention = 30 * 60;
++
++/* The newest modification of a folder and of what it directly holds. */
++static NSDate *last_activity(NSFileManager *fm, NSString *dir)
++{
++	NSDate *newest = [[fm attributesOfItemAtPath:dir error:nil] fileModificationDate];
++	for (NSString *child in [fm contentsOfDirectoryAtPath:dir error:nil])
++	{
++		NSDate *date = [[fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:child]
++		                                     error:nil] fileModificationDate];
++		if (date && (!newest || [date compare:newest] == NSOrderedDescending))
++			newest = date;
++	}
++	return newest;
++}
++
++/* Offers before the previous one go once they have been quiet for kDownloadRetention, and never
++ * while a paste download runs. Returns how many folders it removed. */
++static unsigned prune_downloads(NSFileManager *fm, NSString *root, unsigned keepFrom, NSDate *now)
++{
++	pthread_mutex_lock(&s_state_lock);
++	const BOOL busy = s_file_busy;
++	pthread_mutex_unlock(&s_state_lock);
++	if (busy)
++		return 0;
++
++	unsigned removed = 0;
++	for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil])
++	{
++		NSScanner *scanner = [NSScanner scannerWithString:name];
++		unsigned long long serial = 0;
++		if (![scanner scanUnsignedLongLong:&serial] || !scanner.atEnd || serial >= keepFrom)
++			continue;
++		NSString *dir = [root stringByAppendingPathComponent:name];
++		NSDate *activity = last_activity(fm, dir);
++		if (activity && [now timeIntervalSinceDate:activity] < kDownloadRetention)
++			continue;
++		if ([fm removeItemAtPath:dir error:nil])
++			removed++;
++	}
++	return removed;
++}
++
++unsigned cliprdr_file_apple_prune_downloads_for_testing(const char *root, unsigned keepFrom,
++                                                        double nowSinceReferenceDate)
++{
++	@autoreleasepool
++	{
++		return prune_downloads([NSFileManager defaultManager],
++		                       [NSString stringWithUTF8String:root], keepFrom,
++		                       [NSDate dateWithTimeIntervalSinceReferenceDate:nowSinceReferenceDate]);
++	}
++}
++
+ char *cliprdr_file_apple_new_download_dir(void)
+ {
+ 	@autoreleasepool
+@@ -731,10 +787,7 @@ BOOL cliprdr_file_apple_offer(size_t count, cliprdr_file_apple_provide_file_fkt
+ 
+ 		/* Keep the previous offer, Finder might still be copying from it */
+ 		if (s_download_serial >= 2)
+-		{
+-			NSString *old = [NSString stringWithFormat:@"%u", s_download_serial - 2];
+-			[fm removeItemAtPath:[root stringByAppendingPathComponent:old] error:nil];
+-		}
++			(void)prune_downloads(fm, root, s_download_serial - 1, [NSDate date]);
+ 
+ 		NSString *name = [NSString stringWithFormat:@"%u", s_download_serial++];
+ 		NSString *dir = [root stringByAppendingPathComponent:name];
+diff --git a/client/common/test/TestClientCliprdrFileApple.m b/client/common/test/TestClientCliprdrFileApple.m
+index ed56e644ed14..30cc3654cda0 100644
+--- a/client/common/test/TestClientCliprdrFileApple.m
++++ b/client/common/test/TestClientCliprdrFileApple.m
+@@ -111,8 +111,42 @@ static int paste(NSPasteboard *pasteboard, NSInteger since)
+ 	return 0;
+ }
+ 
++/* Older offer folders go only once nothing has been written to them for a while. */
++static int prune_test(void)
++{
++	NSFileManager *fm = [NSFileManager defaultManager];
++	NSString *root = [NSTemporaryDirectory()
++	    stringByAppendingPathComponent:[NSString stringWithFormat:@"prune-test-%d", getpid()]];
++	[fm removeItemAtPath:root error:nil];
++	NSDate *now = [NSDate date];
++	NSDate *hourAgo = [now dateByAddingTimeInterval:-3600];
++	for (NSString *name in @[ @"0", @"1", @"2", @"3", @"notes" ])
++	{
++		NSString *dir = [root stringByAppendingPathComponent:name];
++		NSString *file = [dir stringByAppendingPathComponent:@"f"];
++		[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++		[@"x" writeToFile:file atomically:NO encoding:NSUTF8StringEncoding error:nil];
++		/* "1" was written a moment ago: Finder may still be copying out of it */
++		NSDate *date = [name isEqualToString:@"1"] ? now : hourAgo;
++		[fm setAttributes:@{ NSFileModificationDate : date } ofItemAtPath:file error:nil];
++		[fm setAttributes:@{ NSFileModificationDate : date } ofItemAtPath:dir error:nil];
++	}
++	const unsigned removed = cliprdr_file_apple_prune_downloads_for_testing(
++	    [root fileSystemRepresentation], 3, [now timeIntervalSinceReferenceDate]);
++	BOOL (^exists)(NSString *) = ^BOOL(NSString *name) {
++		return [fm fileExistsAtPath:[root stringByAppendingPathComponent:name]];
++	};
++	const BOOL ok = (removed == 2) && !exists(@"0") && exists(@"1") && !exists(@"2") &&
++	                exists(@"3") && exists(@"notes");
++	[fm removeItemAtPath:root error:nil];
++	return ok ? 0 : fail("old offer folders are pruned only once quiet");
++}
++
+ static int run(void)
+ {
++	if (prune_test() != 0)
++		return 1;
++
+ 	NSString *name = [NSString stringWithFormat:@"org.freerdp.test.agent.%d", getpid()];
+ 	setenv("SOLEIL_PASTEBOARD_NAME", [name UTF8String], 1);
+ 	unsetenv("SOLEIL_PASTEBOARD_AGENT");

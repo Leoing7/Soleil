@@ -1,0 +1,485 @@
+From 94468f9a19d4dcbd1c5ce6b062fb0c1ff82157ed Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:16:56 +0800
+Subject: [PATCH 087/100] Reconnect at once when the network under a session
+ goes away
+
+On Apple systems FreeRDP set no limit for unacknowledged data, since
+TCP_USER_TIMEOUT is Linux only, so a session whose network vanished
+kept retransmitting for minutes before it could reconnect. Set
+TCP_RXT_CONNDROPTIME from the same TcpAckTimeout (9 s by default).
+
+The engine also watches the network path while a session socket is
+open. Once the network is up again and the socket's own address is on
+no interface (another Wi-Fi, a pulled cable, a VPN gone, a new address
+after sleep), the socket is shut down so automatic reconnect starts at
+once. A socket whose address is still there is left alone, so a short
+drop keeps its connection, and loopback sockets (SSH tunnels) are never
+touched.
+---
+ client/SDL/SDL3/CMakeLists.txt                |   8 +
+ client/SDL/SDL3/soleil_netwatch_mac.hpp       |  25 +++
+ client/SDL/SDL3/soleil_netwatch_mac.mm        | 164 +++++++++++++++++
+ client/SDL/SDL3/soleil_stats.cpp              |   6 +
+ .../SDL/SDL3/test/TestSoleilNetworkWatch.mm   | 173 ++++++++++++++++++
+ libfreerdp/core/tcp.c                         |  16 ++
+ 6 files changed, 392 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_netwatch_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_netwatch_mac.mm
+ create mode 100644 client/SDL/SDL3/test/TestSoleilNetworkWatch.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 120b056c8326..7cf27fb1b10c 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -199,6 +199,10 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_WAKE)
+   set_source_files_properties(soleil_wake_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_sources(${MODULE_NAME} PRIVATE soleil_menu_mac.mm soleil_menu_mac.hpp)
++  target_sources(${MODULE_NAME} PRIVATE soleil_netwatch_mac.mm soleil_netwatch_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_NETWATCH)
++  target_link_libraries(${MODULE_NAME} PRIVATE "-framework Network")
++  set_source_files_properties(soleil_netwatch_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_MENU)
+   set_source_files_properties(soleil_menu_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_IME)
+@@ -250,6 +254,10 @@ if(BUILD_TESTING)
+     set_source_files_properties(test/TestSoleilSessionMenu.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+     target_link_libraries(TestSoleilSessionMenu PRIVATE "-framework AppKit")
+     add_test(NAME TestSoleilSessionMenu COMMAND TestSoleilSessionMenu)
++    add_executable(TestSoleilNetworkWatch test/TestSoleilNetworkWatch.mm soleil_netwatch_mac.mm)
++    set_source_files_properties(test/TestSoleilNetworkWatch.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++    target_link_libraries(TestSoleilNetworkWatch PRIVATE winpr "-framework Foundation" "-framework Network")
++    add_test(NAME TestSoleilNetworkWatch COMMAND TestSoleilNetworkWatch)
+   endif()
+   add_executable(TestSoleilRailPresent test/TestSoleilRailPresent.cpp)
+   add_test(NAME TestSoleilRailPresent COMMAND TestSoleilRailPresent)
+diff --git a/client/SDL/SDL3/soleil_netwatch_mac.hpp b/client/SDL/SDL3/soleil_netwatch_mac.hpp
+new file mode 100644
+index 000000000000..f6bf7b7b729e
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_netwatch_mac.hpp
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++struct ifaddrs;
++struct sockaddr;
++
++namespace soleil
++{
++	/* Follow the session's TCP sockets as they open and close. While one is open the Mac's
++	 * network path is watched: once the network is up again and a socket's own address is on no
++	 * interface any more (another Wi-Fi, the cable pulled, a VPN gone, a new address after
++	 * sleep), that socket is shut down, so FreeRDP reconnects at once instead of waiting for TCP
++	 * to give up on an address that cannot answer. A socket whose address is still there is left
++	 * alone: its connection survives a short drop. Loopback sockets (the SSH tunnel) are never
++	 * touched. Thread safe. */
++	void watchTcpSocket(int fd, bool opened);
++
++	/* Whether a socket bound to `local` can still reach the network through `interfaces`.
++	 * Loopback, unspecified and non-IP addresses always can. */
++	bool localAddressPresent(const sockaddr* local, const ifaddrs* interfaces);
++
++	/* Shut down every watched socket whose address is not in `interfaces`; returns how many.
++	 * The watcher calls this with the current interfaces on every network change. */
++	unsigned dropSocketsWithoutAddress(const ifaddrs* interfaces);
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_netwatch_mac.mm b/client/SDL/SDL3/soleil_netwatch_mac.mm
+new file mode 100644
+index 000000000000..c829937f20d5
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_netwatch_mac.mm
+@@ -0,0 +1,164 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_netwatch_mac.hpp"
++
++#import <Network/Network.h>
++
++#include <freerdp/log.h>
++
++#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++
++#include <cstring>
++#include <mutex>
++#include <set>
++
++#define TAG CLIENT_TAG("SDL.soleil.network")
++
++namespace
++{
++	std::mutex s_mutex;
++	std::set<int> s_sockets;
++	nw_path_monitor_t s_monitor = nil;
++	dispatch_queue_t s_queue = nil;
++
++	/* An IPv4 address carried in an IPv6 socket address */
++	bool mappedV4(const sockaddr* address, in_addr& v4)
++	{
++		if (address->sa_family != AF_INET6)
++			return false;
++		const auto& v6 = reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr;
++		if (!IN6_IS_ADDR_V4MAPPED(&v6))
++			return false;
++		std::memcpy(&v4, &v6.s6_addr[12], sizeof(v4));
++		return true;
++	}
++
++	bool sameAddress(const sockaddr* local, const sockaddr* other)
++	{
++		if (!other)
++			return false;
++		in_addr v4{};
++		if ((local->sa_family == AF_INET) || mappedV4(local, v4))
++		{
++			if (local->sa_family == AF_INET)
++				v4 = reinterpret_cast<const sockaddr_in*>(local)->sin_addr;
++			return (other->sa_family == AF_INET) &&
++			       (reinterpret_cast<const sockaddr_in*>(other)->sin_addr.s_addr == v4.s_addr);
++		}
++		if ((local->sa_family != AF_INET6) || (other->sa_family != AF_INET6))
++			return false;
++		const auto* a = reinterpret_cast<const sockaddr_in6*>(local);
++		const auto* b = reinterpret_cast<const sockaddr_in6*>(other);
++		if (std::memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(in6_addr)) != 0)
++			return false;
++		/* A link-local address names one interface */
++		return !IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr) || (a->sin6_scope_id == b->sin6_scope_id);
++	}
++
++	void checkInterfaces()
++	{
++		ifaddrs* interfaces = nullptr;
++		if (getifaddrs(&interfaces) != 0)
++			return;
++		const unsigned dropped = soleil::dropSocketsWithoutAddress(interfaces);
++		freeifaddrs(interfaces);
++		if (dropped > 0)
++			WLog_INFO(TAG, "the network changed and the session's address is gone: reconnecting");
++	}
++
++	/* With s_mutex held */
++	void startMonitor()
++	{
++		if (s_monitor)
++			return;
++		s_queue = dispatch_queue_create("soleil.network", DISPATCH_QUEUE_SERIAL);
++		s_monitor = nw_path_monitor_create();
++		nw_path_monitor_set_queue(s_monitor, s_queue);
++		nw_path_monitor_set_update_handler(s_monitor, ^(nw_path_t path) {
++			/* Only once the network is back: while it is down nothing can reconnect, and the
++			 * same address may come back with the connection still alive */
++			if (nw_path_get_status(path) != nw_path_status_satisfied)
++				return;
++			checkInterfaces();
++			/* The old address can leave a moment after the new path is up */
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * static_cast<int64_t>(NSEC_PER_SEC)),
++			               s_queue, ^{
++				             checkInterfaces();
++			               });
++		});
++		nw_path_monitor_start(s_monitor);
++	}
++} // namespace
++
++namespace soleil
++{
++	bool localAddressPresent(const sockaddr* local, const ifaddrs* interfaces)
++	{
++		if (!local)
++			return true;
++		in_addr v4{};
++		if ((local->sa_family == AF_INET) || mappedV4(local, v4))
++		{
++			if (local->sa_family == AF_INET)
++				v4 = reinterpret_cast<const sockaddr_in*>(local)->sin_addr;
++			const uint32_t host = ntohl(v4.s_addr);
++			if ((host == INADDR_ANY) || ((host >> 24) == IN_LOOPBACKNET))
++				return true;
++		}
++		else if (local->sa_family == AF_INET6)
++		{
++			const auto& v6 = reinterpret_cast<const sockaddr_in6*>(local)->sin6_addr;
++			if (IN6_IS_ADDR_LOOPBACK(&v6) || IN6_IS_ADDR_UNSPECIFIED(&v6))
++				return true;
++		}
++		else
++			return true;
++
++		for (const ifaddrs* it = interfaces; it; it = it->ifa_next)
++		{
++			if (sameAddress(local, it->ifa_addr))
++				return true;
++		}
++		return false;
++	}
++
++	unsigned dropSocketsWithoutAddress(const ifaddrs* interfaces)
++	{
++		unsigned dropped = 0;
++		/* Held while shutting down: a socket leaves the set before it is closed, so its
++		 * descriptor cannot belong to something else yet */
++		std::lock_guard lock(s_mutex);
++		for (auto it = s_sockets.begin(); it != s_sockets.end();)
++		{
++			sockaddr_storage local{};
++			socklen_t length = sizeof(local);
++			if ((getsockname(*it, reinterpret_cast<sockaddr*>(&local), &length) != 0) ||
++			    localAddressPresent(reinterpret_cast<const sockaddr*>(&local), interfaces))
++			{
++				++it;
++				continue;
++			}
++			/* Once: the session closes it when it sees the end of the connection */
++			if (shutdown(*it, SHUT_RDWR) == 0)
++				dropped++;
++			it = s_sockets.erase(it);
++		}
++		return dropped;
++	}
++
++	void watchTcpSocket(int fd, bool opened)
++	{
++		if (fd < 0)
++			return;
++		std::lock_guard lock(s_mutex);
++		if (!opened)
++		{
++			s_sockets.erase(fd);
++			return;
++		}
++		s_sockets.insert(fd);
++		startMonitor();
++	}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_stats.cpp b/client/SDL/SDL3/soleil_stats.cpp
+index 432d96b0627f..6639f59e3654 100644
+--- a/client/SDL/SDL3/soleil_stats.cpp
++++ b/client/SDL/SDL3/soleil_stats.cpp
+@@ -1,4 +1,7 @@
+ #include "soleil_stats.hpp"
++#if defined(WITH_SOLEIL_MAC_NETWATCH)
++#include "soleil_netwatch_mac.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -491,6 +494,9 @@ namespace
+ 	void tcpSocket(int fd, BOOL opened)
+ 	{
+ 		stats().tcpSocket(fd, opened != FALSE);
++#if defined(WITH_SOLEIL_MAC_NETWATCH)
++		soleil::watchTcpSocket(fd, opened != FALSE);
++#endif
+ 	}
+ 
+ 	void tcpBytes(BOOL sent, size_t bytes)
+diff --git a/client/SDL/SDL3/test/TestSoleilNetworkWatch.mm b/client/SDL/SDL3/test/TestSoleilNetworkWatch.mm
+new file mode 100644
+index 000000000000..4d4b470c8ee1
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilNetworkWatch.mm
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/* The network watcher: which addresses count as gone, and that a session socket whose address
++ * is gone is shut down once while loopback sockets are left alone. */
++#include "../soleil_netwatch_mac.hpp"
++
++#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstring>
++
++namespace
++{
++	sockaddr_in v4(const char* text)
++	{
++		sockaddr_in address{};
++		address.sin_len = sizeof(address);
++		address.sin_family = AF_INET;
++		inet_pton(AF_INET, text, &address.sin_addr);
++		return address;
++	}
++
++	sockaddr_in6 v6(const char* text, uint32_t scope = 0)
++	{
++		sockaddr_in6 address{};
++		address.sin6_len = sizeof(address);
++		address.sin6_family = AF_INET6;
++		address.sin6_scope_id = scope;
++		inet_pton(AF_INET6, text, &address.sin6_addr);
++		return address;
++	}
++
++	template <typename T> const sockaddr* sa(const T& address)
++	{
++		return reinterpret_cast<const sockaddr*>(&address);
++	}
++
++	/* A one-entry interface list */
++	struct Interface
++	{
++		ifaddrs entry{};
++		explicit Interface(const sockaddr* address)
++		{
++			entry.ifa_name = const_cast<char*>("test0");
++			entry.ifa_addr = const_cast<sockaddr*>(address);
++		}
++	};
++
++	bool connected(const sockaddr_in& server, int& client, int& accepted)
++	{
++		const int listener = socket(AF_INET, SOCK_STREAM, 0);
++		sockaddr_in bound = server;
++		bound.sin_port = 0;
++		socklen_t length = sizeof(bound);
++		if ((listener < 0) || (bind(listener, sa(bound), sizeof(bound)) != 0) ||
++		    (listen(listener, 1) != 0) ||
++		    (getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) != 0))
++			return false;
++		client = socket(AF_INET, SOCK_STREAM, 0);
++		if ((client < 0) || (connect(client, sa(bound), sizeof(bound)) != 0))
++			return false;
++		accepted = accept(listener, nullptr, nullptr);
++		close(listener);
++		return accepted >= 0;
++	}
++
++	bool echoes(int a, int b)
++	{
++		const char byte = 'x';
++		char back = 0;
++		return (send(a, &byte, 1, 0) == 1) && (recv(b, &back, 1, 0) == 1) && (back == byte);
++	}
++} // namespace
++
++int main()
++{
++	/* Addresses that never go away */
++	const auto loopback = v4("127.0.0.1");
++	const auto any = v4("0.0.0.0");
++	const auto loopback6 = v6("::1");
++	sockaddr_un local{};
++	local.sun_family = AF_UNIX;
++	if (!soleil::localAddressPresent(sa(loopback), nullptr) ||
++	    !soleil::localAddressPresent(sa(any), nullptr) ||
++	    !soleil::localAddressPresent(sa(loopback6), nullptr) ||
++	    !soleil::localAddressPresent(sa(local), nullptr))
++		return 1;
++
++	/* An address is present only on an interface that has it */
++	const auto address = v4("192.0.2.10");
++	const auto other = v4("192.0.2.11");
++	const Interface has(sa(address));
++	const Interface lacks(sa(other));
++	if (soleil::localAddressPresent(sa(address), nullptr) ||
++	    !soleil::localAddressPresent(sa(address), &has.entry) ||
++	    soleil::localAddressPresent(sa(address), &lacks.entry))
++		return 2;
++
++	/* An IPv4 address in an IPv6 socket matches the interface's IPv4 address */
++	const auto mapped = v6("::ffff:192.0.2.10");
++	if (!soleil::localAddressPresent(sa(mapped), &has.entry) ||
++	    soleil::localAddressPresent(sa(mapped), &lacks.entry))
++		return 3;
++
++	/* IPv6, and a link-local address belongs to its own interface */
++	const auto global = v6("2001:db8::1");
++	const Interface hasGlobal(sa(global));
++	const auto link4 = v6("fe80::1", 4);
++	const auto link5 = v6("fe80::1", 5);
++	const Interface onFour(sa(link4));
++	if (!soleil::localAddressPresent(sa(global), &hasGlobal.entry) ||
++	    soleil::localAddressPresent(sa(global), &has.entry) ||
++	    !soleil::localAddressPresent(sa(link4), &onFour.entry) ||
++	    soleil::localAddressPresent(sa(link5), &onFour.entry))
++		return 4;
++
++	/* A loopback connection (the SSH tunnel) is never dropped */
++	int tunnel = -1;
++	int tunnelPeer = -1;
++	if (!connected(loopback, tunnel, tunnelPeer))
++		return 5;
++	soleil::watchTcpSocket(tunnel, true);
++	if ((soleil::dropSocketsWithoutAddress(nullptr) != 0) || !echoes(tunnel, tunnelPeer))
++		return 6;
++
++	/* A connection from one of this Mac's own addresses: kept while the address is there,
++	 * shut down once when it is not */
++	ifaddrs* interfaces = nullptr;
++	if (getifaddrs(&interfaces) != 0)
++		return 7;
++	const sockaddr_in* own = nullptr;
++	for (const ifaddrs* it = interfaces; it && !own; it = it->ifa_next)
++	{
++		if (it->ifa_addr && (it->ifa_addr->sa_family == AF_INET) &&
++		    !soleil::localAddressPresent(it->ifa_addr, nullptr))
++			own = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
++	}
++	if (!own)
++	{
++		std::puts("no non-loopback IPv4 address: live drop not tested");
++		freeifaddrs(interfaces);
++		return 0;
++	}
++	int session = -1;
++	int server = -1;
++	if (!connected(*own, session, server))
++		return 8;
++	soleil::watchTcpSocket(session, true);
++	if ((soleil::dropSocketsWithoutAddress(interfaces) != 0) || !echoes(session, server))
++		return 9;
++	freeifaddrs(interfaces);
++
++	if (soleil::dropSocketsWithoutAddress(nullptr) != 1)
++		return 10;
++	char byte = 0;
++	if ((recv(session, &byte, 1, 0) != 0) || (recv(server, &byte, 1, 0) != 0))
++		return 11;
++	/* Shut down once; the tunnel is still untouched */
++	if ((soleil::dropSocketsWithoutAddress(nullptr) != 0) || !echoes(tunnel, tunnelPeer))
++		return 12;
++
++	soleil::watchTcpSocket(session, false);
++	soleil::watchTcpSocket(tunnel, false);
++	close(session);
++	close(server);
++	close(tunnel);
++	close(tunnelPeer);
++	return 0;
++}
+diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
+index b2dc120a5716..7e050aa82e21 100644
+--- a/libfreerdp/core/tcp.c
++++ b/libfreerdp/core/tcp.c
+@@ -1095,6 +1095,22 @@ BOOL freerdp_tcp_set_keep_alive_mode(const rdpSettings* settings, int sockfd)
+ 		WLog_WARN(TAG, "setsockopt() SOL_TCP, TCP_USER_TIMEOUT");
+ 	}
+ 
++#elif defined(TCP_RXT_CONNDROPTIME)
++	/* Apple systems have no TCP_USER_TIMEOUT. Without this the kernel keeps retransmitting to a
++	 * network that is gone for minutes, and the session hangs before it can reconnect. The
++	 * option counts whole seconds. */
++	optval = freerdp_settings_get_uint32(settings, FreeRDP_TcpAckTimeout);
++	if (optval > 0)
++	{
++		optval = (optval + 999) / 1000;
++		optlen = sizeof(optval);
++
++		if (setsockopt(sockfd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, (void*)&optval, optlen) < 0)
++		{
++			WLog_WARN(TAG, "setsockopt() IPPROTO_TCP, TCP_RXT_CONNDROPTIME");
++		}
++	}
++
+ #endif
+ 	return TRUE;
+ }

@@ -1,0 +1,200 @@
+From 285ee2d3b0fb91f7d46fd22ebfb466dc73bece52 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:09:47 +0800
+Subject: [PATCH 018/100] SDL3: open more RemoteApp programs in a running
+ session (rail-exec)
+
+Soleil sends {"cmd":"rail-exec","program","args","workdir"} on its control
+socket; the engine sends a RAIL Client Execute in the same session instead of
+a second connection taking it over. Only after the first program opened: a
+later exec error is reported as a rail-exec-failed event and leaves the
+session and its windows alone (the first one still ends the session, after the
+same event). RemoteApp window titles end with the /t: device name.
+---
+ client/SDL/SDL3/sdl_rail.cpp       | 34 +++++++++++++++++++++
+ client/SDL/SDL3/sdl_rail.hpp       |  7 +++++
+ client/SDL/SDL3/soleil_control.cpp | 47 +++++++++++++++++++++++++++++-
+ 3 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 1a927e30cc23..13e15b850133 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -17,6 +17,7 @@
+  * limitations under the License.
+  */
+ #include <algorithm>
++#include <string>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+@@ -820,6 +821,20 @@ UINT SdlRail::UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurfac
+ 	return sdl->getRailChannelContext().updateWindowFromSurface(surface);
+ }
+ 
++bool SdlRail::execute(rdpContext* context, const char* program, const char* arguments,
++                      const char* workingDir)
++{
++	auto* self = SdlRail::get(context);
++	if (!self || !self->_rail || !self->_rail->ClientExecute || !self->_enabled ||
++	    !self->_launchConfirmed || !program || !*program)
++		return false;
++	RAIL_EXEC_ORDER exec = {};
++	exec.RemoteApplicationProgram = program;
++	exec.RemoteApplicationArguments = (arguments && *arguments) ? arguments : nullptr;
++	exec.RemoteApplicationWorkingDir = (workingDir && *workingDir) ? workingDir : nullptr;
++	return self->_rail->ClientExecute(self->_rail, &exec) == CHANNEL_RC_OK;
++}
++
+ bool SdlRail::init(RailClientContext* rail)
+ {
+ 	_rail = rail;
+@@ -901,6 +916,7 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	std::unique_lock lock(_windowsLock);
+ 	_refreshSent = false;
+ 	_appStarted = false;
++	_launchConfirmed = false;
+ 	/* Reset session and move state on reconnect. */
+ 	_localMove = {};
+ 	_sessionMargins = {};
+@@ -980,10 +996,19 @@ UINT SdlRail::server_execute_result(RailClientContext* context,
+ 	{
+ 		WLog_ERR(TAG, "RAIL exec error: execResult=0x%04" PRIx16 " rawResult=0x%08" PRIx32,
+ 		         execResult->execResult, execResult->rawResult);
++#if defined(WITH_SOLEIL_CONTROL)
++		const bool later = rail->_launchConfirmed;
++		soleil::emit("\"type\":\"rail-exec-failed\",\"result\":" +
++		             std::to_string(execResult->execResult) + ",\"first\":" + (later ? "false" : "true"));
++		/* A program opened later (rail-exec): its windows and the session stay. */
++		if (later)
++			return CHANNEL_RC_OK;
++#endif
+ 		freerdp_abort_connect_context(rail->_context->context());
+ 	}
+ 	else
+ 	{
++		rail->_launchConfirmed = true;
+ 		WLog_DBG(TAG, "RemoteApp exec OK, enabling RAIL mode");
+ 		rail->enableRemoteAppMode(true);
+ 	}
+@@ -1808,7 +1833,16 @@ BOOL SdlRail::window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 		char* title = rail_string_to_utf8_string(&windowState->titleInfo);
+ 		if (title)
+ 		{
++#if defined(WITH_SOLEIL_CONTROL)
++			/* Soleil: "program — device"; the device name is /t:. */
++			std::string shown(title);
++			const char* device = freerdp_settings_get_string(context->settings, FreeRDP_WindowTitle);
++			if (!shown.empty() && device && *device)
++				shown += std::string(" \u2014 ") + device;
++			appWindow->setTitle(shown);
++#else
+ 			appWindow->setTitle(title);
++#endif
+ 			free(title);
+ 		}
+ 	}
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index f568e6ff8bb0..e778f924de22 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -56,6 +56,11 @@ class SdlRail
+ 	bool init(RailClientContext* rail);
+ 	bool uninit(RailClientContext* rail);
+ 
++	/* Soleil: opens another program in the context's RemoteApp session (Client Execute PDU).
++	 * False when the session is not in RemoteApp mode or the request could not be sent. */
++	[[nodiscard]] static bool execute(rdpContext* context, const char* program, const char* arguments,
++	                                  const char* workingDir);
++
+ 	[[nodiscard]] bool enabled() const
+ 	{
+ 		return _enabled;
+@@ -224,6 +229,8 @@ class SdlRail
+ 	std::atomic<bool> _enabled = false;
+ 	bool _refreshSent = false; /* one full RefreshRect per connection, at first window realize */
+ 	std::atomic<bool> _appStarted = false;
++	/* The first program opened: later exec errors (rail-exec) no longer end the session. */
++	std::atomic<bool> _launchConfirmed = false;
+ 	/* The desktop window may show: RAIL started, a logon prompt, or the hold ran out. */
+ 	std::atomic<bool> _desktopReleased = false;
+ 	std::atomic<uint64_t> _desktopHoldUntil = 0; /* end of the logon desktop hold (ticks) */
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index d8b0b1ae1a78..694f0cad979d 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -31,6 +31,7 @@
+ #include "sdl_utils.hpp"
+ #include "sdl_private_input.hpp"
+ #include "sdl_input.hpp"
++#include "sdl_rail.hpp"
+ 
+ #if __has_include("soleil_stats.hpp")
+ #include "soleil_stats.hpp"
+@@ -43,6 +44,48 @@ namespace
+ 	constexpr size_t MaxScalars = 4096;
+ 	constexpr Uint64 ScalarIntervalMs = 8;
+ 
++	/* UTF-16 code units of valid UTF-8 (jansson only returns valid UTF-8). */
++	size_t utf16Length(const char* text)
++	{
++		size_t units = 0;
++		for (const auto* p = reinterpret_cast<const unsigned char*>(text); *p; ++p)
++		{
++			if ((*p & 0xC0) != 0x80)
++				units += (*p >= 0xF0) ? 2 : 1;
++		}
++		return units;
++	}
++
++	/* A RemoteApp string from Soleil: no control characters, within the PDU limits. */
++	bool validExecString(const char* text, size_t maxUnits, bool required)
++	{
++		if (!text)
++			return !required;
++		if (required && !*text)
++			return false;
++		for (const auto* p = reinterpret_cast<const unsigned char*>(text); *p; ++p)
++		{
++			if (*p < 0x20 || *p == 0x7F)
++				return false;
++		}
++		return utf16Length(text) <= maxUnits;
++	}
++
++	/* rail-exec: {"program": "...", "args": "...", "workdir": "..."}; only in RemoteApp mode. */
++	const char* executeRemoteApp(rdpContext* context, json_t* body)
++	{
++		const char* program = json_string_value(json_object_get(body, "program"));
++		const char* arguments = json_string_value(json_object_get(body, "args"));
++		const char* workingDir = json_string_value(json_object_get(body, "workdir"));
++		/* TS_RAIL_ORDER_EXEC: 520 bytes for the program and folder, 16000 for arguments. */
++		if (!validExecString(program, 259, true) || !validExecString(arguments, 7999, false) ||
++		    !validExecString(workingDir, 259, false))
++			return "invalid-argument";
++		if (!freerdp_settings_get_bool(context->settings, FreeRDP_RemoteApplicationMode))
++			return "unsupported";
++		return SdlRail::execute(context, program, arguments, workingDir) ? nullptr : "operation-failed";
++	}
++
+ 	bool sendKey(rdpInput* input, UINT32 scan, bool down)
+ 	{
+ 		return freerdp_input_send_keyboard_event_ex(input, down, FALSE, scan);
+@@ -269,7 +312,7 @@ namespace soleil
+ 		const std::string_view name(command);
+ 		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
+ 		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
+-		    name != "pixel-align" && name != "keyboard-mode")
++		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -317,6 +360,8 @@ namespace soleil
+ 					error = "operation-failed";
+ 			}
+ 		}
++		else if (name == "rail-exec")
++			error = executeRemoteApp(context, body.get());
+ 		else if (name == "screenshot")
+ 			error = saveScreenshot(surface, json_string_value(json_object_get(body.get(), "path")));
+ 		else if (name == "keyboard-mode")

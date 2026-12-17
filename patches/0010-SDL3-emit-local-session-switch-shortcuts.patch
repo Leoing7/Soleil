@@ -1,0 +1,36 @@
+From ee2903c6db9a5e1ddb9e8b3b6a45c69b82ff690b Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:56:43 +0800
+Subject: [PATCH 010/100] SDL3: emit local session-switch shortcuts
+
+Route Control-Option-Command with arrows or a top-row digit through the existing local hotkey channel and consume the matching release.
+---
+ client/SDL/SDL3/sdl_input.cpp | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 0106acde8659..404a7a9405f8 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -592,8 +592,20 @@ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ 				return false;
+ 			toggleKeyboard = true;
+ 			break;
++		case SDL_SCANCODE_LEFT:
++			name = "session-previous";
++			break;
++		case SDL_SCANCODE_RIGHT:
++			name = "session-next";
++			break;
+ 		default:
+-			return false;
++			if (ev.scancode < SDL_SCANCODE_1 || ev.scancode > SDL_SCANCODE_9)
++				return false;
++			constexpr std::array sessions = { "session-1", "session-2", "session-3", "session-4",
++				                              "session-5", "session-6", "session-7", "session-8",
++				                              "session-9" };
++			name = sessions.at(static_cast<size_t>(ev.scancode - SDL_SCANCODE_1));
++			break;
+ 	}
+ 
+ 	if (_controlKeys.test(ev.scancode) && (ev.type == SDL_EVENT_KEY_UP || ev.repeat))

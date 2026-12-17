@@ -1,0 +1,111 @@
+From f42e041cef4e433e19d55d50feef1f489e1138da Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:10:57 +0800
+Subject: [PATCH 055/100] SDL3: translate ordinary Cocoa RemoteApp clicks at
+ the current geometry
+
+---
+ client/SDL/SDL3/sdl_context.cpp               | 27 ++++++++++++++-----
+ .../SDL/SDL3/sdl_rail_platform_geometry.hpp   |  7 +++++
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  | 24 +++++++++++++++++
+ 3 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 8dc0091030f5..2196926bdcbc 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -37,6 +37,7 @@
+ #include "sdl_channels.hpp"
+ #include "sdl_monitor.hpp"
+ #include "sdl_pointer.hpp"
++#include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_touch.hpp"
+ #include "sdl_prefs.hpp"
+ #if defined(WITH_SOLEIL_MAC_SCHEDULING)
+@@ -2040,13 +2041,27 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ 		}
+ 		else if (_rail.translateToServer(ev.windowID, copy.button.x, copy.button.y))
+ 		{
+-			/* The window may have moved since the last motion: keep the server's position. */
+-			if ((ev.windowID == _lastMotion.window) &&
+-			    (fabsf(ev.x - _lastMotion.local.x) < FLT_EPSILON) &&
+-			    (fabsf(ev.y - _lastMotion.local.y) < FLT_EPSILON))
++			const bool cocoa = sdl::utils::isCocoaDriver();
++			const bool sameLocalPoint = ev.windowID == _lastMotion.window &&
++			                            fabsf(ev.x - _lastMotion.local.x) < FLT_EPSILON &&
++			                            fabsf(ev.y - _lastMotion.local.y) < FLT_EPSILON;
++			const SDL_FPoint fresh{ copy.button.x, copy.button.y };
++			const auto final =
++			    railOrdinaryButtonPosition(cocoa, sameLocalPoint, fresh, _lastMotion.server);
++			copy.button.x = final.x;
++			copy.button.y = final.y;
++			if (cocoa)
+ 			{
+-				copy.button.x = _lastMotion.server.x;
+-				copy.button.y = _lastMotion.server.y;
++				const bool staleMotion = sameLocalPoint && (fresh.x != _lastMotion.server.x ||
++				                                            fresh.y != _lastMotion.server.y);
++				WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
++				         "RAIL button sdl=%" PRIu32 " button=%u %s local=%.2f,%.2f"
++				         " fresh=%.2f,%.2f final=%.2f,%.2f staleMotion=%d",
++				         ev.windowID, static_cast<unsigned>(ev.button),
++				         ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "down" : "up",
++				         static_cast<double>(ev.x), static_cast<double>(ev.y),
++				         static_cast<double>(fresh.x), static_cast<double>(fresh.y),
++				         static_cast<double>(final.x), static_cast<double>(final.y), staleMotion);
+ 			}
+ 			/* Record the forwarded left press: it is the anchor of any server modal move/size
+ 			 * loop this press starts (the loop moves the window by release - anchor). */
+diff --git a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+index 42431cd5d373..a9ebe42c56b9 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+@@ -58,6 +58,13 @@
+ 	       !SDL_RectsEqual(&received, &current);
+ }
+ 
++/* An unchanged Cocoa window-local point can move to a different remote desktop point. */
++[[nodiscard]] inline SDL_FPoint railOrdinaryButtonPosition(bool cocoa, bool sameLocalPoint,
++                                                           SDL_FPoint fresh, SDL_FPoint previous)
++{
++	return !cocoa && sameLocalPoint ? previous : fresh;
++}
++
+ /* Active drag edges for RAIL_WMSZ_*. */
+ struct RailEdges
+ {
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index 8999033fbc98..e2fc2ca500ae 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -216,6 +216,30 @@ static void testLegacyPrimary()
+ int main()
+ {
+ 	testLegacyPrimary();
++	constexpr SDL_FPoint local{ 182, 189 };
++	const SDL_FPoint previous{ 320 + local.x, 116 + local.y };
++	const SDL_FPoint fresh{ -23 + local.x, 156 + local.y };
++	const auto movedClick = railOrdinaryButtonPosition(true, true, fresh, previous);
++	expect("the same local Cocoa point uses the moved window's desktop origin",
++	       movedClick.x == 159 && movedClick.y == 345);
++	const auto stableClick = railOrdinaryButtonPosition(true, true, previous, previous);
++	expect("a Cocoa click at unchanged geometry still hits the original point",
++	       stableClick.x == 502 && stableClick.y == 305);
++	const auto otherDriver = railOrdinaryButtonPosition(false, true, fresh, previous);
++	expect("the existing same-point policy remains in use on other drivers",
++	       otherDriver.x == 502 && otherDriver.y == 305);
++	const auto differentPoint = railOrdinaryButtonPosition(false, false, fresh, previous);
++	expect("a different local point uses the new translation on other drivers",
++	       differentPoint.x == 159 && differentPoint.y == 345);
++	const SDL_Rect clickDesktop{ 0, 0, 2560, 1600 };
++	const auto tracked =
++	    railTrackedDragRelease({ 502, 305 }, { -470, 40, 0, 0 }, RAIL_WMSZ_MOVE, clickDesktop);
++	expect("an active Cocoa drag still follows its original press anchor", tracked, { 32, 345 });
++	const auto safeTracked = railSafeDragRelease(tracked, clickDesktop);
++	expect("a paired drag release still uses the safe inset at a desktop edge", safeTracked,
++	       { 96, 345 });
++	expect("a constrained modal release still schedules the final window geometry",
++	       railTrackedDragNeedsWindowMove(RAIL_WMSZ_MOVE, tracked, safeTracked));
+ 	const SDL_Rect virtualDisplay{ 0, 0, 1920, 1080 };
+ 	expect("a 1920×1080 negotiated desktop covers the virtual display in points",
+ 	       railTrackedDragUsesPointGeometry(virtualDisplay, { 1920, 1080 }));

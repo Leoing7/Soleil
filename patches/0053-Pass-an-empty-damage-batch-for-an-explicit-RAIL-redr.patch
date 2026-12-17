@@ -1,0 +1,23 @@
+From b82dcdb7f3c51bf7b615311831e9637e5d299bbb Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:11:00 +0800
+Subject: [PATCH 053/100] Pass an empty damage batch for an explicit RAIL
+ redraw
+
+---
+ client/SDL/SDL3/sdl_rail.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index de35c3c819ec..3c111a35c987 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -1989,7 +1989,7 @@ void SdlRail::redrawDuringSizeMove(void* userdata)
+ 	auto* rail = static_cast<SdlRail*>(userdata);
+ 	WINPR_ASSERT(rail);
+ 	rail->_sizeMoveRedraws++;
+-	if (!rail->_context->drawToWindows())
++	if (!rail->_context->drawToWindows({}))
+ 		WLog_WARN(TAG, "redraw during the native size/move loop failed");
+ }
+ 

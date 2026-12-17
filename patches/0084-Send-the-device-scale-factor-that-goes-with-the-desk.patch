@@ -1,0 +1,112 @@
+From 18edd0b7a358100ac4c994ce47960776e708b64e Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:51:25 +0800
+Subject: [PATCH 084/100] Send the device scale factor that goes with the
+ desktop scale
+
+Monitors were always announced with a device scale factor of 100, also
+at 200% desktop scale, and the core data kept the default 100. Windows
+uses the device scale for some modern UI. [MS-RDPBCGR] allows 100, 140
+and 180; like Windows clients, send the step at or below the desktop
+scale (200% -> 180) in the monitor list, the core data and display
+layouts. A desktop scale given with /scale-desktop takes its device
+scale along; /scale and /scale-device still set it explicitly.
+---
+ client/SDL/SDL3/sdl_context.cpp | 12 ++++++++++++
+ client/SDL/SDL3/sdl_disp.cpp    |  3 +++
+ client/SDL/SDL3/sdl_utils.cpp   |  4 ++++
+ client/SDL/SDL3/sdl_utils.hpp   | 12 ++++++++++++
+ client/SDL/SDL3/sdl_window.cpp  |  3 ++-
+ 5 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index ab02e3a641a1..054a5a4cffea 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -418,6 +418,18 @@ BOOL SdlContext::preConnect(freerdp* instance)
+ 			}
+ 		}
+ 
++		/* The device scale goes with the desktop scale, detected or given, unless it is given
++		 * itself (/scale, /scale-device) */
++		if ((freerdp_settings_get_uint64(settings, FreeRDP_MonitorOverrideFlags) &
++		     FREERDP_MONITOR_OVERRIDE_DEVICE_SCALE) == 0)
++		{
++			const auto desktopScale =
++			    freerdp_settings_get_uint32(settings, FreeRDP_DesktopScaleFactor);
++			if (!freerdp_settings_set_uint32(settings, FreeRDP_DeviceScaleFactor,
++			                                 sdl::utils::deviceScaleFactor(desktopScale)))
++				return FALSE;
++		}
++
+ 		if ((maxWidth != 0) && (maxHeight != 0) &&
+ 		    !freerdp_settings_get_bool(settings, FreeRDP_SmartSizing))
+ 		{
+diff --git a/client/SDL/SDL3/sdl_disp.cpp b/client/SDL/SDL3/sdl_disp.cpp
+index 2bc00dd6feaf..af54545876a3 100644
+--- a/client/SDL/SDL3/sdl_disp.cpp
++++ b/client/SDL/SDL3/sdl_disp.cpp
+@@ -263,8 +263,11 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
+ 		if ((mask & FREERDP_MONITOR_OVERRIDE_ORIENTATION) != 0)
+ 			layout.Orientation = freerdp_settings_get_uint16(settings, FreeRDP_DesktopOrientation);
+ 		if ((mask & FREERDP_MONITOR_OVERRIDE_DESKTOP_SCALE) != 0)
++		{
+ 			layout.DesktopScaleFactor =
+ 			    freerdp_settings_get_uint32(settings, FreeRDP_DesktopScaleFactor);
++			layout.DeviceScaleFactor = sdl::utils::deviceScaleFactor(layout.DesktopScaleFactor);
++		}
+ 		if ((mask & FREERDP_MONITOR_OVERRIDE_DEVICE_SCALE) != 0)
+ 			layout.DeviceScaleFactor =
+ 			    freerdp_settings_get_uint32(settings, FreeRDP_DeviceScaleFactor);
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 1e417ac3cae4..d263154da524 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -183,6 +183,10 @@ bool sdl_push_quit()
+ 
+ namespace sdl::utils
+ {
++	static_assert((deviceScaleFactor(0) == 100) && (deviceScaleFactor(125) == 100) &&
++	              (deviceScaleFactor(140) == 140) && (deviceScaleFactor(175) == 140) &&
++	              (deviceScaleFactor(200) == 180) && (deviceScaleFactor(500) == 180));
++
+ 	UINT32 orientaion_to_rdp(SDL_DisplayOrientation orientation)
+ 	{
+ 		switch (orientation)
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index b3eb37bace6c..3348489e4d71 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -151,6 +151,18 @@ namespace sdl::utils
+ 
+ 	[[nodiscard]] UINT32 orientaion_to_rdp(SDL_DisplayOrientation orientation);
+ 
++	/* The device scale factor that goes with a desktop scale factor. [MS-RDPBCGR] 2.2.1.3.2
++	 * allows only 100, 140 and 180 and servers ignore anything else; Windows clients send
++	 * the step at or below the desktop scale (200% desktop scale, 180% device scale). */
++	[[nodiscard]] constexpr UINT32 deviceScaleFactor(UINT32 desktopScaleFactor)
++	{
++		if (desktopScaleFactor >= 180)
++			return 180;
++		if (desktopScaleFactor >= 140)
++			return 140;
++		return 100;
++	}
++
+ 	[[nodiscard]] std::string generate_uuid_v4();
+ 
+ 	enum HighDpiScaleMode
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index acde1446d419..32108e88a5e6 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -604,7 +604,8 @@ static rdpMonitor makeMonitor(SDL_DisplayID id, const SDL_Rect& r, float factor,
+ 	monitor.height = r.h;
+ 	monitor.is_primary = forceAsPrimary || (id == primary);
+ 	monitor.attributes.desktopScaleFactor = static_cast<UINT32>(dpi);
+-	monitor.attributes.deviceScaleFactor = 100;
++	monitor.attributes.deviceScaleFactor =
++	    sdl::utils::deviceScaleFactor(monitor.attributes.desktopScaleFactor);
+ 	monitor.attributes.orientation = rdp_orientation;
+ 	/* The physical size is in millimetres and ignored outside 10 to 10000 ([MS-RDPBCGR]
+ 	 * 2.2.1.3.9.1, [MS-RDPEDISP] 2.2.2.2.1). SDL3 does not know a display's physical size, so

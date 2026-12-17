@@ -1,0 +1,554 @@
+From 14bea36ab03f5f038e2ebd26b7106b68912c6046 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:11:00 +0800
+Subject: [PATCH 086/100] Give the session its own Chinese menu bar
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+SDL's default menus are English and list none of the session's actions.
+The engine now builds its own: the application menu (settings, hide,
+quit), 会话 with Ctrl+Alt+Delete, the keyboard mode, the performance
+overlay, the performance mark and the previous and next session, and
+窗口 with close, minimise, zoom, full screen and the app's device list,
+plus AppKit's own window list and the help search.
+
+The keys SDL's menus took keep their meaning. The ⌃⌥⌘ hotkeys appear
+beside their items, but SDL reads every key before AppKit matches the
+menus' keys, so the session has already handled a pressed hotkey: the
+menu runs an item only for a click or Return in the open menu.
+
+Settings and the device list are new hotkeys for the app; the engine
+yields activation to its parent before reporting them.
+---
+ client/SDL/SDL3/CMakeLists.txt                |   9 +
+ client/SDL/SDL3/sdl_freerdp.cpp               |  29 ++
+ client/SDL/SDL3/soleil_menu_mac.hpp           |  26 ++
+ client/SDL/SDL3/soleil_menu_mac.mm            | 268 ++++++++++++++++++
+ client/SDL/SDL3/test/TestSoleilSessionMenu.mm | 135 +++++++++
+ 5 files changed, 467 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_menu_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_menu_mac.mm
+ create mode 100644 client/SDL/SDL3/test/TestSoleilSessionMenu.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 000d157515e7..120b056c8326 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -198,6 +198,9 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_sources(${MODULE_NAME} PRIVATE soleil_wake_mac.mm soleil_wake_mac.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_WAKE)
+   set_source_files_properties(soleil_wake_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++  target_sources(${MODULE_NAME} PRIVATE soleil_menu_mac.mm soleil_menu_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_MENU)
++  set_source_files_properties(soleil_menu_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_IME)
+   set_source_files_properties(soleil_ime_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_link_libraries(${MODULE_NAME} PRIVATE "-framework Carbon")
+@@ -242,6 +245,12 @@ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ add_subdirectory(man)
+ 
+ if(BUILD_TESTING)
++  if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
++    add_executable(TestSoleilSessionMenu test/TestSoleilSessionMenu.mm soleil_menu_mac.mm)
++    set_source_files_properties(test/TestSoleilSessionMenu.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++    target_link_libraries(TestSoleilSessionMenu PRIVATE "-framework AppKit")
++    add_test(NAME TestSoleilSessionMenu COMMAND TestSoleilSessionMenu)
++  endif()
+   add_executable(TestSoleilRailPresent test/TestSoleilRailPresent.cpp)
+   add_test(NAME TestSoleilRailPresent COMMAND TestSoleilRailPresent)
+   add_executable(TestSoleilRailExecTrace test/TestSoleilRailExecTrace.cpp)
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index d8a8ab88a22d..82481a463983 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -80,6 +80,9 @@
+ #include "soleil_shortcuts_mac.hpp"
+ #endif
+ #include "soleil_drive.hpp"
++#if defined(WITH_SOLEIL_MAC_MENU)
++#include "soleil_menu_mac.hpp"
++#endif
+ #include "sdl_monitor.hpp"
+ #include "sdl_pointer.hpp"
+ #include "sdl_prefs.hpp"
+@@ -754,6 +757,32 @@ int main(int argc, char* argv[])
+ 	SDL_SetModState(SDL_GetModState() | SDL_KMOD_NUM);
+ #endif
+ 
++#if defined(WITH_SOLEIL_MAC_MENU)
++	{
++		soleil::SessionMenuActions menu;
++#if defined(WITH_SOLEIL_CONTROL)
++		menu.app = soleil::eventsEnabled();
++#endif
++		menu.connected = [sdl]() { return sdl->isConnected(); };
++		menu.keyboardMode = [sdl]()
++		{
++			if (!sdlInput::keyboardModeManaged())
++				return -1;
++			return sdl->getInputChannelContext().textMode() ? 1 : 0;
++		};
++		menu.setKeyboardMode = [](bool text)
++		{
++			SDL_Event event{};
++			event.type = SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE;
++			event.user.code = text ? 1 : 0;
++			std::ignore = SDL_PushEvent(&event);
++		};
++		menu.hotkey = [](const char* name)
++		{ soleil::emit(std::string("\"type\":\"hotkey\",\"name\":\"") + name + "\""); };
++		soleil::installSessionMenu(std::move(menu));
++	}
++#endif
++
+ 	/* Redirect SDL log messages to wLog */
+ 	SDL_SetLogOutputFunction(winpr_LogOutputFunction, sdl);
+ 	auto level = WLog_GetLogLevel(sdl->getWLog());
+diff --git a/client/SDL/SDL3/soleil_menu_mac.hpp b/client/SDL/SDL3/soleil_menu_mac.hpp
+new file mode 100644
+index 000000000000..bf1016bae67e
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_menu_mac.hpp
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <functional>
++
++namespace soleil
++{
++	/* What the session menu bar can do. Every callback runs on the main thread. */
++	struct SessionMenuActions
++	{
++		/* The Soleil app reads the event protocol: hotkeys and its windows are available */
++		bool app = false;
++		std::function<bool()> connected;
++		/* -1 without keyboard modes, 0 key codes (scancode), 1 text (Unicode) */
++		std::function<int()> keyboardMode;
++		std::function<void(bool text)> setKeyboardMode;
++		/* Report a hotkey to the app, as the key combination itself does */
++		std::function<void(const char* name)> hotkey;
++	};
++
++	/* Replace SDL's English menu bar with the session's own, in Chinese. The keys SDL's menus
++	 * took (⌘Q ⌘H ⌥⌘H ⌘W ⌥⌘W ⌘M ⌃⌘F ⌘,) keep their meaning. The 会话 menu shows the engine's
++	 * ⌃⌥⌘ hotkeys; pressed, they are handled as before by the session's key handling, and only
++	 * a click runs them from the menu. Call on the main thread after SDL_Init. */
++	void installSessionMenu(SessionMenuActions actions);
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_menu_mac.mm b/client/SDL/SDL3/soleil_menu_mac.mm
+new file mode 100644
+index 000000000000..10135f66872a
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_menu_mac.mm
+@@ -0,0 +1,268 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_menu_mac.hpp"
++
++#import <AppKit/AppKit.h>
++
++#include <memory>
++#include <utility>
++
++#include <unistd.h>
++
++namespace
++{
++	enum : NSInteger
++	{
++		TagCtrlAltDel = 1,
++		TagScancode,
++		TagText,
++		TagToggleKeyboard,
++		TagHud,
++		TagMark,
++		TagPrevious,
++		TagNext,
++		TagSettings,
++		TagDevices
++	};
++
++	std::unique_ptr<soleil::SessionMenuActions> s_actions;
++
++	constexpr NSEventModifierFlags hotkeyModifiers =
++	    NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
++
++	/* SDL turns every key into a session key event before AppKit matches the menus' keys, so the
++	 * engine has already run a ⌃⌥⌘ hotkey when its item fires as a key equivalent. Only a
++	 * click (or Return in the open menu) runs it from here. */
++	bool firedByHotkey(NSMenuItem* item)
++	{
++		NSEvent* event = NSApp.currentEvent;
++		constexpr NSEventModifierFlags mask = hotkeyModifiers | NSEventModifierFlagShift;
++		return (item.keyEquivalentModifierMask == hotkeyModifiers) && event &&
++		       (event.type == NSEventTypeKeyDown) &&
++		       ((event.modifierFlags & mask) == hotkeyModifiers);
++	}
++} // namespace
++
++@interface SoleilSessionMenu : NSObject <NSMenuItemValidation>
++- (void)perform:(NSMenuItem*)item;
++@end
++
++@implementation SoleilSessionMenu
++
++- (BOOL)validateMenuItem:(NSMenuItem*)item
++{
++	if (!s_actions)
++		return NO;
++	const auto& actions = *s_actions;
++	const bool connected = actions.connected && actions.connected();
++	switch (item.tag)
++	{
++		case TagScancode:
++		case TagText:
++		case TagToggleKeyboard:
++		{
++			const int mode = actions.keyboardMode ? actions.keyboardMode() : -1;
++			if (item.tag != TagToggleKeyboard)
++			{
++				const int wanted = (item.tag == TagText) ? 1 : 0;
++				item.state = (mode == wanted) ? NSControlStateValueOn : NSControlStateValueOff;
++			}
++			return connected && (mode >= 0);
++		}
++		case TagSettings:
++		case TagDevices:
++			return YES;
++		default:
++			return connected;
++	}
++}
++
++- (void)perform:(NSMenuItem*)item
++{
++	if (!s_actions || firedByHotkey(item))
++		return;
++	const auto& actions = *s_actions;
++	const auto hotkey = [&actions](const char* name)
++	{
++		if (actions.hotkey)
++			actions.hotkey(name);
++	};
++	switch (item.tag)
++	{
++		case TagCtrlAltDel:
++			hotkey("cad");
++			break;
++		case TagScancode:
++		case TagText:
++			if (actions.setKeyboardMode)
++				actions.setKeyboardMode(item.tag == TagText);
++			break;
++		case TagToggleKeyboard:
++			if (actions.setKeyboardMode && actions.keyboardMode)
++				actions.setKeyboardMode(actions.keyboardMode() != 1);
++			break;
++		case TagHud:
++			hotkey("hud");
++			break;
++		case TagMark:
++			hotkey("mark");
++			break;
++		case TagPrevious:
++			hotkey("session-previous");
++			break;
++		case TagNext:
++			hotkey("session-next");
++			break;
++		case TagSettings:
++		case TagDevices:
++		{
++			/* The app brings a window forward: let it take the front (macOS 14 and later only
++			 * activate an app that the active one yields to). The app started this engine. */
++			NSRunningApplication* app =
++			    [NSRunningApplication runningApplicationWithProcessIdentifier:getppid()];
++			if (app)
++				[NSApp yieldActivationToApplication:app];
++			hotkey(item.tag == TagSettings ? "settings" : "devices");
++			break;
++		}
++		default:
++			break;
++	}
++}
++
++@end
++
++namespace
++{
++	SoleilSessionMenu* s_target = nil;
++
++	NSString* keyString(unichar key)
++	{
++		return [NSString stringWithCharacters:&key length:1];
++	}
++
++	NSMenuItem* add(NSMenu* menu, NSString* title, SEL action, NSString* key = @"",
++	                NSEventModifierFlags modifiers = NSEventModifierFlagCommand)
++	{
++		NSMenuItem* item = [menu addItemWithTitle:title action:action keyEquivalent:key];
++		item.keyEquivalentModifierMask = modifiers;
++		return item;
++	}
++
++	/* An item that runs one of the session's own actions */
++	NSMenuItem* addSession(NSMenu* menu, NSString* title, NSInteger tag, NSString* key = @"",
++	                       NSEventModifierFlags modifiers = 0)
++	{
++		NSMenuItem* item = add(menu, title, @selector(perform:), key, modifiers);
++		item.target = s_target;
++		item.tag = tag;
++		return item;
++	}
++
++	NSMenu* addMenu(NSMenu* bar, NSString* title)
++	{
++		NSMenu* menu = [[NSMenu alloc] initWithTitle:title];
++		[bar addItemWithTitle:title action:nil keyEquivalent:@""].submenu = menu;
++		return menu;
++	}
++} // namespace
++
++namespace soleil
++{
++	void installSessionMenu(SessionMenuActions actions)
++	{
++		@autoreleasepool
++		{
++			if (!NSApp)
++				return;
++			s_actions = std::make_unique<SessionMenuActions>(std::move(actions));
++			if (!s_target)
++				s_target = [SoleilSessionMenu new];
++			const bool app = s_actions->app;
++			const bool keyboard = s_actions->keyboardMode && (s_actions->keyboardMode() >= 0);
++
++			NSString* name = NSRunningApplication.currentApplication.localizedName;
++			if (name.length == 0)
++				name = NSProcessInfo.processInfo.processName;
++
++			NSMenu* bar = [[NSMenu alloc] initWithTitle:@""];
++
++			/* The application menu shows the bundle name whatever its title is */
++			NSMenu* appMenu = addMenu(bar, name);
++			add(appMenu, [NSString stringWithFormat:@"关于 %@", name],
++			    @selector(orderFrontStandardAboutPanel:));
++			[appMenu addItem:NSMenuItem.separatorItem];
++			/* Without the app the item stays disabled and still keeps ⌘, from the session,
++			 * as SDL's did */
++			NSMenuItem* settings = add(appMenu, @"设置…", nil, @",");
++			if (app)
++			{
++				settings.action = @selector(perform:);
++				settings.target = s_target;
++				settings.tag = TagSettings;
++			}
++			[appMenu addItem:NSMenuItem.separatorItem];
++			NSMenu* services = [[NSMenu alloc] initWithTitle:@"服务"];
++			[appMenu addItemWithTitle:@"服务" action:nil keyEquivalent:@""].submenu = services;
++			NSApp.servicesMenu = services;
++			[appMenu addItem:NSMenuItem.separatorItem];
++			add(appMenu, [NSString stringWithFormat:@"隐藏 %@", name], @selector(hide:), @"h");
++			add(appMenu, @"隐藏其他", @selector(hideOtherApplications:), @"h",
++			    NSEventModifierFlagOption | NSEventModifierFlagCommand);
++			add(appMenu, @"全部显示", @selector(unhideAllApplications:));
++			[appMenu addItem:NSMenuItem.separatorItem];
++			/* Ends the session, like closing its window */
++			add(appMenu, [NSString stringWithFormat:@"退出 %@", name], @selector(terminate:),
++			    @"q");
++
++			NSMenu* session = addMenu(bar, @"会话");
++			if (app)
++				addSession(session, @"发送 Ctrl+Alt+Delete", TagCtrlAltDel,
++				           keyString(NSBackspaceCharacter), hotkeyModifiers);
++			if (keyboard)
++			{
++				NSMenu* modes = [[NSMenu alloc] initWithTitle:@"键盘模式"];
++				addSession(modes, @"按键（扫描码）", TagScancode);
++				addSession(modes, @"文本（Unicode）", TagText);
++				[modes addItem:NSMenuItem.separatorItem];
++				addSession(modes, @"切换键盘模式", TagToggleKeyboard, @"k", hotkeyModifiers);
++				[session addItemWithTitle:@"键盘模式" action:nil keyEquivalent:@""].submenu = modes;
++			}
++			if (app)
++			{
++				[session addItem:NSMenuItem.separatorItem];
++				addSession(session, @"性能浮窗", TagHud, @"p", hotkeyModifiers);
++				addSession(session, @"在性能记录中标记此刻", TagMark, @"m", hotkeyModifiers);
++				[session addItem:NSMenuItem.separatorItem];
++				addSession(session, @"上一个会话", TagPrevious, keyString(NSLeftArrowFunctionKey),
++				           hotkeyModifiers);
++				addSession(session, @"下一个会话", TagNext, keyString(NSRightArrowFunctionKey),
++				           hotkeyModifiers);
++			}
++			if (session.numberOfItems > 0)
++				[session addItem:NSMenuItem.separatorItem];
++			add(session, @"断开连接", @selector(terminate:));
++
++			NSMenu* window = addMenu(bar, @"窗口");
++			add(window, @"关闭", @selector(performClose:), @"w");
++			add(window, @"全部关闭", @selector(closeAll:), @"w",
++			    NSEventModifierFlagOption | NSEventModifierFlagCommand);
++			add(window, @"最小化", @selector(performMiniaturize:), @"m");
++			add(window, @"缩放", @selector(performZoom:));
++			[window addItem:NSMenuItem.separatorItem];
++			add(window, @"切换全屏", @selector(toggleFullScreen:), @"f",
++			    NSEventModifierFlagControl | NSEventModifierFlagCommand);
++			if (app)
++			{
++				[window addItem:NSMenuItem.separatorItem];
++				addSession(window, @"Soleil 设备列表", TagDevices);
++			}
++			/* AppKit lists the session's windows below (each RemoteApp window too) */
++			NSApp.windowsMenu = window;
++
++			/* The menu search field */
++			NSApp.helpMenu = addMenu(bar, @"帮助");
++
++			NSApp.mainMenu = bar;
++		}
++	}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/test/TestSoleilSessionMenu.mm b/client/SDL/SDL3/test/TestSoleilSessionMenu.mm
+new file mode 100644
+index 000000000000..993226f00ca4
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilSessionMenu.mm
+@@ -0,0 +1,135 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/* The session menu bar: hotkeys it lists stay with the session window, its own keys and items
++ * reach the session, and items follow the connection and keyboard mode. */
++#include "../soleil_menu_mac.hpp"
++
++#import <AppKit/AppKit.h>
++
++#include <string>
++#include <vector>
++
++namespace
++{
++	bool connected = false;
++	int mode = 0;
++	std::vector<std::string> calls;
++
++	NSEvent* key(NSString* characters, unsigned short code, NSEventModifierFlags modifiers)
++	{
++		return [NSEvent keyEventWithType:NSEventTypeKeyDown
++		                        location:NSZeroPoint
++		                   modifierFlags:modifiers
++		                       timestamp:0
++		                    windowNumber:0
++		                         context:nil
++		                      characters:characters
++		     charactersIgnoringModifiers:characters
++		                       isARepeat:NO
++		                         keyCode:code];
++	}
++
++	NSMenuItem* find(NSMenu* menu, NSString* title)
++	{
++		for (NSMenuItem* item in menu.itemArray)
++		{
++			if ([item.title isEqualToString:title])
++				return item;
++			if (item.submenu)
++			{
++				if (NSMenuItem* found = find(item.submenu, title))
++					return found;
++			}
++		}
++		return nil;
++	}
++
++	bool enabled(NSMenuItem* item)
++	{
++		[item.menu update];
++		return item.isEnabled;
++	}
++
++	void click(NSMenuItem* item)
++	{
++		[NSApp sendAction:item.action to:item.target from:item];
++	}
++
++	/* The way SDL hands a key to AppKit after reading it: dequeued, then sent */
++	bool press(NSEvent* event)
++	{
++		[NSApp postEvent:event atStart:YES];
++		NSEvent* next = [NSApp nextEventMatchingMask:NSEventMaskAny
++		                                   untilDate:[NSDate distantPast]
++		                                      inMode:NSDefaultRunLoopMode
++		                                     dequeue:YES];
++		if (!next)
++			return false;
++		[NSApp sendEvent:next];
++		return true;
++	}
++} // namespace
++
++int main()
++{
++	@autoreleasepool
++	{
++		[NSApplication sharedApplication];
++		soleil::SessionMenuActions actions;
++		actions.app = true;
++		actions.connected = [] { return connected; };
++		actions.keyboardMode = [] { return mode; };
++		actions.setKeyboardMode = [](bool text) { calls.push_back(text ? "text" : "scancode"); };
++		actions.hotkey = [](const char* name) { calls.emplace_back(name); };
++		soleil::installSessionMenu(std::move(actions));
++
++		NSMenu* bar = NSApp.mainMenu;
++		if (!bar || !find(bar, @"会话") || !find(bar, @"窗口") || !find(bar, @"帮助"))
++			return 1;
++		NSMenuItem* cad = find(bar, @"发送 Ctrl+Alt+Delete");
++		NSMenuItem* text = find(bar, @"文本（Unicode）");
++		NSMenuItem* scancode = find(bar, @"按键（扫描码）");
++		NSMenuItem* hud = find(bar, @"性能浮窗");
++		NSMenuItem* devices = find(bar, @"Soleil 设备列表");
++		if (!cad || !text || !scancode || !hud || !devices || !find(bar, @"断开连接"))
++			return 2;
++
++		/* Pressed, the listed hotkeys stay with the session's key handling, which has already
++		 * seen them: the menu must not run them a second time */
++		const NSEventModifierFlags hotkey =
++		    NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
++		const unichar del = NSDeleteCharacter;
++		connected = true;
++		if (!press(key(@"k", 40, hotkey)) || !press(key(@"p", 35, hotkey)) ||
++		    !press(key([NSString stringWithCharacters:&del length:1], 51, hotkey)) ||
++		    !calls.empty())
++			return 3;
++
++		/* ⌘, opens the app's settings, as SDL's menu kept that key too */
++		if (!press(key(@",", 43, NSEventModifierFlagCommand)) ||
++		    (calls != std::vector<std::string>{ "settings" }))
++			return 4;
++		calls.clear();
++
++		/* Items follow the connection */
++		connected = false;
++		if (enabled(cad) || enabled(text) || !enabled(devices))
++			return 5;
++		connected = true;
++		if (!enabled(cad) || !enabled(hud))
++			return 6;
++
++		/* and the keyboard mode */
++		mode = 1;
++		if (!enabled(text) || (text.state != NSControlStateValueOn) ||
++		    (scancode.state != NSControlStateValueOff))
++			return 7;
++
++		click(cad);
++		click(scancode);
++		click(hud);
++		click(devices);
++		if (calls != std::vector<std::string>{ "cad", "scancode", "hud", "devices" })
++			return 8;
++	}
++	return 0;
++}

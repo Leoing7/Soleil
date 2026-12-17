@@ -1,0 +1,214 @@
+From c0d8c37d45ae3e194d4014d16c845de21de55e07 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:13:18 +0800
+Subject: [PATCH 065/100] Skip Cocoa RemoteApp rendering while windows are
+ hidden
+
+---
+ client/SDL/SDL3/CMakeLists.txt                |  4 ++
+ client/SDL/SDL3/sdl_context.cpp               |  6 +++
+ client/SDL/SDL3/sdl_rail_visibility.hpp       | 39 +++++++++++++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp           | 23 +++++++++++
+ client/SDL/SDL3/sdl_rail_window.hpp           |  2 +
+ .../SDL3/test/TestSoleilRailVisibility.cpp    | 39 +++++++++++++++++++
+ 6 files changed, 113 insertions(+)
+ create mode 100644 client/SDL/SDL3/sdl_rail_visibility.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilRailVisibility.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index bcf989e0e868..b844b8da5ebc 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -65,6 +65,7 @@ set(SRCS
+     sdl_rail_platform.cpp
+     sdl_rail_platform_geometry.hpp
+     sdl_rail_performance.hpp
++    sdl_rail_visibility.hpp
+     sdl_rail_window.hpp
+     sdl_rail_window.cpp
+     sdl_rail_window_style.hpp
+@@ -235,6 +236,9 @@ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ add_subdirectory(man)
+ 
+ if(BUILD_TESTING)
++  add_executable(TestSoleilRailVisibility test/TestSoleilRailVisibility.cpp)
++  target_link_libraries(TestSoleilRailVisibility PRIVATE SDL3::Headers)
++  add_test(NAME TestSoleilRailVisibility COMMAND TestSoleilRailVisibility)
+   add_executable(TestSoleilRailAlpha test/TestSoleilRailAlpha.cpp)
+   add_test(NAME TestSoleilRailAlpha COMMAND TestSoleilRailAlpha)
+   add_executable(TestSoleilTextKeys test/TestSoleilTextKeys.cpp)
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 8bea32eb3524..802330c8af18 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1855,6 +1855,12 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 					if (!_rail.dragActive(ev.windowID))
+ 						_rail.invalidateWindow(ev.windowID);
+ 					return true;
++				case SDL_EVENT_WINDOW_OCCLUDED:
++				case SDL_EVENT_WINDOW_HIDDEN:
++				case SDL_EVENT_WINDOW_SHOWN:
++					if (sdl::utils::isCocoaDriver())
++						(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++					return true;
+ 				case SDL_EVENT_WINDOW_MAXIMIZED:
+ 					/* Maximize must complete move first. */
+ 					_rail.completeLocalMoveIfPending();
+diff --git a/client/SDL/SDL3/sdl_rail_visibility.hpp b/client/SDL/SDL3/sdl_rail_visibility.hpp
+new file mode 100644
+index 000000000000..879173df669c
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_visibility.hpp
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <utility>
++
++#include <SDL3/SDL_video.h>
++
++namespace soleil
++{
++	class RailPaintVisibility
++	{
++	public:
++		enum class Action
++		{
++			Skip,
++			Paint,
++			Redraw
++		};
++
++		void suspend() { _suspended = true; }
++
++		[[nodiscard]] Action evaluate(SDL_WindowFlags flags, bool initialFrame)
++		{
++			const bool hidden = (flags & SDL_WINDOW_HIDDEN) != 0;
++			const bool minimized = (flags & SDL_WINDOW_MINIMIZED) != 0;
++			const bool occluded = (flags & SDL_WINDOW_OCCLUDED) != 0;
++			/* A newly realized RAIL window starts hidden until it has a frame to show. */
++			if (minimized || ((hidden || occluded) && !(hidden && initialFrame)))
++			{
++				suspend();
++				return Action::Skip;
++			}
++			return std::exchange(_suspended, false) ? Action::Redraw : Action::Paint;
++		}
++
++	private:
++		bool _suspended = false;
++	};
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index dbe28dfdd9ec..83c871b84ddb 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -569,6 +569,7 @@ void SdlRailWindow::releaseWindow()
+ 	_gfxPresented = false;
+ 	_gfxAlpha = {};
+ 	_gfxAlphaBacking = {};
++	_paintVisibility = {};
+ 	_legacyPresented = false;
+ 	_legacyDirty = true;
+ 	_needsFullBlit = true;
+@@ -1248,6 +1249,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect, bo
+ 
+ 	if (!drawable)
+ 	{
++		_paintVisibility.suspend();
+ 		_legacyPresented = false;
+ 		_legacyDirty = true;
+ 		/* Log standalone layered windows suppressed by popup shadow heuristic. */
+@@ -1766,6 +1768,27 @@ bool SdlRailWindow::paint(SDL_PixelFormat fallbackFormat, SDL_Window* parent,
+ 	bool ready = false;
+ 	{
+ 		std::unique_lock lock(_gfxLock);
++		if (railPlatformCaps().kind == RailPlatformKind::Cocoa)
++		{
++			const bool initial = !_gfxPresented && !_legacyPresented && !_mapped;
++			auto flags = SDL_GetWindowFlags(_win->window());
++			if (_minState.rail)
++				flags |= SDL_WINDOW_MINIMIZED;
++			switch (_paintVisibility.evaluate(flags, initial))
++			{
++				case soleil::RailPaintVisibility::Action::Skip:
++					return true;
++				case soleil::RailPaintVisibility::Action::Redraw:
++					_needsFullBlit = true;
++					_legacyDirty = true;
++					if (_hasGfx)
++						_gfxDamage.assign(1, SDL_Rect{ 0, 0, static_cast<int>(_gfxW),
++						                               static_cast<int>(_gfxH) });
++					break;
++				case soleil::RailPaintVisibility::Action::Paint:
++					break;
++			}
++		}
+ 		if (_hasGfx)
+ 			ok = paintGfx(fallbackFormat);
+ 		else if (legacy)
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 9e43f96d2944..f0ab1decb104 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -33,6 +33,7 @@
+ #include "soleil_rail_icon.hpp"
+ #include "sdl_rail_alpha.hpp"
+ #include "sdl_rail_legacy.hpp"
++#include "sdl_rail_visibility.hpp"
+ 
+ class SdlWindow;
+ 
+@@ -438,6 +439,7 @@ class SdlRailWindow
+ 	soleil::RailAlphaState _gfxAlpha;
+ 	SDL_Point _gfxAlphaBacking{};
+ 	bool _gfxAlphaMaximized = false;
++	soleil::RailPaintVisibility _paintVisibility;
+ 	/* Regions changed since last paint. Guarded by _gfxLock. */
+ 	std::vector<SDL_Rect> _gfxDamage;
+ 	/* Pixel dimensions at last presentation. */
+diff --git a/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp b/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp
+new file mode 100644
+index 000000000000..460ffe9b8394
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilRailVisibility.cpp
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../sdl_rail_visibility.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++static void require(bool condition, const char* message)
++{
++	if (!condition)
++	{
++		std::fprintf(stderr, "%s\n", message);
++		std::exit(EXIT_FAILURE);
++	}
++}
++
++int main()
++{
++	using soleil::RailPaintVisibility;
++	using Action = RailPaintVisibility::Action;
++	RailPaintVisibility visibility;
++	require(visibility.evaluate(SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED, true) == Action::Paint,
++	        "a staged first frame bypasses initial Cocoa hiding");
++	require(visibility.evaluate(SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED, true) == Action::Skip,
++	        "minimization overrides first-frame staging");
++	require(visibility.evaluate(0, false) == Action::Redraw, "restore refreshes the full frame");
++	require(visibility.evaluate(0, false) == Action::Paint, "restore refresh happens once");
++	require(visibility.evaluate(SDL_WINDOW_OCCLUDED, false) == Action::Skip,
++	        "an occluded window must leave damage pending");
++	require(visibility.evaluate(SDL_WINDOW_OCCLUDED, false) == Action::Skip,
++	        "additional hidden damage still skips submission");
++	require(visibility.evaluate(0, false) == Action::Redraw,
++	        "exposure after occlusion redraws fully");
++	require(visibility.evaluate(SDL_WINDOW_HIDDEN, false) == Action::Skip,
++	        "a previously painted hidden window cannot submit");
++	require(visibility.evaluate(0, false) == Action::Redraw, "show after hiding redraws fully");
++	visibility.suspend();
++	require(visibility.evaluate(0, false) == Action::Redraw,
++	        "protocol hiding before paint also requests a full redraw");
++}

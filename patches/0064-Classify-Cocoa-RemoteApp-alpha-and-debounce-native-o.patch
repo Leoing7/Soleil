@@ -1,0 +1,678 @@
+From 5d3e0d7e7b061f17e856b30cfcb350c514567be9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:11:30 +0800
+Subject: [PATCH 064/100] Classify Cocoa RemoteApp alpha and debounce native
+ opacity changes
+
+---
+ client/SDL/SDL3/CMakeLists.txt               |   3 +
+ client/SDL/SDL3/sdl_rail_alpha.hpp           | 173 +++++++++++++++++++
+ client/SDL/SDL3/sdl_rail_performance.hpp     |   3 +-
+ client/SDL/SDL3/sdl_rail_platform.cpp        |   6 +
+ client/SDL/SDL3/sdl_rail_platform.hpp        |   3 +
+ client/SDL/SDL3/sdl_rail_platform_mac.mm     |  13 ++
+ client/SDL/SDL3/sdl_rail_window.cpp          | 111 ++++++++++--
+ client/SDL/SDL3/sdl_rail_window.hpp          |   5 +
+ client/SDL/SDL3/sdl_window.cpp               |  11 +-
+ client/SDL/SDL3/sdl_window.hpp               |   1 +
+ client/SDL/SDL3/test/TestSoleilRailAlpha.cpp |  73 ++++++++
+ 11 files changed, 388 insertions(+), 14 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_alpha.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilRailAlpha.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index eeea4bc7ec5a..bcf989e0e868 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -60,6 +60,7 @@ set(SRCS
+     sdl_context.cpp
+     sdl_rail.hpp
+     sdl_rail.cpp
++    sdl_rail_alpha.hpp
+     sdl_rail_platform.hpp
+     sdl_rail_platform.cpp
+     sdl_rail_platform_geometry.hpp
+@@ -234,6 +235,8 @@ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ add_subdirectory(man)
+ 
+ if(BUILD_TESTING)
++  add_executable(TestSoleilRailAlpha test/TestSoleilRailAlpha.cpp)
++  add_test(NAME TestSoleilRailAlpha COMMAND TestSoleilRailAlpha)
+   add_executable(TestSoleilTextKeys test/TestSoleilTextKeys.cpp)
+   set_target_properties(TestSoleilTextKeys PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+   add_test(NAME TestSoleilTextKeys COMMAND TestSoleilTextKeys)
+diff --git a/client/SDL/SDL3/sdl_rail_alpha.hpp b/client/SDL/SDL3/sdl_rail_alpha.hpp
+new file mode 100644
+index 000000000000..ea26a424eb90
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_alpha.hpp
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++namespace soleil
++{
++	enum class RailAlpha
++	{
++		Opaque,
++		Transparent,
++		Undefined /* All zero: the server may be sending BGRX pixels. */
++	};
++
++	template <uint8_t Expected>
++	bool railAlphaRowDiffers(const uint8_t* row, size_t width)
++	{
++		const auto* end = row + width * 4;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++		if (width >= 16)
++		{
++			const auto expected = vdupq_n_u8(Expected);
++			auto a = expected;
++			auto b = expected;
++			auto c = expected;
++			auto d = expected;
++			while (end - row >= 64)
++			{
++				if constexpr (Expected == 255)
++				{
++					a = vandq_u8(a, vld1q_u8(row));
++					b = vandq_u8(b, vld1q_u8(row + 16));
++					c = vandq_u8(c, vld1q_u8(row + 32));
++					d = vandq_u8(d, vld1q_u8(row + 48));
++				}
++				else
++				{
++					a = vorrq_u8(a, vld1q_u8(row));
++					b = vorrq_u8(b, vld1q_u8(row + 16));
++					c = vorrq_u8(c, vld1q_u8(row + 32));
++					d = vorrq_u8(d, vld1q_u8(row + 48));
++				}
++				row += 64;
++			}
++			const auto bits = Expected == 255 ? vandq_u8(vandq_u8(a, b), vandq_u8(c, d))
++			                                  : vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
++			const auto alphas = vshrq_n_u32(vreinterpretq_u32_u8(bits), 24);
++			if ((Expected == 255 ? vminvq_u32(alphas) : vmaxvq_u32(alphas)) != Expected)
++				return true;
++		}
++#endif
++		/* A byte-pattern mask keeps the scalar path independent of host byte order. */
++		constexpr uint8_t bytes[8] = { 0, 0, 0, 255, 0, 0, 0, 255 };
++		uint64_t mask = 0;
++		std::memcpy(&mask, bytes, sizeof(mask));
++		uint64_t accum = Expected == 255 ? mask : 0;
++		for (; end - row >= 8; row += 8)
++		{
++			uint64_t word = 0;
++			std::memcpy(&word, row, sizeof(word));
++			if constexpr (Expected == 255)
++				accum &= word;
++			else
++				accum |= word;
++		}
++		if ((accum & mask) != (Expected == 255 ? mask : 0))
++			return true;
++		return row != end && row[3] != Expected;
++	}
++
++	template <uint8_t Expected>
++	bool railAlphaDiffers(const uint8_t* pixels, size_t stride, size_t width, size_t height)
++	{
++		if (stride == width * 4)
++			return railAlphaRowDiffers<Expected>(pixels, width * height);
++		for (size_t y = 0; y < height; ++y)
++			if (railAlphaRowDiffers<Expected>(pixels + y * stride, width))
++				return true;
++		return false;
++	}
++
++	inline RailAlpha classifyRailAlpha(const uint8_t* pixels, size_t stride, size_t width,
++	                                  size_t height)
++	{
++		if (width == 0 || height == 0)
++			return RailAlpha::Undefined;
++
++		const size_t top = std::min<size_t>(16, height);
++		const size_t bottom = std::min<size_t>(16, height - top);
++		const size_t left = std::min<size_t>(16, width);
++		const size_t right = std::min<size_t>(16, width - left);
++		const size_t middle = height - top - bottom;
++		const auto* rows = pixels + top * stride;
++		const bool edgeDiffers =
++		    railAlphaDiffers<255>(pixels, stride, width, top) ||
++		    (bottom != 0 && railAlphaDiffers<255>(pixels + (height - bottom) * stride, stride,
++		                                         width, bottom)) ||
++		    (middle != 0 && (railAlphaDiffers<255>(rows, stride, left, middle) ||
++		                     (right != 0 && railAlphaDiffers<255>(rows + (width - right) * 4, stride,
++		                                                         right, middle))));
++		if (!edgeDiffers)
++		{
++			/* A packed scan can stream the middle rows without horizontal gaps. */
++			const bool packed = stride == width * 4;
++			const bool middleDiffers = middle != 0 &&
++			                           (packed ? railAlphaDiffers<255>(rows, stride, width, middle)
++			                                   : railAlphaDiffers<255>(rows + left * 4, stride,
++			                                                           width - left - right, middle));
++			if (!middleDiffers)
++				return RailAlpha::Opaque;
++		}
++		/* A non-255 pixel rules out opaque. Stop as soon as any alpha is nonzero. */
++		return railAlphaDiffers<0>(pixels, stride, width, height) ? RailAlpha::Transparent
++		                                                       : RailAlpha::Undefined;
++	}
++
++	class RailAlphaState
++	{
++	public:
++		static constexpr uint64_t stableMs = 500;
++		std::optional<RailAlpha> pixels;
++
++		void newGeometry()
++		{
++			pixels.reset();
++			_opaqueAt.reset();
++		}
++
++		[[nodiscard]] bool locked() const { return pixels == RailAlpha::Transparent; }
++		[[nodiscard]] bool opaque() const { return _opaque.value_or(false); }
++
++		struct Update
++		{
++			bool apply = false;
++			bool arm = false;
++		};
++
++		[[nodiscard]] Update prepare(bool transparent, uint64_t now)
++		{
++			if (transparent || !_opaque.has_value())
++			{
++				_opaqueAt.reset();
++				const bool apply = _opaque != !transparent;
++				_opaque = !transparent;
++				return { apply, false };
++			}
++			if (*_opaque)
++				return {};
++			if (!_opaqueAt)
++			{
++				_opaqueAt = now + stableMs;
++				return { false, true };
++			}
++			if (now < *_opaqueAt)
++				return {};
++			_opaque = true;
++			_opaqueAt.reset();
++			return { true, false };
++		}
++
++	private:
++		std::optional<bool> _opaque;
++		std::optional<uint64_t> _opaqueAt;
++	};
++}
+diff --git a/client/SDL/SDL3/sdl_rail_performance.hpp b/client/SDL/SDL3/sdl_rail_performance.hpp
+index 8584aa03fbd6..2236fe04a9f4 100644
+--- a/client/SDL/SDL3/sdl_rail_performance.hpp
++++ b/client/SDL/SDL3/sdl_rail_performance.hpp
+@@ -6,6 +6,7 @@
+ namespace soleil
+ {
+ 	/* Numeric samples: kind, monotonic nanoseconds, local window ID, duration in nanoseconds.
+-	 * Kind 1 is a successful SDL present. A duration of zero means no associated GFX frame. */
++	 * Kind 1 is a successful SDL present. A duration of zero means no associated GFX frame.
++	 * Kind 2 is an alpha scan and appends the scanned width and height. */
+ 	inline constexpr const char* railPerformanceTag = CLIENT_TAG("sdl.rail.performance");
+ }
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index 252a5fee35bb..7d55d049f5a8 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -41,6 +41,12 @@ RailCocoaResize railPlatformCocoaResize([[maybe_unused]] SDL_Window* window)
+ 	return RailCocoaResize::None;
+ }
+ 
++void railPlatformSetCocoaOpacity([[maybe_unused]] SDL_Window* window,
++                                 [[maybe_unused]] SDL_Renderer* renderer,
++                                 [[maybe_unused]] bool opaque, [[maybe_unused]] bool shadow)
++{
++}
++
+ std::optional<RailCocoaButtonPosition>
+ railPlatformCocoaButtonPosition([[maybe_unused]] const SDL_MouseButtonEvent& event)
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index bc8133e0ad7d..dccf483052b6 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -100,6 +100,9 @@ enum class RailCocoaResize
+ };
+ /* Read live resize and consume the queued AppKit end notification, on the main thread. */
+ [[nodiscard]] RailCocoaResize railPlatformCocoaResize(SDL_Window* window);
++/* Set the Cocoa window and its drawable together before submitting a RAIL frame. */
++void railPlatformSetCocoaOpacity(SDL_Window* window, SDL_Renderer* renderer, bool opaque,
++                                 bool shadow);
+ 
+ /* Place a window by its client rect where SDL cannot (Win32 native frame); false otherwise. */
+ bool railPlatformSetWindowRect(SDL_Window* window, const SDL_Rect& rect);
+diff --git a/client/SDL/SDL3/sdl_rail_platform_mac.mm b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+index 74d7d7144250..8fcd0e86d278 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_mac.mm
++++ b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
+ #import <AppKit/AppKit.h>
++#import <QuartzCore/CAMetalLayer.h>
+ 
+ #include "sdl_rail_platform.hpp"
+ #include "sdl_utils.hpp"
+@@ -261,3 +262,15 @@ RailCocoaResize railPlatformCocoaResize(SDL_Window *window)
+ 	    properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+ 	return native.inLiveResize ? RailCocoaResize::Live : RailCocoaResize::None;
+ }
++
++void railPlatformSetCocoaOpacity(SDL_Window* window, SDL_Renderer* renderer, bool opaque,
++                                 bool shadow)
++{
++	NSWindow* native = (__bridge NSWindow*)SDL_GetPointerProperty(
++	    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++	CAMetalLayer* metal = (__bridge CAMetalLayer*)SDL_GetRenderMetalLayer(renderer);
++	native.opaque = opaque;
++	native.backgroundColor = opaque ? NSColor.blackColor : NSColor.clearColor;
++	native.hasShadow = shadow;
++	metal.opaque = opaque;
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index aed36b4a0dd7..dbe28dfdd9ec 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -78,6 +78,22 @@ static bool regionHasAlpha(const uint8_t* base, uint32_t stride, const SDL_Rect&
+ 	return false;
+ }
+ 
++static soleil::RailAlpha measureAlpha(const uint8_t* pixels, uint32_t stride, int w, int h)
++{
++	auto* log = WLog_Get(soleil::railPerformanceTag);
++	const bool measure = WLog_IsLevelActive(log, WLOG_DEBUG);
++	const auto startedAt = measure ? SDL_GetTicksNS() : 0;
++	const auto result =
++	    soleil::classifyRailAlpha(pixels, stride, static_cast<size_t>(w), static_cast<size_t>(h));
++	if (measure)
++	{
++		const auto now = SDL_GetTicksNS();
++		WLog_Print(log, WLOG_DEBUG, "2,%" PRIu64 ",0,%" PRIu64 ",%d,%d", now, now - startedAt,
++		           w, h);
++	}
++	return result;
++}
++
+ static bool regionIsBlank(const uint8_t* base, uint32_t stride, const SDL_Rect& r)
+ {
+ 	for (int y = r.y; y < r.y + r.h; y++)
+@@ -551,6 +567,8 @@ void SdlRailWindow::releaseWindow()
+ 	_mapped = false;
+ 	_painted = false;
+ 	_gfxPresented = false;
++	_gfxAlpha = {};
++	_gfxAlphaBacking = {};
+ 	_legacyPresented = false;
+ 	_legacyDirty = true;
+ 	_needsFullBlit = true;
+@@ -1514,6 +1532,7 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 		_hasGfx = false;
+ 		_gfxDamage.clear();
+ 		_gfxEndFrameNs = 0;
++		_gfxAlpha.newGeometry();
+ 		_gfxStride = stride;
+ 		_gfxW = width;
+ 		_gfxH = height;
+@@ -1527,9 +1546,13 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 	/* Never mix updates from a remapped surface with the old surface's cached image. */
+ 	const bool full = mappingChanged || !_hasGfx || (_gfxBuffer.size() != bytes) ||
+ 	                  (_gfxStride != stride) || (_gfxW != width) || (_gfxH != height) || (nbDamage == 0);
++	const bool cocoa = railPlatformCaps().kind == RailPlatformKind::Cocoa;
++	const SDL_Rect bounds{ 0, 0, static_cast<int>(width), static_cast<int>(height) };
++	const auto previousAlpha = _gfxAlpha.pixels;
++	if (mappingChanged || !_hasGfx || (_gfxW != width) || (_gfxH != height))
++		_gfxAlpha.newGeometry();
+ 	if (full)
+ 	{
+-		const SDL_Rect bounds{ 0, 0, static_cast<int>(width), static_cast<int>(height) };
+ 		/* Check _hasGfx first to avoid redundant full-surface blank checks once content exists. */
+ 		if (!_hasGfx && regionIsBlank(src, stride, bounds))
+ 			return;
+@@ -1539,13 +1562,13 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 		_gfxDamage.assign(1, SDL_Rect{ 0, 0, static_cast<int>(width), static_cast<int>(height) });
+ 		_needsFullBlit = true;
+ 		/* Blend real alpha, force opaque otherwise. */
+-		_gfxHasAlpha = honorsAlpha() &&
+-		               regionHasAlpha(_gfxBuffer.data(), stride,
+-		                              { 0, 0, static_cast<int>(width), static_cast<int>(height) });
++		if (cocoa && !_gfxAlpha.locked())
++			_gfxAlpha.pixels = measureAlpha(_gfxBuffer.data(), stride, bounds.w, bounds.h);
++		else if (!cocoa)
++			_gfxHasAlpha = honorsAlpha() && regionHasAlpha(_gfxBuffer.data(), stride, bounds);
+ 	}
+ 	else
+ 	{
+-		const SDL_Rect bounds{ 0, 0, static_cast<int>(width), static_cast<int>(height) };
+ 		for (uint32_t i = 0; i < nbDamage; i++)
+ 		{
+ 			const SDL_Rect r{ damage[i].left, damage[i].top, damage[i].right - damage[i].left,
+@@ -1561,14 +1584,32 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 			    FREERDP_FLIP_NONE);
+ 			_gfxDamage.push_back(clip);
+ 			/* Alpha may first appear in a later incremental frame (e.g. a menu fading in). */
+-			if (honorsAlpha() && !_gfxHasAlpha && regionHasAlpha(_gfxBuffer.data(), stride, clip))
++			if (cocoa && _gfxAlpha.pixels && !_gfxAlpha.locked())
++			{
++				const auto* pixels = _gfxBuffer.data() + static_cast<size_t>(clip.y) * stride +
++				                     static_cast<size_t>(clip.x) * 4;
++				const auto alpha = measureAlpha(pixels, stride, clip.w, clip.h);
++				/* A mixed dirty rect proves the result. A uniform rect may differ from the
++				 * untouched pixels, so recheck once after all dirty rects have been copied. */
++				if (alpha == soleil::RailAlpha::Transparent)
++					_gfxAlpha.pixels = alpha;
++				else if (_gfxAlpha.pixels != alpha)
++					_gfxAlpha.pixels.reset();
++			}
++			else if (!cocoa && honorsAlpha() && !_gfxHasAlpha &&
++			         regionHasAlpha(_gfxBuffer.data(), stride, clip))
+ 				_gfxHasAlpha = true;
+ 		}
++		if (cocoa && !_gfxAlpha.pixels)
++			_gfxAlpha.pixels = measureAlpha(_gfxBuffer.data(), stride, bounds.w, bounds.h);
+ 		/* A hidden window accumulates rects without ever painting; collapse to one full repaint. */
+ 		if (_gfxDamage.size() > 32)
+ 			_gfxDamage.assign(1,
+ 			                  SDL_Rect{ 0, 0, static_cast<int>(width), static_cast<int>(height) });
+ 	}
++	if (cocoa && (previousAlpha == soleil::RailAlpha::Undefined) !=
++	                 (_gfxAlpha.pixels == soleil::RailAlpha::Undefined))
++		_needsFullBlit = true; /* BGRX/BGRA change recreates the streaming texture. */
+ 	if ((_gfxW != width) || (_gfxH != height))
+ 	{
+ 		_resizeAnchorRight = false;
+@@ -1771,6 +1812,40 @@ bool SdlRailWindow::gfxFrameDiagnostics() const
+ 	       WLog_IsLevelActive(WLog_Get(FRAME_TAG), WLOG_DEBUG);
+ }
+ 
++void SdlRailWindow::prepareGfxOpacity(int width, int height, bool localResize)
++{
++	const bool maximized = effectivelyMaximized();
++	if (_gfxAlphaBacking.x > 0 && (_gfxAlphaBacking.x != width ||
++	                              _gfxAlphaBacking.y != height || _gfxAlphaMaximized != maximized))
++	{
++		const auto previous = _gfxAlpha.pixels;
++		_gfxAlpha.newGeometry();
++		_gfxAlpha.pixels =
++		    measureAlpha(_gfxBuffer.data(), _gfxStride, static_cast<int>(_gfxW),
++		                 static_cast<int>(_gfxH));
++		if (_gfxAlpha.pixels != previous)
++			_needsFullBlit = true;
++	}
++	_gfxAlphaBacking = { width, height };
++	_gfxAlphaMaximized = maximized;
++	const auto dst = blitOffset();
++	const bool coversWindow = dst.x <= 0 && dst.y <= 0 &&
++	                          dst.x + static_cast<int>(_gfxW) >= width &&
++	                          dst.y + static_cast<int>(_gfxH) >= height;
++	/* Layered clipping and interactive resize may expose transparent pixels outside the image. */
++	const bool transparent = _gfxAlpha.locked() || !coversWindow || localResize ||
++	                         (_layered && !_visRects.empty() && !maximized);
++	const auto update = _gfxAlpha.prepare(transparent, SDL_GetTicks());
++	if (update.arm)
++		(void)sdl_push_update_after(soleil::RailAlphaState::stableMs + 1);
++	if (update.apply)
++	{
++		const bool opaque = _gfxAlpha.opaque();
++		railPlatformSetCocoaOpacity(_win->window(), _win->renderer(), opaque, opaque);
++		_needsFullBlit = true;
++	}
++}
++
+ /* Caller holds _gfxLock. Blits the window-mapped GFX surface via the shared SdlWindow path. */
+ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ {
+@@ -1842,6 +1917,9 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	const bool awaitingServerResize = _awaitingFrameUntil != 0 && !frameMatches;
+ 	const bool localResize =
+ 	    awaitingServerResize || (_localMoveActive && (_localMoveIsResize || !exactBacking));
++	const bool cocoa = railPlatformCaps().kind == RailPlatformKind::Cocoa;
++	if (cocoa)
++		prepareGfxOpacity(ww, wh, localResize);
+ 
+ 	/* Window or surface size changed outside a drag: repaint once even without damage. */
+ 	const bool winResized = (ww != _lastWinW) || (wh != _lastWinH);
+@@ -1893,7 +1971,9 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	if (format == SDL_PIXELFORMAT_BGRA32)
+ 	{
+ 		const bool blend = railPlatformCaps().supportsTransparentWindows;
+-		if (!blend || (_isPopup && !_layered && !_gfxHasAlpha))
++		const bool undefined = cocoa ? _gfxAlpha.pixels == soleil::RailAlpha::Undefined
++		                             : (_isPopup && !_layered && !_gfxHasAlpha);
++		if (!blend || undefined)
+ 			contentFormat = SDL_PIXELFORMAT_BGRX32;
+ 	}
+ 
+@@ -1989,8 +2069,9 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 			/* Clear target and redraw surface on size change. */
+ 			if (serverResize)
+ 			{
+-				const bool transparentWin =
+-				    (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_TRANSPARENT) != 0;
++				const bool transparentWin = cocoa ? !_gfxAlpha.opaque()
++				                                  : (SDL_GetWindowFlags(_win->window()) &
++				                                     SDL_WINDOW_TRANSPARENT) != 0;
+ 				/* Wipe surface to avoid black border artifacts on opaque windows. */
+ 				std::ignore = _win->fill(static_cast<Uint8>(0), 0, 0,
+ 				                         static_cast<Uint8>(transparentWin ? 0x00 : 0xFF));
+@@ -2059,6 +2140,9 @@ int SdlRailWindow::hitAt(float x, float y) const
+ 	}
+ 	if (!_win || !_hasGfx || _gfxBuffer.empty() || _localMoveActive)
+ 		return 1;
++	const bool cocoa = railPlatformCaps().kind == RailPlatformKind::Cocoa;
++	if (cocoa && _gfxAlpha.opaque())
++		return 1;
+ 	/* Window units -> window pixels, which are the surface's pixels (see railScale()). */
+ 	const float density = SDL_GetWindowPixelDensity(_win->window());
+ 	const SDL_Point dst = blitOffset();
+@@ -2084,7 +2168,9 @@ int SdlRailWindow::hitAt(float x, float y) const
+ 	}
+ 	/* Same rule as paintGfx: is the surface's alpha drawn at all? */
+ 	const bool blend = railPlatformCaps().supportsTransparentWindows;
+-	if (!blend || (_isPopup && !_layered && !_gfxHasAlpha))
++	const bool undefined = cocoa ? _gfxAlpha.pixels == soleil::RailAlpha::Undefined
++	                             : (_isPopup && !_layered && !_gfxHasAlpha);
++	if (!blend || undefined)
+ 		return 1;
+ 	const size_t at = static_cast<size_t>(gy) * _gfxStride + static_cast<size_t>(gx) * 4 + 3;
+ 	if (at >= _gfxBuffer.size())
+@@ -2110,6 +2196,11 @@ void SdlRailWindow::hideLegacyFrame()
+ 
+ bool SdlRailWindow::paintLegacy()
+ {
++	if (railPlatformCaps().kind == RailPlatformKind::Cocoa && _gfxAlpha.opaque())
++	{
++		railPlatformSetCocoaOpacity(_win->window(), _win->renderer(), false, true);
++		_gfxAlpha = {};
++	}
+ 	const bool transparent = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_TRANSPARENT) != 0;
+ 	if (!SDL_RectsEqual(&_legacyLayout.window, &_windowRect) ||
+ 	    !railLegacyCanPresent(transparent, _windowRect, _legacyValid))
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 76a08928256f..9e43f96d2944 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -31,6 +31,7 @@
+ #include <freerdp/types.h>
+ 
+ #include "soleil_rail_icon.hpp"
++#include "sdl_rail_alpha.hpp"
+ #include "sdl_rail_legacy.hpp"
+ 
+ class SdlWindow;
+@@ -269,6 +270,7 @@ class SdlRailWindow
+ 
+   private:
+ 	void logPresent(bool presented);
++	void prepareGfxOpacity(int width, int height, bool localResize);
+ 	/* One maximize/minimize state pair: local (sent to server), server-reported, pending apply. */
+ 	struct StateSync
+ 	{
+@@ -433,6 +435,9 @@ class SdlRailWindow
+ 	bool _hasGfx = false;
+ 	/* Popup surface has real per-pixel alpha (blend); all-zero undefined alpha stays opaque. */
+ 	bool _gfxHasAlpha = false;
++	soleil::RailAlphaState _gfxAlpha;
++	SDL_Point _gfxAlphaBacking{};
++	bool _gfxAlphaMaximized = false;
+ 	/* Regions changed since last paint. Guarded by _gfxLock. */
+ 	std::vector<SDL_Rect> _gfxDamage;
+ 	/* Pixel dimensions at last presentation. */
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 7eb56475782d..a1a53767a334 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -78,7 +78,8 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
+ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
+     : _window(other._window), _renderer(other._renderer), _renderTarget(other._renderTarget),
+       _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
+-      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
++      _gdiTextureH(other._gdiTextureH), _gdiTextureFormat(other._gdiTextureFormat),
++      _initialW(other._initialW), _initialH(other._initialH),
+       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+       _monitor(other._monitor), _desktopFrame(other._desktopFrame),
+       _stagedDesktop(other._stagedDesktop), _desktopFrameShown(other._desktopFrameShown),
+@@ -756,7 +757,8 @@ SdlWindow::HighDPIMode SdlWindow::isHighDPIWindowsMode(SDL_Window* window)
+ /* Lazily create or recreate the persistent streaming GDI texture to match `surface`. */
+ bool SdlWindow::ensureGdiTexture(SDL_Surface* surface)
+ {
+-	if (_gdiTexture && (_gdiTextureW == surface->w) && (_gdiTextureH == surface->h))
++	if (_gdiTexture && (_gdiTextureW == surface->w) && (_gdiTextureH == surface->h) &&
++	    (_gdiTextureFormat == surface->format))
+ 		return true;
+ 	if (_gdiTexture)
+ 		SDL_DestroyTexture(_gdiTexture);
+@@ -770,6 +772,7 @@ bool SdlWindow::ensureGdiTexture(SDL_Surface* surface)
+ 	std::ignore = SDL_SetTextureBlendMode(_gdiTexture, SDL_BLENDMODE_NONE);
+ 	_gdiTextureW = surface->w;
+ 	_gdiTextureH = surface->h;
++	_gdiTextureFormat = surface->format;
+ 	return true;
+ }
+ 
+@@ -851,10 +854,12 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
+ 
+ 	const int prevW = _gdiTextureW;
+ 	const int prevH = _gdiTextureH;
++	const auto prevFormat = _gdiTextureFormat;
+ 	if (!ensureGdiTexture(surface))
+ 		return false;
+ 	/* A recreated texture is empty, so upload even when the content did not change. */
+-	const bool recreated = (_gdiTextureW != prevW) || (_gdiTextureH != prevH);
++	const bool recreated =
++	    (_gdiTextureW != prevW) || (_gdiTextureH != prevH) || (_gdiTextureFormat != prevFormat);
+ 	if ((contentChanged || recreated) &&
+ 	    !SDL_UpdateTexture(_gdiTexture, nullptr, surface->pixels, surface->pitch))
+ 		return false;
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index b491b6c35236..ad40fcfc41da 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -150,6 +150,7 @@ class SdlWindow
+ 	SDL_Texture* _gdiTexture = nullptr;
+ 	int _gdiTextureW = 0;
+ 	int _gdiTextureH = 0;
++	SDL_PixelFormat _gdiTextureFormat = SDL_PIXELFORMAT_UNKNOWN;
+ 	int _initialW = 0;
+ 	int _initialH = 0;
+ 	SDL_DisplayID _displayID = 0;
+diff --git a/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp b/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp
+new file mode 100644
+index 000000000000..ea556af6571e
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilRailAlpha.cpp
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../sdl_rail_alpha.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++static void require(bool condition, const char* message)
++{
++	if (!condition)
++	{
++		std::fprintf(stderr, "%s\n", message);
++		std::exit(EXIT_FAILURE);
++	}
++}
++
++int main()
++{
++	using soleil::RailAlpha;
++	using soleil::classifyRailAlpha;
++	/* Odd dimensions and padding exercise both the wide scan and scalar tail. RGB is
++	 * populated independently of alpha. */
++	constexpr size_t width = 65;
++	constexpr size_t height = 39;
++	constexpr size_t stride = width * 4 + 12;
++	std::vector<uint8_t> pixels(stride * height, 83);
++	const auto alphaAt = [&](size_t x, size_t y) -> uint8_t&
++	{ return pixels[y * stride + 4 * x + 3]; };
++	const auto fillAlpha = [&](uint8_t alpha)
++	{
++		for (size_t y = 0; y < height; ++y)
++			for (size_t x = 0; x < width; ++x)
++				alphaAt(x, y) = alpha;
++	};
++	const auto classify = [&] { return classifyRailAlpha(pixels.data(), stride, width, height); };
++	fillAlpha(255);
++	require(classify() == RailAlpha::Opaque, "opaque scan ignores RGB and padded stride");
++	for (const auto x : { size_t{ 0 }, width / 2, width - 1 })
++	{
++		for (const auto y : { size_t{ 0 }, height / 2, height - 1 })
++		{
++			alphaAt(x, y) = 0;
++			require(classify() == RailAlpha::Transparent, "one transparent pixel is sufficient");
++			alphaAt(x, y) = 255;
++		}
++	}
++	fillAlpha(0);
++	require(classify() == RailAlpha::Undefined, "all zero alpha is undefined BGRX");
++	alphaAt(width - 1, height - 1) = 1;
++	require(classify() == RailAlpha::Transparent, "last nonzero pixel rules out BGRX");
++	fillAlpha(128);
++	require(classify() == RailAlpha::Transparent, "uniform intermediate alpha is transparent");
++	require(classifyRailAlpha(pixels.data(), stride, 1, 1) == RailAlpha::Transparent,
++	        "one-pixel frames are classified");
++
++	soleil::RailAlphaState state;
++	require(state.prepare(false, 0).apply && state.opaque(), "opaque first frame applies immediately");
++	state.pixels = RailAlpha::Transparent;
++	require(state.locked() && state.prepare(true, 10).apply && !state.opaque(),
++	        "transparency takes effect immediately and locks the pixel classification");
++	state.newGeometry();
++	require(!state.locked(), "size or maximize transition permits reclassification");
++	state.pixels = RailAlpha::Opaque;
++	require(state.prepare(false, 20).arm && !state.opaque(), "transparent window starts a timer");
++	require(!state.prepare(false, 519).apply, "stable interval must reach 500 ms");
++	state.newGeometry();
++	require(state.prepare(false, 520).arm, "new geometry restarts the opaque timer");
++	require(!state.prepare(false, 1019).apply, "restart discards the previous deadline");
++	require(!state.prepare(true, 1020).apply, "new transparency cancels an expired candidate");
++	require(state.prepare(false, 1030).arm, "subsequent opaque frame re-arms the timer");
++	require(state.prepare(false, 1530).apply && state.opaque(), "stable opaque restores opacity");
++	return EXIT_SUCCESS;
++}

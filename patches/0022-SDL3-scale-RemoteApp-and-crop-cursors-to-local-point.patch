@@ -1,0 +1,96 @@
+From 2c7c31cefe4e1826478b71c371334b6046fd472d Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:22:39 +0800
+Subject: [PATCH 022/100] SDL3: scale RemoteApp and crop cursors to local
+ points
+
+---
+ client/SDL/SDL3/sdl_pointer.cpp | 28 +++++++++++++++++++++++++++-
+ client/SDL/SDL3/soleil_crop.cpp |  7 +++++++
+ client/SDL/SDL3/soleil_crop.hpp |  3 +++
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_pointer.cpp b/client/SDL/SDL3/sdl_pointer.cpp
+index 5088208eb7c3..b4a57adcba2d 100644
+--- a/client/SDL/SDL3/sdl_pointer.cpp
++++ b/client/SDL/SDL3/sdl_pointer.cpp
+@@ -26,6 +26,11 @@
+ 
+ #include "sdl_pointer.hpp"
+ #include "sdl_context.hpp"
++#include "sdl_rail.hpp"
++#include "sdl_rail_platform.hpp"
++#if defined(WITH_SOLEIL_CROP)
++#include "soleil_crop.hpp"
++#endif
+ #include "sdl_touch.hpp"
+ #include "sdl_utils.hpp"
+ 
+@@ -124,6 +129,20 @@ void sdl_Pointer_FreeCopy(rdpPointer* pointer)
+ 	return sdl_push_user_event(SDL_EVENT_USER_POINTER_SET, pointer);
+ }
+ 
++/* Points per server pixel in a RemoteApp or crop window, or 0 for a desktop window, whose
++ * scale pixelToScreen() already applies. */
++static float remoteWindowPointsPerPixel(SdlContext* sdl, SDL_WindowID id)
++{
++	auto& rail = sdl->getRailChannelContext();
++	if (rail.enabled() && rail.ownsWindow(id))
++		return 1.0f / railScale();
++#if defined(WITH_SOLEIL_CROP)
++	if (const float points = soleil::crop::pointsPerPixel(id); points > 0.0f)
++		return points;
++#endif
++	return 0.0f;
++}
++
+ bool sdl_Pointer_Set_Process(SdlContext* sdl)
+ {
+ 	WINPR_ASSERT(sdl);
+@@ -150,7 +169,14 @@ bool sdl_Pointer_Set_Process(SdlContext* sdl)
+ 	const Uint32 id = SDL_GetWindowID(window);
+ 
+ 	const SDL_FRect orig{ ix, iy, isw, ish };
+-	const auto pos = sdl->pixelToScreen(id, orig, true);
++	auto pos = sdl->pixelToScreen(id, orig, true);
++	/* Soleil: pixelToScreen() leaves RemoteApp and crop windows in server pixels, but those
++	 * windows show the server at their own scale: on a Retina Mac two server pixels per point
++	 * (railToLocal(), the crop layout). Taken as is, the cursor came out twice the size of the
++	 * windows around it and of the Mac's own cursor. */
++	if (const float points = remoteWindowPointsPerPixel(sdl, id); points > 0.0f)
++		pos = SDL_FRect{ std::floor(ix * points), std::floor(iy * points),
++			             std::ceil(isw * points), std::ceil(ish * points) };
+ 	WLog_Print(sdl->getWLog(), WLOG_DEBUG, "cursor scale: pixel:%s, display:%s",
+ 	           sdl::utils::toString(orig).c_str(), sdl::utils::toString(pos).c_str());
+ 
+diff --git a/client/SDL/SDL3/soleil_crop.cpp b/client/SDL/SDL3/soleil_crop.cpp
+index 8739967fdc94..e7a12f9e4ce4 100644
+--- a/client/SDL/SDL3/soleil_crop.cpp
++++ b/client/SDL/SDL3/soleil_crop.cpp
+@@ -386,6 +386,13 @@ namespace soleil::crop
+ 		return true;
+ 	}
+ 
++	float pointsPerPixel(SDL_WindowID id)
++	{
++		if (!owns(id))
++			return 0.0f;
++		return static_cast<float>(applied.scale);
++	}
++
+ 	void windowEvent(const SDL_WindowEvent& ev)
+ 	{
+ 		auto* w = find(ev.windowID);
+diff --git a/client/SDL/SDL3/soleil_crop.hpp b/client/SDL/SDL3/soleil_crop.hpp
+index eff2286289d2..d860a3f9c30a 100644
+--- a/client/SDL/SDL3/soleil_crop.hpp
++++ b/client/SDL/SDL3/soleil_crop.hpp
+@@ -27,5 +27,8 @@ namespace soleil::crop
+ 	[[nodiscard]] bool owns(SDL_WindowID id);
+ 	/* Window-local point to desktop pixel; false when `id` is not a crop window. */
+ 	[[nodiscard]] bool toServer(SDL_WindowID id, float& x, float& y);
++	/* Main thread: local points per desktop pixel in crop window `id`, or 0 when `id` is not a
++	 * crop window. */
++	[[nodiscard]] float pointsPerPixel(SDL_WindowID id);
+ 	void windowEvent(const SDL_WindowEvent& ev);
+ } // namespace soleil::crop

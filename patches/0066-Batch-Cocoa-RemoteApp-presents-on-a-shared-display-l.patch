@@ -1,0 +1,748 @@
+From cda64c538fc08435951fc80e3048dd862deb0e16 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:16:29 +0800
+Subject: [PATCH 066/100] Batch Cocoa RemoteApp presents on a shared display
+ link
+
+---
+ client/SDL/SDL3/CMakeLists.txt                |   5 +-
+ client/SDL/SDL3/sdl_context.cpp               |   1 +
+ client/SDL/SDL3/sdl_freerdp.cpp               |   3 +
+ client/SDL/SDL3/sdl_rail.cpp                  |  44 ++++++-
+ client/SDL/SDL3/sdl_rail.hpp                  |   2 +
+ client/SDL/SDL3/sdl_rail_performance.hpp      |   3 +-
+ client/SDL/SDL3/sdl_rail_platform.cpp         |  13 ++
+ client/SDL/SDL3/sdl_rail_platform.hpp         |   4 +
+ client/SDL/SDL3/sdl_rail_platform_mac.mm      |  61 +++++++++
+ client/SDL/SDL3/sdl_rail_present.hpp          |  57 ++++++++
+ client/SDL/SDL3/sdl_rail_window.cpp           | 124 ++++++++++++------
+ client/SDL/SDL3/sdl_rail_window.hpp           |  17 ++-
+ client/SDL/SDL3/sdl_utils.cpp                 |   1 +
+ client/SDL/SDL3/sdl_utils.hpp                 |   1 +
+ .../SDL/SDL3/test/TestSoleilRailPresent.cpp   |  49 +++++++
+ 15 files changed, 334 insertions(+), 51 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_present.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index b844b8da5ebc..92e3d07e3916 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -65,6 +65,7 @@ set(SRCS
+     sdl_rail_platform.cpp
+     sdl_rail_platform_geometry.hpp
+     sdl_rail_performance.hpp
++    sdl_rail_present.hpp
+     sdl_rail_visibility.hpp
+     sdl_rail_window.hpp
+     sdl_rail_window.cpp
+@@ -207,7 +208,7 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   set_source_files_properties(soleil_tray_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_sources(${MODULE_NAME} PRIVATE sdl_rail_platform_mac.mm)
+   set_source_files_properties(sdl_rail_platform_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+-  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework ApplicationServices")
++  target_link_libraries(${MODULE_NAME} PRIVATE "-framework AppKit" "-framework ApplicationServices" "-framework QuartzCore")
+ endif()
+ 
+ if(EMSCRIPTEN)
+@@ -236,6 +237,8 @@ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ add_subdirectory(man)
+ 
+ if(BUILD_TESTING)
++  add_executable(TestSoleilRailPresent test/TestSoleilRailPresent.cpp)
++  add_test(NAME TestSoleilRailPresent COMMAND TestSoleilRailPresent)
+   add_executable(TestSoleilRailVisibility test/TestSoleilRailVisibility.cpp)
+   target_link_libraries(TestSoleilRailVisibility PRIVATE SDL3::Headers)
+   add_test(NAME TestSoleilRailVisibility COMMAND TestSoleilRailVisibility)
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 802330c8af18..be21b1f4e8fe 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -257,6 +257,7 @@ int SdlContext::join()
+ 
+ void SdlContext::cleanup()
+ {
++	railPlatformStopPresentClock();
+ 	_input.keyboardModeReady(-1);
+ 	std::unique_lock lock(_critical);
+ 	for (const auto& entry : _windows)
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index d327d822a8d8..26ab5ad007c9 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -265,6 +265,9 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 						} while (!damage.rectangles.empty());
+ 					}
+ 					break;
++					case SDL_EVENT_USER_PRESENT:
++						sdl->getRailChannelContext().presentPending(windowEvent.common.timestamp);
++						break;
+ 					case SDL_EVENT_USER_CREATE_WINDOWS:
+ 					{
+ 						auto ctx = static_cast<SdlContext*>(windowEvent.user.data1);
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 43698c60e349..66d2279115a9 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -987,6 +987,9 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	/* Windows displaced by a same-id recreate (addWindow) also die here, on the main thread. */
+ 	_deadWindows.clear();
+ 
++	const bool paced = railPlatformCaps().kind == RailPlatformKind::Cocoa;
++	const auto pass = paced ? soleil::RailPaintPass::Update : soleil::RailPaintPass::Unpaced;
++	const auto time = SDL_GetTicksNS();
+ 	/* App windows first so popup parents exist before their popups. */
+ 	for (auto& it : _windows)
+ 	{
+@@ -1002,7 +1005,7 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 			parent = owner->window();
+ 			parentRect = owner->outerRect(); /* the SDL window's on-screen geometry */
+ 		}
+-		win.paint(fallbackFormat, parent, parentRect, legacy);
++		win.paint(fallbackFormat, parent, parentRect, legacy, pass, time);
+ 		if (clientTrackedDrag() && (win.localMoveActive() || win.loopEndPending()))
+ 			continue;
+ 		/* Adopt WM-refused geometry and update server. */
+@@ -1136,14 +1139,51 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 			parent = chosen->window();
+ 			parentRect = chosen->outerRect(); /* the SDL window's on-screen geometry */
+ 		}
+-		popup.paint(fallbackFormat, parent, parentRect, legacy);
++		popup.paint(fallbackFormat, parent, parentRect, legacy, pass, time);
+ 	}
+ 
+ 	/* All live windows now have real X11 handles: realize the server's z-order. */
+ 	applyZOrder();
++	if (paced)
++		refreshPresentClock(fallbackFormat);
+ 	return true;
+ }
+ 
++/* The display event only consumes existing damage. UPDATE owns reconciliation. */
++void SdlRail::presentPending(uint64_t eventTimeNs)
++{
++	railPlatformAcknowledgePresentEvent();
++	const auto time = SDL_GetTicksNS();
++	auto* log = WLog_Get(soleil::railPerformanceTag);
++	if (WLog_IsLevelActive(log, WLOG_DEBUG))
++		WLog_Print(log, WLOG_DEBUG, "3,%" PRIu64 ",0,%" PRIu64, time, time - eventTimeNs);
++
++	std::unique_lock lock(_windowsLock);
++	if (!_enabled)
++	{
++		railPlatformStopPresentClock();
++		return;
++	}
++	const auto format = _context->pixelFormat();
++	for (auto& [id, window] : _windows)
++		window.paintPending(format, soleil::RailPaintPass::Display, eventTimeNs);
++	refreshPresentClock(format);
++}
++
++/* Caller holds _windowsLock. */
++void SdlRail::refreshPresentClock(SDL_PixelFormat format)
++{
++	const bool pending =
++	    std::any_of(_windows.begin(), _windows.end(),
++	                [](const auto& entry) { return entry.second.hasPendingPresent(); });
++	if (!railPlatformSetPresentClock(pending) && pending)
++	{
++		const auto time = SDL_GetTicksNS();
++		for (auto& [id, window] : _windows)
++			window.paintPending(format, soleil::RailPaintPass::Unpaced, time);
++	}
++}
++
+ /* Caller holds _windowsLock (main thread). */
+ void SdlRail::applyZOrder()
+ {
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index d95babddb783..660c90d485ef 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -87,6 +87,7 @@ class SdlRail
+ 	/* Paint all RAIL windows from their own GFX or legacy frame. */
+ 	bool paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	           const std::vector<SDL_Rect>& damage);
++	void presentPending(uint64_t eventTimeNs);
+ 	[[nodiscard]] bool usesLegacyPrimary() const;
+ 	void beginLegacyPaint(const uint8_t* pixels, SDL_Point size);
+ 	void captureLegacyPrimary(const uint8_t* pixels, uint32_t pitch, SDL_Point size,
+@@ -158,6 +159,7 @@ class SdlRail
+ 	static UINT EndFrame(RdpgfxClientContext* context, const RDPGFX_END_FRAME_PDU* frame);
+ 	pcRdpgfxEndFrame _endFrame = nullptr;
+ 	uint64_t _perfEndFrameNs = 0;
++	void refreshPresentClock(SDL_PixelFormat format);
+ 	void syncLegacyLayouts(SDL_Point size); /* caller holds _windowsLock */
+ 	void legacyLayoutChanged();             /* caller holds _windowsLock */
+ 	bool translateToServerLocked(SDL_WindowID id, float& x, float& y);
+diff --git a/client/SDL/SDL3/sdl_rail_performance.hpp b/client/SDL/SDL3/sdl_rail_performance.hpp
+index 2236fe04a9f4..7648f6e70a39 100644
+--- a/client/SDL/SDL3/sdl_rail_performance.hpp
++++ b/client/SDL/SDL3/sdl_rail_performance.hpp
+@@ -7,6 +7,7 @@ namespace soleil
+ {
+ 	/* Numeric samples: kind, monotonic nanoseconds, local window ID, duration in nanoseconds.
+ 	 * Kind 1 is a successful SDL present. A duration of zero means no associated GFX frame.
+-	 * Kind 2 is an alpha scan and appends the scanned width and height. */
++	 * Kind 2 is an alpha scan and appends the scanned width and height.
++	 * Kind 3 is the SDL display event queue-to-dispatch time. */
+ 	inline constexpr const char* railPerformanceTag = CLIENT_TAG("sdl.rail.performance");
+ }
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index 7d55d049f5a8..1a94e25350de 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -47,6 +47,19 @@ void railPlatformSetCocoaOpacity([[maybe_unused]] SDL_Window* window,
+ {
+ }
+ 
++bool railPlatformSetPresentClock([[maybe_unused]] bool pending)
++{
++	return false;
++}
++
++void railPlatformAcknowledgePresentEvent()
++{
++}
++
++void railPlatformStopPresentClock()
++{
++}
++
+ std::optional<RailCocoaButtonPosition>
+ railPlatformCocoaButtonPosition([[maybe_unused]] const SDL_MouseButtonEvent& event)
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index dccf483052b6..2b02ab17e733 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -103,6 +103,10 @@ enum class RailCocoaResize
+ /* Set the Cocoa window and its drawable together before submitting a RAIL frame. */
+ void railPlatformSetCocoaOpacity(SDL_Window* window, SDL_Renderer* renderer, bool opaque,
+                                  bool shadow);
++/* One display clock for the Cocoa RemoteApp session. Main thread only. */
++[[nodiscard]] bool railPlatformSetPresentClock(bool pending);
++void railPlatformAcknowledgePresentEvent();
++void railPlatformStopPresentClock();
+ 
+ /* Place a window by its client rect where SDL cannot (Win32 native frame); false otherwise. */
+ bool railPlatformSetWindowRect(SDL_Window* window, const SDL_Rect& rect);
+diff --git a/client/SDL/SDL3/sdl_rail_platform_mac.mm b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+index 8fcd0e86d278..b9bfba9852c9 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_mac.mm
++++ b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+@@ -1,8 +1,10 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
+ #import <AppKit/AppKit.h>
++#import <QuartzCore/CADisplayLink.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ 
+ #include "sdl_rail_platform.hpp"
++#include "sdl_rail_present.hpp"
+ #include "sdl_utils.hpp"
+ 
+ #include <cmath>
+@@ -274,3 +276,62 @@ void railPlatformSetCocoaOpacity(SDL_Window* window, SDL_Renderer* renderer, boo
+ 	native.hasShadow = shadow;
+ 	metal.opaque = opaque;
+ }
++
++static soleil::RailPresentEvent railPresentEvent;
++static CADisplayLink* railDisplayLink;
++static NSScreen* railDisplayScreen;
++
++@interface FreeRDPRailDisplayTarget : NSObject
++- (void)tick:(CADisplayLink*)link;
++@end
++
++@implementation FreeRDPRailDisplayTarget
++- (void)tick:(__unused CADisplayLink*)link
++{
++	(void)railPresentEvent.queue([]()
++	{
++		SDL_Event event{};
++		event.type = SDL_EVENT_USER_PRESENT;
++		return SDL_PushEvent(&event);
++	});
++}
++@end
++
++bool railPlatformSetPresentClock(bool pending)
++{
++	if (!pending)
++	{
++		railDisplayLink.paused = YES;
++		return true;
++	}
++	if (@available(macOS 14.0, *))
++	{
++		NSScreen* screen = NSApp.keyWindow.screen ?: NSScreen.mainScreen;
++		if (!railDisplayLink || ![railDisplayScreen isEqual:screen])
++		{
++			[railDisplayLink invalidate];
++			railDisplayScreen = screen;
++			railDisplayLink = [screen displayLinkWithTarget:[FreeRDPRailDisplayTarget new]
++			                                       selector:@selector(tick:)];
++			railDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
++			[railDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
++		}
++		railDisplayLink.paused = NO;
++		return railDisplayLink != nil;
++	}
++	return false;
++}
++
++void railPlatformAcknowledgePresentEvent()
++{
++	railPresentEvent.consume();
++}
++
++void railPlatformStopPresentClock()
++{
++	[railDisplayLink invalidate];
++	railDisplayLink = nil;
++	railDisplayScreen = nil;
++	SDL_FlushEvent(SDL_EVENT_USER_PRESENT);
++	railPresentEvent.consume();
++}
+diff --git a/client/SDL/SDL3/sdl_rail_present.hpp b/client/SDL/SDL3/sdl_rail_present.hpp
+new file mode 100644
+index 000000000000..94be2a3a86d6
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_present.hpp
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace soleil
++{
++	enum class RailPaintPass
++	{
++		Unpaced,
++		Update,
++		Display
++	};
++
++	class RailPresentEvent
++	{
++	public:
++		template <class Push>
++		bool queue(Push push)
++		{
++			if (_queued.exchange(true))
++				return false;
++			if (push())
++				return true;
++			consume(); /* Queue failure must not disable future display ticks. */
++			return false;
++		}
++
++		void consume() { _queued.store(false); }
++
++	private:
++		std::atomic_bool _queued{ false };
++	};
++
++	class RailPresentCadence
++	{
++	public:
++		[[nodiscard]] bool permits(RailPaintPass pass, bool first, bool resizing,
++		                           bool foreground, uint64_t now) const
++		{
++			if (pass == RailPaintPass::Unpaced || first || resizing)
++				return true;
++			if (pass == RailPaintPass::Update)
++				return false;
++			/* One submission every two 60 Hz ticks. At 50 and 40 Hz this is 25 and 20 fps. */
++			constexpr uint64_t backgroundIntervalNs = 33'000'000;
++			return foreground || _lastPresent == 0 ||
++			       (now >= _lastPresent && now - _lastPresent >= backgroundIntervalNs);
++		}
++
++		void submitted(uint64_t now) { _lastPresent = now; }
++
++	private:
++		uint64_t _lastPresent = 0;
++	};
++}
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 83c871b84ddb..6f05b4a7ee0d 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -569,7 +569,10 @@ void SdlRailWindow::releaseWindow()
+ 	_gfxPresented = false;
+ 	_gfxAlpha = {};
+ 	_gfxAlphaBacking = {};
++	_appliedOpacity.reset();
+ 	_paintVisibility = {};
++	_presentCadence = {};
++	_presentPending = false;
+ 	_legacyPresented = false;
+ 	_legacyDirty = true;
+ 	_needsFullBlit = true;
+@@ -1759,8 +1762,10 @@ bool SdlRailWindow::effectivelyMaximized() const
+ }
+ 
+ bool SdlRailWindow::paint(SDL_PixelFormat fallbackFormat, SDL_Window* parent,
+-                          const SDL_Rect& parentRect, bool legacy)
++                          const SDL_Rect& parentRect, bool legacy, soleil::RailPaintPass pass,
++                          uint64_t time)
+ {
++	_presentPending = false;
+ 	if (!reconcile(parent, parentRect, legacy))
+ 		return false;
+ 
+@@ -1768,31 +1773,9 @@ bool SdlRailWindow::paint(SDL_PixelFormat fallbackFormat, SDL_Window* parent,
+ 	bool ready = false;
+ 	{
+ 		std::unique_lock lock(_gfxLock);
+-		if (railPlatformCaps().kind == RailPlatformKind::Cocoa)
+-		{
+-			const bool initial = !_gfxPresented && !_legacyPresented && !_mapped;
+-			auto flags = SDL_GetWindowFlags(_win->window());
+-			if (_minState.rail)
+-				flags |= SDL_WINDOW_MINIMIZED;
+-			switch (_paintVisibility.evaluate(flags, initial))
+-			{
+-				case soleil::RailPaintVisibility::Action::Skip:
+-					return true;
+-				case soleil::RailPaintVisibility::Action::Redraw:
+-					_needsFullBlit = true;
+-					_legacyDirty = true;
+-					if (_hasGfx)
+-						_gfxDamage.assign(1, SDL_Rect{ 0, 0, static_cast<int>(_gfxW),
+-						                               static_cast<int>(_gfxH) });
+-					break;
+-				case soleil::RailPaintVisibility::Action::Paint:
+-					break;
+-			}
+-		}
+-		if (_hasGfx)
+-			ok = paintGfx(fallbackFormat);
+-		else if (legacy)
+-			ok = paintLegacy();
++		if (!preparePaintVisibility())
++			return true;
++		ok = paintContent(fallbackFormat, pass, time);
+ 		ready = _hasGfx || !legacy ? _gfxPresented : _legacyPresented;
+ 	}
+ 
+@@ -1821,6 +1804,51 @@ bool SdlRailWindow::paint(SDL_PixelFormat fallbackFormat, SDL_Window* parent,
+ 	return ok;
+ }
+ 
++/* Caller holds _gfxLock. */
++bool SdlRailWindow::preparePaintVisibility()
++{
++	if (railPlatformCaps().kind != RailPlatformKind::Cocoa)
++		return true;
++	const bool initial = !_gfxPresented && !_legacyPresented && !_mapped;
++	auto flags = SDL_GetWindowFlags(_win->window());
++	if (_minState.rail)
++		flags |= SDL_WINDOW_MINIMIZED;
++	const auto action = _paintVisibility.evaluate(flags, initial);
++	if (action == soleil::RailPaintVisibility::Action::Redraw)
++	{
++		_needsFullBlit = true;
++		_legacyDirty = true;
++		if (_hasGfx)
++			_gfxDamage.assign(1, SDL_Rect{ 0, 0, static_cast<int>(_gfxW),
++			                               static_cast<int>(_gfxH) });
++	}
++	return action != soleil::RailPaintVisibility::Action::Skip;
++}
++
++bool SdlRailWindow::paintContent(SDL_PixelFormat format, soleil::RailPaintPass pass, uint64_t time)
++{
++	if (_hasGfx)
++		return paintGfx(format, pass, time);
++	return !_legacyMode || paintLegacy(pass, time);
++}
++
++void SdlRailWindow::paintPending(SDL_PixelFormat format, soleil::RailPaintPass pass, uint64_t time)
++{
++	if (!std::exchange(_presentPending, false))
++		return;
++	std::unique_lock lock(_gfxLock);
++	if (_win && _visible && !_deleted && preparePaintVisibility())
++		(void)paintContent(format, pass, time);
++}
++
++bool SdlRailWindow::permitPresent(soleil::RailPaintPass pass, uint64_t time, bool first,
++                                 bool resizing)
++{
++	const bool foreground = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_INPUT_FOCUS) != 0;
++	_presentPending = !_presentCadence.permits(pass, first, resizing, foreground, time);
++	return !_presentPending;
++}
++
+ void SdlRailWindow::clearResizeFrameWait()
+ {
+ 	_resizeAnchorRight = false;
+@@ -1862,15 +1890,11 @@ void SdlRailWindow::prepareGfxOpacity(int width, int height, bool localResize)
+ 	if (update.arm)
+ 		(void)sdl_push_update_after(soleil::RailAlphaState::stableMs + 1);
+ 	if (update.apply)
+-	{
+-		const bool opaque = _gfxAlpha.opaque();
+-		railPlatformSetCocoaOpacity(_win->window(), _win->renderer(), opaque, opaque);
+ 		_needsFullBlit = true;
+-	}
+ }
+ 
+ /* Caller holds _gfxLock. Blits the window-mapped GFX surface via the shared SdlWindow path. */
+-bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
++bool SdlRailWindow::paintGfx(SDL_PixelFormat format, soleil::RailPaintPass pass, uint64_t time)
+ {
+ 	if (holdForPlacement())
+ 		return true;
+@@ -1958,6 +1982,8 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		         static_cast<uint32_t>(_id));
+ 		return true;
+ 	}
++	if (!permitPresent(pass, time, !_gfxPresented, localResize))
++		return true;
+ 
+ 	/* Gate popup mapping until initial content is presented to prevent black flash. */
+ 	if (_isPopup && !_gfxPresented && (_gfxW > 0) && (_gfxH > 0))
+@@ -2009,6 +2035,13 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		return false;
+ 	}
+ 
++	if (cocoa && _appliedOpacity != _gfxAlpha.opaque())
++	{
++		const bool opaque = _gfxAlpha.opaque();
++		railPlatformSetCocoaOpacity(_win->window(), _win->renderer(), opaque, opaque);
++		_appliedOpacity = opaque;
++	}
++
+ 	/* Content blits at the inset offset; the ring outside it is the transparent resize band. */
+ 	if (localResize)
+ 	{
+@@ -2022,7 +2055,8 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		const bool showDashes = _localMoveActive && _localMoveIsResize;
+ 		/* Only fill revealed area during resize, not move drag. */
+ 		const bool fillRevealed = showDashes || awaitingServerResize;
+-		logPresent(_win->paintResizeFrame(s, off, !_gfxDamage.empty(), bi, fillRevealed, showDashes));
++		logPresent(_win->paintResizeFrame(s, off, !_gfxDamage.empty(), bi, fillRevealed, showDashes),
++		           time);
+ 	}
+ 	else
+ 	{
+@@ -2107,7 +2141,7 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 			std::ignore = _win->drawRects(s, dst, _gfxDamage);
+ 		}
+ 
+-		logPresent(_win->updateSurface());
++		logPresent(_win->updateSurface(), time);
+ 		_gfxPresented = true; /* First frame rendered; paint() may map the window. */
+ 		commitPlacement();
+ 	}
+@@ -2137,15 +2171,16 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 	return true;
+ }
+ 
+-void SdlRailWindow::logPresent(bool presented)
++void SdlRailWindow::logPresent(bool presented, uint64_t scheduledAt)
+ {
+ 	if (!presented)
+ 		return;
+ 	const uint64_t end = std::exchange(_gfxEndFrameNs, 0);
++	const auto now = SDL_GetTicksNS();
++	_presentCadence.submitted(scheduledAt);
+ 	auto* log = WLog_Get(soleil::railPerformanceTag);
+ 	if (!WLog_IsLevelActive(log, WLOG_DEBUG))
+ 		return;
+-	const auto now = SDL_GetTicksNS();
+ 	WLog_Print(log, WLOG_DEBUG, "1,%" PRIu64 ",%" PRIu32 ",%" PRIu64, now, sdlId(),
+ 	           end != 0 ? now - end : 0);
+ }
+@@ -2164,7 +2199,7 @@ int SdlRailWindow::hitAt(float x, float y) const
+ 	if (!_win || !_hasGfx || _gfxBuffer.empty() || _localMoveActive)
+ 		return 1;
+ 	const bool cocoa = railPlatformCaps().kind == RailPlatformKind::Cocoa;
+-	if (cocoa && _gfxAlpha.opaque())
++	if (cocoa && _appliedOpacity.value_or(false))
+ 		return 1;
+ 	/* Window units -> window pixels, which are the surface's pixels (see railScale()). */
+ 	const float density = SDL_GetWindowPixelDensity(_win->window());
+@@ -2217,13 +2252,8 @@ void SdlRailWindow::hideLegacyFrame()
+ 	}
+ }
+ 
+-bool SdlRailWindow::paintLegacy()
++bool SdlRailWindow::paintLegacy(soleil::RailPaintPass pass, uint64_t time)
+ {
+-	if (railPlatformCaps().kind == RailPlatformKind::Cocoa && _gfxAlpha.opaque())
+-	{
+-		railPlatformSetCocoaOpacity(_win->window(), _win->renderer(), false, true);
+-		_gfxAlpha = {};
+-	}
+ 	const bool transparent = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_TRANSPARENT) != 0;
+ 	if (!SDL_RectsEqual(&_legacyLayout.window, &_windowRect) ||
+ 	    !railLegacyCanPresent(transparent, _windowRect, _legacyValid))
+@@ -2239,6 +2269,14 @@ bool SdlRailWindow::paintLegacy()
+ 		return false;
+ 	if (!_legacyDirty && !_pendingRel && ww == _lastWinW && wh == _lastWinH)
+ 		return true;
++	if (!permitPresent(pass, time, !_legacyPresented, _localMoveActive && _localMoveIsResize))
++		return true;
++	if (_appliedOpacity)
++	{
++		railPlatformSetCocoaOpacity(_win->window(), _win->renderer(), false, true);
++		_appliedOpacity.reset();
++		_gfxAlpha = {};
++	}
+ 
+ 	const auto canvas = _legacyLayout.canvas;
+ 	SDL_Surface* image = SDL_CreateSurfaceFrom(canvas.w, canvas.h, SDL_PIXELFORMAT_BGRA32,
+@@ -2267,7 +2305,7 @@ bool SdlRailWindow::paintLegacy()
+ 		return false;
+ 	}
+ 
+-	logPresent(_win->updateSurface());
++	logPresent(_win->updateSurface(), time);
+ 	commitPlacement();
+ 	if (!_legacyPresented)
+ 	{
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index f0ab1decb104..4352af47b760 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -33,6 +33,7 @@
+ #include "soleil_rail_icon.hpp"
+ #include "sdl_rail_alpha.hpp"
+ #include "sdl_rail_legacy.hpp"
++#include "sdl_rail_present.hpp"
+ #include "sdl_rail_visibility.hpp"
+ 
+ class SdlWindow;
+@@ -263,15 +264,20 @@ class SdlRailWindow
+ 	/* Create/move/show the local SDL window to match pending state; popups use parent+rect. */
+ 	bool reconcile(SDL_Window* parent, const SDL_Rect& parentRect, bool legacy = false);
+ 	bool paint(SDL_PixelFormat fallbackFormat, SDL_Window* parent, const SDL_Rect& parentRect,
+-	           bool legacy);
++	           bool legacy, soleil::RailPaintPass pass, uint64_t time);
++	[[nodiscard]] bool hasPendingPresent() const { return _presentPending; }
++	void paintPending(SDL_PixelFormat format, soleil::RailPaintPass pass, uint64_t time);
+ 	/* Click-through: 1 when the pixel under window-local point x,y (SDL window units) is drawn,
+ 	 * 0 when it shows nothing (fully transparent or outside the visible region), -1 when the
+ 	 * window is busy and nothing should change. Main thread. */
+ 	[[nodiscard]] int hitAt(float x, float y) const;
+ 
+   private:
+-	void logPresent(bool presented);
++	void logPresent(bool presented, uint64_t scheduledAt);
+ 	void prepareGfxOpacity(int width, int height, bool localResize);
++	bool preparePaintVisibility();
++	bool permitPresent(soleil::RailPaintPass pass, uint64_t time, bool first, bool resizing);
++	bool paintContent(SDL_PixelFormat format, soleil::RailPaintPass pass, uint64_t time);
+ 	/* One maximize/minimize state pair: local (sent to server), server-reported, pending apply. */
+ 	struct StateSync
+ 	{
+@@ -307,9 +313,9 @@ class SdlRailWindow
+ 	[[nodiscard]] SDL_Rect targetOuterRect() const; /* caller holds _gfxLock */
+ 	void clearResizeFrameWait();                    /* caller holds _gfxLock */
+ 	bool create(SDL_Window* parent, const SDL_Rect& parentRect);
+-	bool paintGfx(SDL_PixelFormat format);
++	bool paintGfx(SDL_PixelFormat format, soleil::RailPaintPass pass, uint64_t time);
+ 	[[nodiscard]] bool gfxFrameDiagnostics() const;  /* caller holds _gfxLock */
+-	bool paintLegacy();                               /* caller holds _gfxLock */
++	bool paintLegacy(soleil::RailPaintPass pass, uint64_t time); /* caller holds _gfxLock */
+ 	[[nodiscard]] bool hitLegacy(SDL_FPoint p) const; /* caller holds _gfxLock */
+ 	void hideLegacyFrame();                           /* caller holds _gfxLock */
+ 	void placeRequested();
+@@ -439,7 +445,10 @@ class SdlRailWindow
+ 	soleil::RailAlphaState _gfxAlpha;
+ 	SDL_Point _gfxAlphaBacking{};
+ 	bool _gfxAlphaMaximized = false;
++	std::optional<bool> _appliedOpacity;
+ 	soleil::RailPaintVisibility _paintVisibility;
++	soleil::RailPresentCadence _presentCadence;
++	bool _presentPending = false; /* main thread only */
+ 	/* Regions changed since last paint. Guarded by _gfxLock. */
+ 	std::vector<SDL_Rect> _gfxDamage;
+ 	/* Pixel dimensions at last presentation. */
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 54d377b8f87e..9ec0f5f36e3c 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -408,6 +408,7 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_USER_RETRY_DIALOG);
+ 			EV_CASE_STR(SDL_EVENT_USER_SCARD_RESULT);
+ 			EV_CASE_STR(SDL_EVENT_USER_UPDATE);
++			EV_CASE_STR(SDL_EVENT_USER_PRESENT);
+ 			EV_CASE_STR(SDL_EVENT_USER_CREATE_WINDOWS);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_RESIZEABLE);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_FULLSCREEN);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index ac0d38dfae3a..8d4fdfada592 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -58,6 +58,7 @@ enum
+ 	SDL_EVENT_USER_SYSTEM_SHORTCUT,
+ 	SDL_EVENT_USER_RAIL_NATIVE_UP,
+ 	SDL_EVENT_USER_RAIL_UP_TIMEOUT,
++	SDL_EVENT_USER_PRESENT,
+ 	SDL_EVENT_USER_RETRY_DIALOG,
+ 
+ 	SDL_EVENT_USER_CERT_RESULT,
+diff --git a/client/SDL/SDL3/test/TestSoleilRailPresent.cpp b/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+new file mode 100644
+index 000000000000..d9abd7996242
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../sdl_rail_present.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++static void require(bool condition, const char* message)
++{
++	if (!condition)
++	{
++		std::fprintf(stderr, "%s\n", message);
++		std::exit(EXIT_FAILURE);
++	}
++}
++
++int main()
++{
++	soleil::RailPresentEvent event;
++	int pushed = 0;
++	const auto push = [&] { return ++pushed != 2; };
++	require(event.queue(push), "the first display callback posts an event");
++	require(!event.queue(push) && pushed == 1, "coalesce until the main loop consumes the event");
++	event.consume();
++	require(!event.queue(push) && pushed == 2, "report a failed event insertion");
++	require(event.queue(push) && pushed == 3, "a failed insertion must allow the next callback");
++
++	using Pass = soleil::RailPaintPass;
++	soleil::RailPresentCadence cadence;
++	require(!cadence.permits(Pass::Update, false, false, true, 1),
++	        "ordinary updates wait for a display tick");
++	require(cadence.permits(Pass::Update, true, false, false, 1),
++	        "the first frame is presented directly");
++	require(cadence.permits(Pass::Update, false, true, false, 1),
++	        "ongoing local resize is presented directly");
++	require(cadence.permits(Pass::Unpaced, false, false, false, 1),
++	        "clients without a display clock may present immediately");
++	constexpr uint64_t start = 1'000'000'000;
++	require(cadence.permits(Pass::Display, false, false, false, start),
++	        "a due background window consumes a display tick");
++	cadence.submitted(start);
++	require(!cadence.permits(Pass::Display, false, false, false, start + 16'667'000),
++	        "the next beat is too soon for a background window");
++	require(cadence.permits(Pass::Display, false, false, true, start + 16'667'000),
++	        "the active window can render at each beat");
++	require(cadence.permits(Pass::Display, false, false, false, start + 33'334'000),
++	        "the second beat is due for a background window");
++	require(!cadence.permits(Pass::Display, false, false, false, start - 1),
++	        "an earlier queued tick cannot bypass the background interval");
++}

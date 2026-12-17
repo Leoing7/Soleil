@@ -1,0 +1,97 @@
+From 2574c91a5500ced9ad5679a010661d99d1cea457 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:39:41 +0800
+Subject: [PATCH 097/100] Acknowledge GFX frames with queueDepth unavailable
+ again
+
+MS-RDPEGFX counts queueDepth in bytes of graphics messages not yet
+processed. 5a10c0c sent the number of paint batches waiting to be drawn,
+which a server reads as a few bytes. Every acknowledgement now says
+QUEUE_DEPTH_UNAVAILABLE (0); the suspend value 0xFFFFFFFF is untouched and
+the paint backlog stays a debug-level diagnostic.
+---
+ client/SDL/SDL3/sdl_context.cpp | 65 ++++++++++++---------------------
+ 1 file changed, 24 insertions(+), 41 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index dc3421323e66..3cfe12203cf6 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -307,53 +307,36 @@ BOOL SdlContext::authenticateEx(freerdp* instance, char** username, char** passw
+  * Set all configuration options to support and load channels here. */
+ static UINT32 sdl_gfx_queue_depth(RdpgfxClientContext* gfx)
+ {
++	/* MS-RDPEGFX defines queueDepth as the bytes of graphics messages not yet processed. The
++	 * client only knows how many paint batches wait to be drawn, which is a different unit (a
++	 * server would read "2" as two bytes), so every acknowledgement says "unavailable" (0).
++	 * The backlog stays a client-side diagnostic in the log. */
+ 	WINPR_ASSERT(gfx);
+ 	auto gdi = static_cast<rdpGdi*>(gfx->custom);
+-	if (!gdi || !gdi->context)
+-		return QUEUE_DEPTH_UNAVAILABLE;
+-	auto sdl = get_context(gdi->context);
+-	if (!sdl)
+-		return QUEUE_DEPTH_UNAVAILABLE;
+-	/* EndFrame has already posted the frame being acknowledged; only frames queued
+-	 * behind it are a backlog. Nothing behind it reports "unavailable", as before. */
+-	const auto pending = sdl->gfxQueueDepth();
+-	const UINT32 depth = (pending > 1) ? pending - 1 : QUEUE_DEPTH_UNAVAILABLE;
+-
+-	/* Soleil diagnostic: ~/Library/Application Support/Soleil/gfx-queue-depth = "off" never
+-	 * reports a backlog (as upstream FreeRDP); acknowledgements with a backlog are counted. */
+-	static int enabled = -1;
+-	static uint64_t acks = 0;
+-	static uint64_t withBacklog = 0;
+-	static uint64_t lastLog = 0;
+-	if (enabled < 0)
+-	{
+-		enabled = 1;
+-		if (const char* home = getenv("HOME"))
+-		{
+-			std::string path = std::string(home) + "/Library/Application Support/Soleil/gfx-queue-depth";
+-			if (FILE* fp = fopen(path.c_str(), "r"))
++	auto sdl = (gdi && gdi->context) ? get_context(gdi->context) : nullptr;
++	if (sdl)
++	{
++		static uint64_t acks = 0;
++		static uint64_t withBacklog = 0;
++		static uint64_t lastLog = 0;
++		/* EndFrame has already posted the frame being acknowledged; only frames queued
++		 * behind it are a backlog. */
++		const auto pending = sdl->gfxQueueDepth();
++		acks++;
++		if (pending > 1)
++		{
++			withBacklog++;
++			const uint64_t now = SDL_GetTicks();
++			if (now - lastLog >= 1000)
+ 			{
+-				char buf[16] = {};
+-				if (fgets(buf, sizeof(buf), fp) && (strncmp(buf, "off", 3) == 0))
+-					enabled = 0;
+-				(void)fclose(fp);
++				lastLog = now;
++				WLog_DBG(CLIENT_TAG("SDL"),
++				         "paint backlog %" PRIu32 " batches (acks %" PRIu64 ", with backlog %" PRIu64 ")",
++				         pending - 1, acks, withBacklog);
+ 			}
+ 		}
+-		WLog_WARN(CLIENT_TAG("SDL"), "SOLEIL_GFX_QUEUE_DEPTH reporting %s", enabled ? "on" : "off");
+-	}
+-	acks++;
+-	if (depth != QUEUE_DEPTH_UNAVAILABLE)
+-		withBacklog++;
+-	const uint64_t now = SDL_GetTicks();
+-	if ((depth != QUEUE_DEPTH_UNAVAILABLE) && (now - lastLog >= 1000))
+-	{
+-		lastLog = now;
+-		WLog_WARN(CLIENT_TAG("SDL"),
+-		          "SOLEIL_GFX_QUEUE_DEPTH backlog %" PRIu32 " (acks %" PRIu64 ", with backlog %" PRIu64
+-		          ", %s)",
+-		          depth, acks, withBacklog, enabled ? "sent" : "not sent");
+ 	}
+-	return enabled ? depth : QUEUE_DEPTH_UNAVAILABLE;
++	return QUEUE_DEPTH_UNAVAILABLE;
+ }
+ 
+ /* Runs in addition to sdl_OnChannelConnectedEventHandler and only adds the optional

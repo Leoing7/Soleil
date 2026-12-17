@@ -1,0 +1,593 @@
+From 9bfff1326b10910886aba7b7abae76aaa6bbdad7 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:07:57 +0800
+Subject: [PATCH 094/100] Add ProRDP H.264 diagnostics: frame dump, stale-pixel
+ check, frame_num gap watch
+
+SOLEIL_H264_DIAG (or ~/Library/Application Support/Soleil/h264-diag) = measure | full:
+measure decodes every AVC420 frame in full, counts changed pixels outside the
+frame regionRects and writes the raw bitstream to ~/Library/Logs/Soleil/
+h264-dump-<pid>.264 (Annex B, capped at 400 MB); full also copies the whole
+decoded frame. The frame_num watch (on by default, SOLEIL_H264_RECOVER=0 turns
+it off) logs gaps and asks the server for a redraw at most every 250 ms.
+~/Library/Application Support/Soleil/gfx-queue-depth = off stops reporting the
+presentation backlog in frame acknowledgements.
+
+ProRDP drops encoded H.264 frames at Retina size and ignores Refresh Rect and
+Suppress Output, so the redraw request does not recover; Progressive avoids it.
+---
+ client/SDL/SDL3/sdl_context.cpp |  38 ++-
+ libfreerdp/gdi/gfx.c            | 479 +++++++++++++++++++++++++++++++-
+ 2 files changed, 509 insertions(+), 8 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 3b42979f37a3..dc3421323e66 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -317,7 +317,43 @@ static UINT32 sdl_gfx_queue_depth(RdpgfxClientContext* gfx)
+ 	/* EndFrame has already posted the frame being acknowledged; only frames queued
+ 	 * behind it are a backlog. Nothing behind it reports "unavailable", as before. */
+ 	const auto pending = sdl->gfxQueueDepth();
+-	return (pending > 1) ? pending - 1 : QUEUE_DEPTH_UNAVAILABLE;
++	const UINT32 depth = (pending > 1) ? pending - 1 : QUEUE_DEPTH_UNAVAILABLE;
++
++	/* Soleil diagnostic: ~/Library/Application Support/Soleil/gfx-queue-depth = "off" never
++	 * reports a backlog (as upstream FreeRDP); acknowledgements with a backlog are counted. */
++	static int enabled = -1;
++	static uint64_t acks = 0;
++	static uint64_t withBacklog = 0;
++	static uint64_t lastLog = 0;
++	if (enabled < 0)
++	{
++		enabled = 1;
++		if (const char* home = getenv("HOME"))
++		{
++			std::string path = std::string(home) + "/Library/Application Support/Soleil/gfx-queue-depth";
++			if (FILE* fp = fopen(path.c_str(), "r"))
++			{
++				char buf[16] = {};
++				if (fgets(buf, sizeof(buf), fp) && (strncmp(buf, "off", 3) == 0))
++					enabled = 0;
++				(void)fclose(fp);
++			}
++		}
++		WLog_WARN(CLIENT_TAG("SDL"), "SOLEIL_GFX_QUEUE_DEPTH reporting %s", enabled ? "on" : "off");
++	}
++	acks++;
++	if (depth != QUEUE_DEPTH_UNAVAILABLE)
++		withBacklog++;
++	const uint64_t now = SDL_GetTicks();
++	if ((depth != QUEUE_DEPTH_UNAVAILABLE) && (now - lastLog >= 1000))
++	{
++		lastLog = now;
++		WLog_WARN(CLIENT_TAG("SDL"),
++		          "SOLEIL_GFX_QUEUE_DEPTH backlog %" PRIu32 " (acks %" PRIu64 ", with backlog %" PRIu64
++		          ", %s)",
++		          depth, acks, withBacklog, enabled ? "sent" : "not sent");
++	}
++	return enabled ? depth : QUEUE_DEPTH_UNAVAILABLE;
+ }
+ 
+ /* Runs in addition to sdl_OnChannelConnectedEventHandler and only adds the optional
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index 0fb8b7f4fe68..595a1589458c 100644
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -21,6 +21,12 @@
+ 
+ #include <freerdp/config.h>
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <freerdp/codec/yuv.h>
++#include <unistd.h>
++
+ #include "../core/update.h"
+ #include "../codec/h264.h"
+ 
+@@ -31,6 +37,7 @@
+ #include <freerdp/api.h>
+ #include <freerdp/log.h>
+ #include <freerdp/gdi/gfx.h>
++#include <freerdp/settings.h>
+ #include <freerdp/gdi/region.h>
+ #include <freerdp/utils/gfx.h>
+ #include <math.h>
+@@ -754,6 +761,448 @@ fail:
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
++
++/* Soleil H.264 drag-corruption diagnostic.
++ * SOLEIL_H264_DIAG (or the first line of ~/Library/Application Support/Soleil/h264-diag):
++ *   measure: decode every AVC420 frame in full into a scratch buffer, count pixels outside the
++ *            frame's regionRects that differ from what is on the surface (pixels the normal path
++ *            would leave stale), then copy only the regionRects as usual.
++ *   full:    same measurement, then copy the whole decoded frame and invalidate the surface. */
++static int soleil_h264_diag_mode(void)
++{
++	static int mode = -1;
++	if (mode >= 0)
++		return mode;
++	mode = 0;
++	char buf[32] = { 0 };
++	const char* value = getenv("SOLEIL_H264_DIAG");
++	if (!value)
++	{
++		const char* home = getenv("HOME");
++		if (home)
++		{
++			char path[1024] = { 0 };
++			(void)snprintf(path, sizeof(path), "%s/Library/Application Support/Soleil/h264-diag",
++			               home);
++			FILE* fp = fopen(path, "r");
++			if (fp)
++			{
++				if (fgets(buf, sizeof(buf), fp))
++					value = buf;
++				(void)fclose(fp);
++			}
++		}
++	}
++	if (value)
++	{
++		if (strncmp(value, "full", 4) == 0)
++			mode = 2;
++		else if (strncmp(value, "measure", 7) == 0)
++			mode = 1;
++	}
++	WLog_WARN(TAG, "SOLEIL_H264_DIAG mode=%d", mode);
++	return mode;
++}
++
++typedef struct
++{
++	const gdiGfxSurface* surface;
++	BYTE* scratch;
++	size_t scratchSize;
++	BYTE* mask;
++	size_t maskSize;
++	UINT64 frames;
++	UINT64 staleFrames;
++	UINT64 stalePixels;
++	UINT64 maxStale;
++	UINT64 lastLog;
++	UINT32 logs;
++} SOLEIL_H264_DIAG;
++
++static SOLEIL_H264_DIAG g_h264diag = { 0 };
++
++WINPR_ATTR_NODISCARD
++static INT32 soleil_avc420_diag(gdiGfxSurface* surface, const RDPGFX_AVC420_BITMAP_STREAM* bs,
++                                int mode)
++{
++	SOLEIL_H264_DIAG* d = &g_h264diag;
++	const RDPGFX_H264_METABLOCK* meta = &bs->meta;
++	const size_t size = 1ull * surface->scanline * surface->height;
++	const size_t pixels = 1ull * surface->width * surface->height;
++	if ((d->surface != surface) || (d->scratchSize < size))
++	{
++		BYTE* scratch = winpr_aligned_malloc(size, 32);
++		if (!scratch)
++			return -1;
++		/* start from what is on screen so a frame without output compares equal */
++		memcpy(scratch, surface->data, size);
++		winpr_aligned_free(d->scratch);
++		d->scratch = scratch;
++		d->scratchSize = size;
++		d->surface = surface;
++	}
++	if (d->maskSize < pixels)
++	{
++		BYTE* mask = realloc(d->mask, pixels);
++		if (!mask)
++			return -1;
++		d->mask = mask;
++		d->maskSize = pixels;
++	}
++	{
++		/* raw AVC420 bitstream, Annex B, for offline decoding with ffmpeg */
++		static FILE* dump = NULL;
++		static BOOL tried = FALSE;
++		static UINT64 dumped = 0;
++		if (!tried)
++		{
++			tried = TRUE;
++			const char* home = getenv("HOME");
++			if (home)
++			{
++				char path[1024] = { 0 };
++				(void)snprintf(path, sizeof(path), "%s/Library/Logs/Soleil/h264-dump-%d.264", home,
++				               (int)getpid());
++				dump = fopen(path, "wb");
++				WLog_WARN(TAG, "SOLEIL_H264_DIAG dumping bitstream to %s", path);
++			}
++		}
++		if (dump && (dumped < 400ull * 1024 * 1024))
++		{
++			dumped += fwrite(bs->data, 1, bs->length, dump);
++			(void)fflush(dump);
++		}
++	}
++	H264_CONTEXT* h264 = surface->h264;
++	const INT32 rc = avc420_decompress(h264, bs->data, bs->length, d->scratch, surface->format,
++	                                   surface->scanline, surface->width, surface->height,
++	                                   meta->regionRects, meta->numRegionRects);
++	if (rc < 0)
++		return rc;
++	const UINT32 W = MIN(surface->width, h264->YUVWidth);
++	const UINT32 H = MIN(surface->height, h264->YUVHeight);
++	if ((W == 0) || (H == 0))
++		return rc;
++	static UINT32 lastYW = 0;
++	static UINT32 lastYH = 0;
++	if ((lastYW != h264->YUVWidth) || (lastYH != h264->YUVHeight))
++	{
++		lastYW = h264->YUVWidth;
++		lastYH = h264->YUVHeight;
++		WLog_WARN(TAG, "SOLEIL_H264_DIAG decoded picture %" PRIu32 "x%" PRIu32
++		          ", surface %" PRIu32 "x%" PRIu32 ", mode %d",
++		          lastYW, lastYH, surface->width, surface->height, mode);
++	}
++	const RECTANGLE_16 all = { 0, 0, (UINT16)W, (UINT16)H };
++	const BYTE* planes[3] = { h264->pYUVData[0], h264->pYUVData[1], h264->pYUVData[2] };
++	if (!yuv420_context_decode(h264->yuv, planes, h264->iStride, h264->YUVHeight,
++	                           surface->format, d->scratch, surface->scanline, &all, 1))
++		return -1;
++
++	memset(d->mask, 0, pixels);
++	UINT32 rl = UINT32_MAX;
++	UINT32 rt = UINT32_MAX;
++	UINT32 rr = 0;
++	UINT32 rb = 0;
++	for (UINT32 i = 0; i < meta->numRegionRects; i++)
++	{
++		const RECTANGLE_16* r = &meta->regionRects[i];
++		for (UINT32 y = r->top; y < r->bottom; y++)
++			memset(d->mask + 1ull * y * surface->width + r->left, 1, r->right - r->left);
++		rl = MIN(rl, r->left);
++		rt = MIN(rt, r->top);
++		rr = MAX(rr, r->right);
++		rb = MAX(rb, r->bottom);
++	}
++	const UINT32 bpp = FreeRDPGetBytesPerPixel(surface->format);
++	UINT64 stale = 0;
++	UINT32 sl = UINT32_MAX;
++	UINT32 st = UINT32_MAX;
++	UINT32 sr = 0;
++	UINT32 sb = 0;
++	for (UINT32 y = 0; y < H; y++)
++	{
++		const BYTE* a = d->scratch + 1ull * y * surface->scanline;
++		const BYTE* b = surface->data + 1ull * y * surface->scanline;
++		const BYTE* m = d->mask + 1ull * y * surface->width;
++		for (UINT32 x = 0; x < W; x++)
++		{
++			if (m[x])
++				continue;
++			const BYTE* pa = a + 1ull * x * bpp;
++			const BYTE* pb = b + 1ull * x * bpp;
++			if ((abs(pa[0] - pb[0]) > 32) || (abs(pa[1] - pb[1]) > 32) ||
++			    (abs(pa[2] - pb[2]) > 32))
++			{
++				stale++;
++				sl = MIN(sl, x);
++				st = MIN(st, y);
++				sr = MAX(sr, x + 1);
++				sb = MAX(sb, y + 1);
++			}
++		}
++	}
++	d->frames++;
++	if (stale > 0)
++	{
++		d->staleFrames++;
++		d->stalePixels += stale;
++		d->maxStale = MAX(d->maxStale, stale);
++		const UINT64 now = GetTickCount64();
++		if ((now - d->lastLog >= 200) || (d->logs < 5))
++		{
++			d->lastLog = now;
++			d->logs++;
++			WLog_WARN(TAG,
++			          "SOLEIL_H264_DIAG stale frame: %" PRIu64 " px outside %" PRIu32
++			          " rects, stale box %" PRIu32 ",%" PRIu32 "-%" PRIu32 ",%" PRIu32
++			          ", rects box %" PRIu32 ",%" PRIu32 "-%" PRIu32 ",%" PRIu32
++			          " | frames %" PRIu64 " stale frames %" PRIu64 " max %" PRIu64
++			          " total %" PRIu64 " surface %" PRIu32 "x%" PRIu32 " mode %d",
++			          stale, meta->numRegionRects, sl, st, sr, sb, rl, rt, rr, rb, d->frames,
++			          d->staleFrames, d->maxStale, d->stalePixels, surface->width,
++			          surface->height, mode);
++		}
++	}
++
++	if (mode == 2)
++	{
++		for (UINT32 y = 0; y < H; y++)
++			memcpy(surface->data + 1ull * y * surface->scanline,
++			       d->scratch + 1ull * y * surface->scanline, 1ull * W * bpp);
++	}
++	else
++	{
++		for (UINT32 i = 0; i < meta->numRegionRects; i++)
++		{
++			const RECTANGLE_16* r = &meta->regionRects[i];
++			const size_t len = 1ull * (r->right - r->left) * bpp;
++			for (UINT32 y = r->top; y < r->bottom; y++)
++			{
++				const size_t off = 1ull * y * surface->scanline + 1ull * r->left * bpp;
++				memcpy(surface->data + off, d->scratch + off, len);
++			}
++		}
++	}
++	return rc;
++}
++
++
++/* Soleil: ProRDP (macOS) drops H.264 pictures it has already encoded, so later pictures are
++ * predicted from references the client never received and the desktop smears until the next IDR.
++ * Watch frame_num; on a gap ask the server to redraw (it answers with an IDR), at most every
++ * 250 ms and once more after the gaps stop. SOLEIL_H264_RECOVER=0 turns this off. */
++typedef struct
++{
++	const BYTE* data;
++	size_t size;
++	size_t bit;
++} SOLEIL_BITS;
++
++static BOOL soleil_bits_u(SOLEIL_BITS* b, UINT32 n, UINT32* v)
++{
++	UINT32 r = 0;
++	for (UINT32 i = 0; i < n; i++)
++	{
++		if (b->bit >= b->size * 8)
++			return FALSE;
++		r = (r << 1) | ((b->data[b->bit / 8] >> (7 - (b->bit % 8))) & 1);
++		b->bit++;
++	}
++	*v = r;
++	return TRUE;
++}
++
++static BOOL soleil_bits_ue(SOLEIL_BITS* b, UINT32* v)
++{
++	UINT32 zeros = 0;
++	UINT32 bit = 0;
++	while (TRUE)
++	{
++		if (!soleil_bits_u(b, 1, &bit))
++			return FALSE;
++		if (bit)
++			break;
++		if (++zeros > 31)
++			return FALSE;
++	}
++	UINT32 rest = 0;
++	if (!soleil_bits_u(b, zeros, &rest))
++		return FALSE;
++	*v = ((1u << zeros) - 1) + rest;
++	return TRUE;
++}
++
++/* copy at most 64 bytes of a NAL payload without emulation prevention bytes */
++static size_t soleil_unescape(const BYTE* nal, size_t len, BYTE* out, size_t cap)
++{
++	size_t o = 0;
++	UINT32 zeros = 0;
++	for (size_t i = 0; (i < len) && (o < cap); i++)
++	{
++		if ((zeros >= 2) && (nal[i] == 3))
++		{
++			zeros = 0;
++			continue;
++		}
++		zeros = (nal[i] == 0) ? zeros + 1 : 0;
++		out[o++] = nal[i];
++	}
++	return o;
++}
++
++typedef struct
++{
++	int enabled;
++	UINT32 log2MaxFrameNum;
++	BOOL haveLast;
++	UINT32 lastFrameNum;
++	BOOL pending;
++	UINT64 lastRequest;
++	UINT64 waitingSince;
++	UINT64 gaps;
++	UINT64 missing;
++	UINT64 requests;
++	UINT64 lastGapLog;
++} SOLEIL_H264_RECOVER;
++
++static SOLEIL_H264_RECOVER g_recover = { -1, 0, FALSE, 0, FALSE, 0, 0, 0, 0, 0, 0 };
++
++static void soleil_request_refresh(rdpGdi* gdi, UINT64 now)
++{
++	SOLEIL_H264_RECOVER* r = &g_recover;
++	rdpContext* ctx = gdi->context;
++	rdpUpdate* update = ctx ? ctx->update : NULL;
++	if (!update || gdi->suppressOutput || (gdi->width <= 0) || (gdi->height <= 0))
++		return;
++	const RECTANGLE_16 all = { 0, 0, (UINT16)MIN(UINT16_MAX, gdi->width - 1),
++		                       (UINT16)MIN(UINT16_MAX, gdi->height - 1) };
++	BOOL ok = FALSE;
++	const char* how = "none";
++	if (freerdp_settings_get_bool(ctx->settings, FreeRDP_RefreshRect) && update->RefreshRect)
++	{
++		how = "refresh-rect";
++		ok = update->RefreshRect(ctx, 1, &all);
++	}
++	else if (freerdp_settings_get_bool(ctx->settings, FreeRDP_SuppressOutput) &&
++	         update->SuppressOutput)
++	{
++		how = "suppress-output";
++		const BOOL off = update->SuppressOutput(ctx, 0, NULL);
++		ok = update->SuppressOutput(ctx, 1, &all) && off;
++	}
++	r->pending = FALSE;
++	r->lastRequest = now;
++	if (!r->waitingSince)
++		r->waitingSince = now;
++	r->requests++;
++	WLog_WARN(TAG,
++	          "SOLEIL_H264_RECOVER requested redraw via %s ok=%d (gaps %" PRIu64 ", missing %" PRIu64
++	          ", requests %" PRIu64 ")",
++	          how, ok, r->gaps, r->missing, r->requests);
++}
++
++static void soleil_h264_watch(rdpGdi* gdi, const BYTE* data, size_t size)
++{
++	SOLEIL_H264_RECOVER* r = &g_recover;
++	if (r->enabled < 0)
++	{
++		const char* v = getenv("SOLEIL_H264_RECOVER");
++		r->enabled = (v && (strcmp(v, "0") == 0)) ? 0 : 1;
++		WLog_WARN(TAG, "SOLEIL_H264_RECOVER %s", r->enabled ? "on" : "off");
++	}
++	if (!r->enabled || !data)
++		return;
++	const UINT64 now = GetTickCount64();
++	size_t i = 0;
++	while (i + 3 < size)
++	{
++		/* find a start code */
++		if (!((data[i] == 0) && (data[i + 1] == 0) && (data[i + 2] == 1)))
++		{
++			i++;
++			continue;
++		}
++		const size_t start = i + 3;
++		size_t end = start;
++		while ((end + 2 < size) && !((data[end] == 0) && (data[end + 1] == 0) &&
++		                             ((data[end + 2] == 1) || (data[end + 2] == 0))))
++			end++;
++		if (end + 2 >= size)
++			end = size;
++		i = end;
++		if (start >= end)
++			continue;
++		const BYTE type = data[start] & 0x1F;
++		BYTE buf[64];
++		SOLEIL_BITS b = { buf, soleil_unescape(&data[start + 1], end - start - 1, buf, sizeof(buf)),
++			              0 };
++		UINT32 v = 0;
++		if (type == 7)
++		{
++			UINT32 profile = 0;
++			if (!soleil_bits_u(&b, 8, &profile) || !soleil_bits_u(&b, 16, &v) ||
++			    !soleil_bits_ue(&b, &v))
++				continue;
++			if ((profile == 100) || (profile == 110) || (profile == 122) || (profile == 244) ||
++			    (profile == 44) || (profile == 83) || (profile == 86) || (profile == 118) ||
++			    (profile == 128) || (profile == 138) || (profile == 139) || (profile == 134) ||
++			    (profile == 135))
++			{
++				UINT32 chroma = 0;
++				if (!soleil_bits_ue(&b, &chroma))
++					continue;
++				if ((chroma == 3) && !soleil_bits_u(&b, 1, &v))
++					continue;
++				UINT32 matrix = 0;
++				if (!soleil_bits_ue(&b, &v) || !soleil_bits_ue(&b, &v) ||
++				    !soleil_bits_u(&b, 1, &v) || !soleil_bits_u(&b, 1, &matrix) || matrix)
++				{
++					r->log2MaxFrameNum = 0;
++					continue;
++				}
++			}
++			UINT32 log2 = 0;
++			if (soleil_bits_ue(&b, &log2) && (log2 <= 12))
++				r->log2MaxFrameNum = log2 + 4;
++		}
++		else if (((type == 1) || (type == 5)) && r->log2MaxFrameNum)
++		{
++			UINT32 firstMb = 0;
++			UINT32 frameNum = 0;
++			if (!soleil_bits_ue(&b, &firstMb) || (firstMb != 0) || !soleil_bits_ue(&b, &v) ||
++			    !soleil_bits_ue(&b, &v) || !soleil_bits_u(&b, r->log2MaxFrameNum, &frameNum))
++				continue;
++			const UINT32 mask = (1u << r->log2MaxFrameNum) - 1;
++			if (type == 5)
++			{
++				if (r->waitingSince)
++					WLog_WARN(TAG, "SOLEIL_H264_RECOVER IDR arrived %" PRIu64 " ms after the first request",
++					          now - r->waitingSince);
++				r->waitingSince = 0;
++				r->pending = FALSE;
++			}
++			else if (r->haveLast && (frameNum != r->lastFrameNum) &&
++			         (frameNum != ((r->lastFrameNum + 1) & mask)))
++			{
++				r->gaps++;
++				r->missing += (frameNum - r->lastFrameNum - 1) & mask;
++				r->pending = TRUE;
++				if (now - r->lastGapLog >= 1000)
++				{
++					r->lastGapLog = now;
++					WLog_WARN(TAG, "SOLEIL_H264_RECOVER frame_num gap %" PRIu32 " -> %" PRIu32,
++					          r->lastFrameNum, frameNum);
++				}
++			}
++			r->lastFrameNum = frameNum;
++			r->haveLast = TRUE;
++		}
++	}
++	if (r->pending && (now - r->lastRequest >= 250))
++		soleil_request_refresh(gdi, now);
++}
++
+ WINPR_ATTR_NODISCARD
+ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+                                       const RDPGFX_SURFACE_COMMAND* cmd)
+@@ -809,9 +1258,14 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		return ERROR_INTERNAL_ERROR;
+ 
+ 	meta = &(bs->meta);
+-	rc = avc420_decompress(surface->h264, bs->data, bs->length, surface->data, surface->format,
+-	                       surface->scanline, surface->width, surface->height, meta->regionRects,
+-	                       meta->numRegionRects);
++	soleil_h264_watch(gdi, bs->data, bs->length);
++	const int diag = soleil_h264_diag_mode();
++	if (diag)
++		rc = soleil_avc420_diag(surface, bs, diag);
++	else
++		rc = avc420_decompress(surface->h264, bs->data, bs->length, surface->data,
++		                       surface->format, surface->scanline, surface->width,
++		                       surface->height, meta->regionRects, meta->numRegionRects);
+ 
+ 	if (rc < 0)
+ 	{
+@@ -820,14 +1274,25 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 	}
+ 	gdi_observe_h264(gdi, surface->h264);
+ 
+-	for (UINT32 i = 0; i < meta->numRegionRects; i++)
++	if (diag == 2)
+ 	{
+-		if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
++		const RECTANGLE_16 all = { 0, 0, (UINT16)surface->width, (UINT16)surface->height };
++		if (!gdi_surface_invalidate_rect(surface, &all))
+ 			goto fail;
++		status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context,
++		                      surface->surfaceId, 1, &all);
+ 	}
++	else
++	{
++		for (UINT32 i = 0; i < meta->numRegionRects; i++)
++		{
++			if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
++				goto fail;
++		}
+ 
+-	status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context, surface->surfaceId,
+-	                      meta->numRegionRects, meta->regionRects);
++		status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context,
++		                      surface->surfaceId, meta->numRegionRects, meta->regionRects);
++	}
+ 
+ 	if (status != CHANNEL_RC_OK)
+ 		goto fail;

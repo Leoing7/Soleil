@@ -1,0 +1,249 @@
+From 9dc1e58500d91ca0c926758d7849bdcfe79e2e2d Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:43:30 +0800
+Subject: [PATCH 045/100] SDL3: refresh remapped RemoteApp graphics and trace
+ frame geometry
+
+(cherry picked from commit 815ec5f6380ddc600acf77b9b5dad84457040aa1)
+---
+ client/SDL/SDL3/sdl_rail.cpp        | 43 +++++++++++---
+ client/SDL/SDL3/sdl_rail.hpp        |  7 ++-
+ client/SDL/SDL3/sdl_rail_window.cpp | 87 +++++++++++++++++++++++++++--
+ client/SDL/SDL3/sdl_rail_window.hpp |  3 +-
+ 4 files changed, 127 insertions(+), 13 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 0b2b579ef696..192b34d4b847 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -959,8 +959,8 @@ UINT SdlRail::updateWindowFromSurface(gdiGfxSurface* surface)
+ 
+ 	std::unique_lock lock(_windowsLock);
+ 	/* Soleil: an older surface still mapped to the window holds an old frame. */
+-	if (const auto it = _windowSurface.find(surface->windowId);
+-	    (it != _windowSurface.end()) && (it->second != surface->surfaceId))
++	const auto mapping = _windowSurface.find(surface->windowId);
++	if ((mapping != _windowSurface.end()) && (mapping->second.surfaceId != surface->surfaceId))
+ 	{
+ 		region16_clear(&surface->invalidRegion);
+ 		return CHANNEL_RC_OK;
+@@ -982,12 +982,16 @@ UINT SdlRail::updateWindowFromSurface(gdiGfxSurface* surface)
+ 	/* Consume per-frame damage. */
+ 	UINT32 nbRects = 0;
+ 	const RECTANGLE_16* rects = region16_rects(&surface->invalidRegion, &nbRects);
+-	/* Skip undamaged surfaces during EndFrame. */
++	/* A map order can change the crop on the same surface ID without pixel damage. */
+ 	const bool remapped = appWindow->takeSurfaceChange(surface->surfaceId);
+-	if ((nbRects == 0) && !remapped)
++	const bool pendingMap = mapping != _windowSurface.end() && mapping->second.needsRefresh;
++	const bool refreshMapping = pendingMap || remapped;
++	if ((nbRects == 0) && !refreshMapping)
+ 		return CHANNEL_RC_OK;
++	if (pendingMap)
++		mapping->second.needsRefresh = false;
+ 	appWindow->updateGfxSurface(surface->data, surface->scanline, w, h, rects, nbRects,
+-	                            surface->format);
++	                            surface->format, refreshMapping);
+ 	region16_clear(&surface->invalidRegion);
+ 
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+@@ -1037,14 +1041,21 @@ UINT SdlRail::MapWindowForSurface(RdpgfxClientContext* context, UINT16 surfaceId
+ 	auto& rail = sdl->getRailChannelContext();
+ 	{
+ 		std::unique_lock lock(rail._windowsLock);
+-		rail._windowSurface[windowId] = surfaceId;
++		rail._windowSurface.insert_or_assign(windowId, GfxWindowMapping{ surfaceId, true });
+ 	}
+ 	/* A surface mapped again keeps its pixels and may get no new frame (a restore after a
+ 	 * maximize): show them now. A new surface is still empty; its first frame follows. */
+ 	auto* surface = context->GetSurfaceData
+ 	                    ? static_cast<gdiGfxSurface*>(context->GetSurfaceData(context, surfaceId))
+ 	                    : nullptr;
+-	if (!surface || surfaceIsBlank(*surface))
++	if (!surface)
++		return CHANNEL_RC_OK;
++	WLog_DBG(TAG,
++	         "GFX map id=0x%08" PRIx64 " surface=%u alloc=%ux%u mapped=%ux%u target=%ux%u format=0x%08" PRIx32,
++	         windowId, static_cast<unsigned>(surfaceId), surface->width, surface->height,
++	         surface->mappedWidth, surface->mappedHeight, surface->outputTargetWidth,
++	         surface->outputTargetHeight, surface->format);
++	if (surfaceIsBlank(*surface))
+ 		return CHANNEL_RC_OK;
+ 	return rail.updateWindowFromSurface(surface);
+ }
+@@ -2760,6 +2771,24 @@ BOOL SdlRail::window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderI
+ 	if (fieldFlags & WINDOW_ORDER_FIELD_VISIBILITY)
+ 		updateVisRects(appWindow, orderInfo, windowState);
+ 
++	const bool hasClientOffset = (fieldFlags & WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET) != 0;
++	const bool hasClientSize = (fieldFlags & WINDOW_ORDER_FIELD_CLIENT_AREA_SIZE) != 0;
++	const bool hasWindowDelta = (fieldFlags & WINDOW_ORDER_FIELD_WND_CLIENT_DELTA) != 0;
++	if (railPlatformCaps().kind == RailPlatformKind::Cocoa &&
++	    (hasClientOffset || hasClientSize || hasWindowDelta))
++	{
++		WLog_DBG(TAG,
++		         "RAIL client geometry id=0x%08" PRIx32 " flags=0x%08" PRIx32
++		         " client=%" PRId32 ",%" PRId32 " %" PRIu32 "x%" PRIu32
++		         " delta=%" PRId32 ",%" PRId32,
++		         orderInfo->windowId, fieldFlags, hasClientOffset ? windowState->clientOffsetX : 0,
++		         hasClientOffset ? windowState->clientOffsetY : 0,
++		         hasClientSize ? windowState->clientAreaWidth : 0,
++		         hasClientSize ? windowState->clientAreaHeight : 0,
++		         hasWindowDelta ? windowState->windowClientDeltaX : 0,
++		         hasWindowDelta ? windowState->windowClientDeltaY : 0);
++	}
++
+ 	/* Wake the main thread to create/move/show/paint the SDL window(s). */
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ 	return TRUE;
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 165741a7837a..25a02e8082cf 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -308,7 +308,12 @@ class SdlRail
+ 	SDL_Point _primarySize = { 0, 0 };
+ 	bool _trackedGeometryConfigured = false;
+ 	/* Window id -> the surface the server mapped to it last (guarded by _windowsLock). */
+-	std::map<uint64_t, uint16_t> _windowSurface;
++	struct GfxWindowMapping
++	{
++		uint16_t surfaceId;
++		bool needsRefresh;
++	};
++	std::map<uint64_t, GfxWindowMapping> _windowSurface;
+ 	/* startProgram() holds the exec back until this tick (guarded by _windowsLock). */
+ 	bool _startPending = false;
+ 	uint64_t _startDeadline = 0;
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index f59371454afd..393c39db6632 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -85,6 +85,82 @@ static bool regionIsBlank(const uint8_t* base, uint32_t stride, const SDL_Rect&
+ 	return true;
+ }
+ 
++/* Count flat side bands across the middle of the decoded image. Report lengths only. */
++static int flatGfxEdge(const uint8_t* pixels, int pitch, int w, int h, bool horizontal,
++                       bool reverse)
++{
++	const int depth = horizontal ? w : h;
++	const int length = horizontal ? h : w;
++	const auto rgb = [&](int offset, int along)
++	{
++		const int pos = reverse ? depth - 1 - offset : offset;
++		const int x = horizontal ? pos : along;
++		const int y = horizontal ? along : pos;
++		const auto* row = reinterpret_cast<const uint32_t*>(pixels + static_cast<size_t>(y) * pitch);
++		return row[x] & UINT32_C(0x00FFFFFF);
++	};
++	const uint32_t reference = rgb(0, length / 2);
++	for (int offset = 0; offset < depth; ++offset)
++	{
++		if (rgb(offset, length / 2) != reference)
++			return offset;
++		for (int along = length / 8; along < length - length / 8; along += 8)
++			if (rgb(offset, along) != reference)
++				return offset;
++	}
++	return depth;
++}
++
++static void logGfxPresentation(uint64_t id, uint32_t surfaceId, SDL_Renderer* renderer,
++                               SDL_Surface* image, SDL_Point destination, SDL_Point backing)
++{
++	const auto* pixels = static_cast<const uint8_t*>(image->pixels);
++	unsigned int transparent = 0;
++	unsigned int translucent = 0;
++	unsigned int opaque = 0;
++	for (int y = 0; y < image->h; y += 8)
++	{
++		const auto* row =
++		    reinterpret_cast<const uint32_t*>(pixels + static_cast<size_t>(y) * image->pitch);
++		for (int x = 0; x < image->w; x += 8)
++		{
++			const auto alpha = row[x] >> 24;
++			if (alpha == 0)
++				++transparent;
++			else if (alpha == 255)
++				++opaque;
++			else
++				++translucent;
++		}
++	}
++	SDL_Rect viewport{};
++	SDL_Point output{};
++	SDL_FPoint scale{};
++	SDL_FPoint inputOrigin{};
++	SDL_FPoint inputSample{};
++	(void)SDL_GetRenderViewport(renderer, &viewport);
++	(void)SDL_GetRenderOutputSize(renderer, &output.x, &output.y);
++	(void)SDL_GetRenderScale(renderer, &scale.x, &scale.y);
++	(void)SDL_RenderCoordinatesFromWindow(renderer, 0, 0, &inputOrigin.x, &inputOrigin.y);
++	(void)SDL_RenderCoordinatesFromWindow(renderer, 16, 16, &inputSample.x, &inputSample.y);
++	WLog_DBG(TAG,
++	         "GFX present id=0x%08" PRIx64 " surface=%" PRIu32 " source=%dx%d dst=%d,%d"
++	         " backing=%dx%d output=%dx%d viewport=%d,%d %dx%d scale=%.2f,%.2f"
++	         " inputOrigin=%.2f,%.2f inputStep=%.2f,%.2f flat=%d,%d,%d,%d alpha=%u,%u,%u"
++	         " format=0x%08" PRIx32,
++	         id, surfaceId, image->w, image->h, destination.x, destination.y, backing.x, backing.y,
++	         output.x, output.y, viewport.x, viewport.y, viewport.w, viewport.h,
++	         static_cast<double>(scale.x), static_cast<double>(scale.y),
++	         static_cast<double>(inputOrigin.x), static_cast<double>(inputOrigin.y),
++	         static_cast<double>(inputSample.x - inputOrigin.x),
++	         static_cast<double>(inputSample.y - inputOrigin.y),
++	         flatGfxEdge(pixels, image->pitch, image->w, image->h, true, false),
++	         flatGfxEdge(pixels, image->pitch, image->w, image->h, false, false),
++	         flatGfxEdge(pixels, image->pitch, image->w, image->h, true, true),
++	         flatGfxEdge(pixels, image->pitch, image->w, image->h, false, true), transparent,
++	         translucent, opaque, static_cast<uint32_t>(image->format));
++}
++
+ SdlRailWindow::SdlRailWindow(uint64_t id, const SDL_Rect& rect) : _id(id), _windowRect(rect)
+ {
+ }
+@@ -1217,7 +1293,7 @@ bool SdlRailWindow::takeSurfaceChange(uint32_t surfaceId)
+ 
+ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t width,
+                                      uint32_t height, const RECTANGLE_16* damage, uint32_t nbDamage,
+-                                     WINPR_ATTR_UNUSED uint32_t format)
++                                     WINPR_ATTR_UNUSED uint32_t format, bool mappingChanged)
+ {
+ 	std::unique_lock lock(_gfxLock);
+ 	/* The copies below are byte-for-byte; gdi_CreateSurface yields nothing else. */
+@@ -1240,9 +1316,9 @@ void SdlRailWindow::updateGfxSurface(const void* data, uint32_t stride, uint32_t
+ 	}
+ 
+ 	const auto* src = static_cast<const uint8_t*>(data);
+-	/* Geometry/stride change, first frame, or no damage rects: full copy + repaint. */
+-	const bool full = !_hasGfx || (_gfxBuffer.size() != bytes) || (_gfxStride != stride) ||
+-	                  (_gfxW != width) || (_gfxH != height) || (nbDamage == 0);
++	/* Never mix updates from a remapped surface with the old surface's cached image. */
++	const bool full = mappingChanged || !_hasGfx || (_gfxBuffer.size() != bytes) ||
++	                  (_gfxStride != stride) || (_gfxW != width) || (_gfxH != height) || (nbDamage == 0);
+ 	if (full)
+ 	{
+ 		const SDL_Rect bounds{ 0, 0, static_cast<int>(width), static_cast<int>(height) };
+@@ -1606,6 +1682,9 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
+ 		/* Render accumulated damage or re-blit full surface on bare resize. */
+ 		const SDL_Rect full = { 0, 0, gw, gh };
+ 		const SDL_Point dst = blitOffset();
++		if (serverResize && railPlatformCaps().kind == RailPlatformKind::Cocoa &&
++		    !_isPopup && !_layered && WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
++			logGfxPresentation(_id, _surfaceId, _win->renderer(), s, dst, { ww, wh });
+ 		const bool maxed = effectivelyMaximized();
+ 		if (_layered && !_visRects.empty() && !maxed)
+ 		{
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 00463e6d6260..1db0cf4fe71b 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -184,7 +184,8 @@ class SdlRailWindow
+ 	/* Window-mapped GFX surface (RDP thread): deep-copies the damaged gdi pixels for paint(). */
+ 	[[nodiscard]] bool takeSurfaceChange(uint32_t surfaceId);
+ 	void updateGfxSurface(const void* data, uint32_t stride, uint32_t width, uint32_t height,
+-	                      const RECTANGLE_16* damage, uint32_t nbDamage, uint32_t format);
++	                      const RECTANGLE_16* damage, uint32_t nbDamage, uint32_t format,
++	                      bool mappingChanged);
+ 	/* Mark the whole window dirty for re-blit (e.g. on expose). */
+ 	void invalidateAll();
+ 

@@ -1,0 +1,839 @@
+From 123c4c36a5dd6a6cded46c062fc6f9fdcb37e9cd Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:57:38 +0800
+Subject: [PATCH 077/100] Decode and encode clipboard images with ImageIO on
+ macOS
+
+The bundled engine is built without libpng, lodepng or libjpeg, so the
+clipboard could not turn a Windows DIB into PNG/JPEG for Mac apps or a
+Mac screenshot back into a DIB: image copy and paste failed both ways.
+
+WINPR_UTILS_IMAGE_APPLE adds an ImageIO/CoreGraphics backend for
+winpr_image PNG and JPEG reading and writing. Decoding draws into a
+premultiplied BGRA context and unpremultiplies, so callers keep getting
+straight alpha in top-down rows. A 32 bpp source whose alpha bytes are
+all zero (the usual BI_RGB DIB) is encoded opaque instead of invisible.
+Reading also accepts TIFF, HEIC, GIF and EXIF JPEG, which lets the
+clipboard synthesize a DIB from image/tiff as well.
+
+Sizes are capped at 32768 px per side and 4 GiB of pixels. No new
+library is linked: only system frameworks.
+---
+ winpr/CMakeLists.txt                          |   1 +
+ winpr/include/config/config.h.in              |   1 +
+ winpr/libwinpr/clipboard/synthetic.c          |  21 +-
+ .../clipboard/test/TestClipboardFormats.c     |   6 +-
+ winpr/libwinpr/utils/CMakeLists.txt           |  12 +
+ winpr/libwinpr/utils/image.c                  |  52 +++-
+ winpr/libwinpr/utils/image_apple.c            | 266 ++++++++++++++++++
+ winpr/libwinpr/utils/image_apple.h            |  51 ++++
+ winpr/libwinpr/utils/test/CMakeLists.txt      |   4 +
+ winpr/libwinpr/utils/test/TestImageApple.c    | 168 +++++++++++
+ 10 files changed, 563 insertions(+), 19 deletions(-)
+ create mode 100644 winpr/libwinpr/utils/image_apple.c
+ create mode 100644 winpr/libwinpr/utils/image_apple.h
+ create mode 100644 winpr/libwinpr/utils/test/TestImageApple.c
+
+diff --git a/winpr/CMakeLists.txt b/winpr/CMakeLists.txt
+index c4d0ebbcafb6..32526cd375e2 100644
+--- a/winpr/CMakeLists.txt
++++ b/winpr/CMakeLists.txt
+@@ -552,6 +552,7 @@ set(WINPR_BUILD_CONFIG_FILTER
+     WINPR_UTILS_IMAGE_PNG
+     WINPR_UTILS_IMAGE_WEBP
+     WINPR_UTILS_IMAGE_JPEG
++    WINPR_UTILS_IMAGE_APPLE
+     WITH_SYSTEMD
+     USE_EXECINFO
+     USE_UNWIND
+diff --git a/winpr/include/config/config.h.in b/winpr/include/config/config.h.in
+index 11d01f769b3c..14f62ab6791f 100644
+--- a/winpr/include/config/config.h.in
++++ b/winpr/include/config/config.h.in
+@@ -52,6 +52,7 @@
+ #cmakedefine WINPR_UTILS_IMAGE_WEBP  /** @since version 3.3.0 */
+ #cmakedefine WINPR_UTILS_IMAGE_PNG   /** @since version 3.3.0 */
+ #cmakedefine WINPR_UTILS_IMAGE_JPEG  /** @since version 3.3.0 */
++#cmakedefine WINPR_UTILS_IMAGE_APPLE /** Soleil: ImageIO image conversion on macOS */
+ 
+ #if !defined(WITHOUT_WINPR_3x_DEPRECATED)
+ #cmakedefine WITHOUT_WINPR_3x_DEPRECATED /** @since version 3.27.0 */
+diff --git a/winpr/libwinpr/clipboard/synthetic.c b/winpr/libwinpr/clipboard/synthetic.c
+index 78c0a7175a83..ae9856127cc8 100644
+--- a/winpr/libwinpr/clipboard/synthetic.c
++++ b/winpr/libwinpr/clipboard/synthetic.c
+@@ -25,6 +25,7 @@
+ #include <winpr/image.h>
+ 
+ #include "../utils/image.h"
++#include "../utils/image_apple.h"
+ #include "clipboard.h"
+ #include "../crt/unicode.h"
+ 
+@@ -40,10 +41,10 @@ static const char* mime_bitmap[] = { BITMAP_MIME_TYPES };
+ #if defined(WINPR_UTILS_IMAGE_WEBP)
+ static const char mime_webp[] = "image/webp";
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_PNG)
++#if defined(WINPR_IMAGE_CAN_PNG)
+ static const char mime_png[] = "image/png";
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_IMAGE_CAN_JPEG)
+ static const char mime_jpeg[] = "image/jpeg";
+ #endif
+ static const char mime_tiff[] = "image/tiff";
+@@ -52,10 +53,10 @@ static const char* mime_images[] = {
+ #if defined(WINPR_UTILS_IMAGE_WEBP)
+ 	mime_webp,
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_PNG)
++#if defined(WINPR_IMAGE_CAN_PNG)
+ 	mime_png,
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_IMAGE_CAN_JPEG)
+ 	mime_jpeg,
+ #endif
+ 	mime_tiff, BITMAP_MIME_TYPES
+@@ -476,11 +477,11 @@ WINPR_ATTR_NODISCARD
+ static UINT32 image_format(WINPR_ATTR_UNUSED wClipboard* clipboard,
+                            WINPR_ATTR_UNUSED UINT32 formatId)
+ {
+-#if defined(WINPR_UTILS_IMAGE_PNG)
++#if defined(WINPR_IMAGE_CAN_PNG)
+ 	if (formatId == ClipboardRegisterFormat(clipboard, mime_png))
+ 		return WINPR_IMAGE_PNG;
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_IMAGE_CAN_JPEG)
+ 	if (formatId == ClipboardRegisterFormat(clipboard, mime_jpeg))
+ 		return WINPR_IMAGE_JPEG;
+ #endif
+@@ -992,12 +993,12 @@ static void* clipboard_synthesize_image_ms_html(WINPR_ATTR_UNUSED wClipboard* cl
+ 				return clipboard_wrap_html(mime_webp, data, datalen, pSize);
+ #endif
+ 
+-#if defined(WINPR_UTILS_IMAGE_PNG)
++#if defined(WINPR_IMAGE_CAN_PNG)
+ 			const uint32_t idPng = ClipboardRegisterFormat(clipboard, mime_png);
+ 			if (clipboard->formatId == idPng)
+ 				return clipboard_wrap_html(mime_png, data, datalen, pSize);
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_IMAGE_CAN_JPEG)
+ 			const uint32_t idJpeg = ClipboardRegisterFormat(clipboard, mime_jpeg);
+ 			if (clipboard->formatId == idJpeg)
+ 				return clipboard_wrap_html(mime_jpeg, data, datalen, pSize);
+@@ -1182,8 +1183,10 @@ BOOL ClipboardInitSynthesizers(wClipboard* clipboard)
+ 	for (size_t x = 0; x < ARRAYSIZE(mime_images); x++)
+ 	{
+ 		const char* mime = mime_images[x];
+-		if (strcmp(mime, mime_tiff) == 0) /* WinPR can not read or write TIFF */
++#if !defined(WINPR_IMAGE_CAN_READ_TIFF)
++		if (strcmp(mime, mime_tiff) == 0) /* WinPR can not read TIFF */
+ 			continue;
++#endif
+ 		const UINT32 formatId = ClipboardRegisterFormat(clipboard, mime);
+ 		for (size_t y = 0; y < ARRAYSIZE(mime_images); y++)
+ 		{
+diff --git a/winpr/libwinpr/clipboard/test/TestClipboardFormats.c b/winpr/libwinpr/clipboard/test/TestClipboardFormats.c
+index 8b117036fb92..2d21ffad2969 100644
+--- a/winpr/libwinpr/clipboard/test/TestClipboardFormats.c
++++ b/winpr/libwinpr/clipboard/test/TestClipboardFormats.c
+@@ -497,7 +497,7 @@ static BOOL test_image_to_image(void)
+ 
+ 	if (!test_convert_image(clipboard, "image/x-bmp", img))
+ 		goto fail;
+-#if defined(WINPR_UTILS_IMAGE_PNG)
++#if defined(WINPR_UTILS_IMAGE_PNG) || defined(WINPR_UTILS_IMAGE_APPLE)
+ 	if (!test_convert_image(clipboard, "image/png", img))
+ 		goto fail;
+ 
+@@ -782,7 +782,7 @@ int TestClipboardFormats(int argc, char* argv[])
+ 				goto fail;
+ 		}
+ 
+-#if defined(WINPR_UTILS_IMAGE_PNG)
++#if defined(WINPR_UTILS_IMAGE_PNG) || defined(WINPR_UTILS_IMAGE_APPLE)
+ 		{
+ 			UINT32 id = ClipboardRegisterFormat(clipboard, "image/png");
+ 
+@@ -842,7 +842,7 @@ int TestClipboardFormats(int argc, char* argv[])
+ 		}
+ #endif
+ 
+-#if defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_UTILS_IMAGE_JPEG) || defined(WINPR_UTILS_IMAGE_APPLE)
+ 		{
+ 			UINT32 id = ClipboardRegisterFormat(clipboard, "image/jpeg");
+ 
+diff --git a/winpr/libwinpr/utils/CMakeLists.txt b/winpr/libwinpr/utils/CMakeLists.txt
+index a6aef8548f75..f1c806771e75 100644
+--- a/winpr/libwinpr/utils/CMakeLists.txt
++++ b/winpr/libwinpr/utils/CMakeLists.txt
+@@ -77,6 +77,16 @@ if(WINPR_UTILS_IMAGE_WEBP)
+   winpr_pc_add_requires_private("libwebp")
+ endif()
+ 
++if(APPLE)
++  option(WINPR_UTILS_IMAGE_APPLE "Convert clipboard images (PNG, JPEG, TIFF, HEIC) with ImageIO" OFF)
++endif()
++if(WINPR_UTILS_IMAGE_APPLE)
++  find_library(IMAGEIO_FRAMEWORK ImageIO REQUIRED)
++  find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
++  find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
++  winpr_library_add_private(${IMAGEIO_FRAMEWORK} ${COREGRAPHICS_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
++endif()
++
+ option(WINPR_UTILS_IMAGE_JPEG "Add Jpeg <--> BMP conversion support to clipboard" OFF)
+ if(WINPR_UTILS_IMAGE_JPEG)
+   find_package(libjpeg-turbo QUIET)
+@@ -163,6 +173,8 @@ set(SRCS
+     sam.c
+     ntlm.c
+     image.c
++    image_apple.c
++    image_apple.h
+     print.c
+     stream.h
+     stream.c
+diff --git a/winpr/libwinpr/utils/image.c b/winpr/libwinpr/utils/image.c
+index 2ecd4881a572..63a9a9e9eef6 100644
+--- a/winpr/libwinpr/utils/image.c
++++ b/winpr/libwinpr/utils/image.c
+@@ -71,6 +71,7 @@ void winpr_jpeg_error_exit(j_common_ptr cinfo)
+ #include <winpr/stream.h>
+ 
+ #include "image.h"
++#include "image_apple.h"
+ #include "../log.h"
+ #define TAG WINPR_TAG("utils.image")
+ 
+@@ -724,6 +725,20 @@ int winpr_image_read(wImage* image, const char* filename)
+ 	return status;
+ }
+ 
++WINPR_ATTR_NODISCARD
++static BOOL sig_is_jpeg(const BYTE* sig)
++{
++	if ((sig[0] != 0xFF) || (sig[1] != 0xD8) || (sig[2] != 0xFF))
++		return FALSE;
++#if defined(WINPR_UTILS_IMAGE_APPLE)
++	/* EXIF, Adobe and the other JPEG variants: ImageIO reads every one of them. */
++	return TRUE;
++#else
++	return (sig[3] == 0xE0) && (sig[6] == 0x4A) && (sig[7] == 0x46) && (sig[8] == 0x49) &&
++	       (sig[9] == 0x46) && (sig[10] == 0x00);
++#endif
++}
++
+ int winpr_image_read_buffer(wImage* image, const BYTE* buffer, size_t size)
+ {
+ 	BYTE sig[12] = WINPR_C_ARRAY_INIT;
+@@ -752,9 +767,7 @@ int winpr_image_read_buffer(wImage* image, const BYTE* buffer, size_t size)
+ 			status = 1;
+ 		}
+ 	}
+-	else if ((sig[0] == 0xFF) && (sig[1] == 0xD8) && (sig[2] == 0xFF) && (sig[3] == 0xE0) &&
+-	         (sig[6] == 0x4A) && (sig[7] == 0x46) && (sig[8] == 0x49) && (sig[9] == 0x46) &&
+-	         (sig[10] == 0x00))
++	else if (sig_is_jpeg(sig))
+ 	{
+ 		image->type = WINPR_IMAGE_JPEG;
+ 		const SSIZE_T rc =
+@@ -779,6 +792,21 @@ int winpr_image_read_buffer(wImage* image, const BYTE* buffer, size_t size)
+ 			status = 1;
+ 		}
+ 	}
++#if defined(WINPR_UTILS_IMAGE_APPLE)
++	else
++	{
++		/* TIFF (what most macOS applications put on the pasteboard), HEIC, GIF ... */
++		image->type = WINPR_IMAGE_BITMAP;
++		const SSIZE_T rc =
++		    winpr_apple_image_decode(buffer, size, &image->width, &image->height,
++		                             &image->bitsPerPixel, &image->data, &image->scanline);
++		if (rc >= 0)
++		{
++			image->bytesPerPixel = (image->bitsPerPixel + 7) / 8;
++			status = 1;
++		}
++	}
++#endif
+ 
+ 	return status;
+ }
+@@ -816,7 +844,9 @@ static void* winpr_convert_to_jpeg(WINPR_ATTR_UNUSED const void* data,
+ 	if ((width == 0) || (height == 0) || (stride > SIZE_MAX / height) || (bpp < 1) || (bpp > 32))
+ 		return nullptr;
+ 
+-#if !defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_UTILS_IMAGE_APPLE) && !defined(WINPR_UTILS_IMAGE_JPEG)
++	return winpr_apple_image_encode(WINPR_IMAGE_JPEG, data, width, height, stride, bpp, pSize);
++#elif !defined(WINPR_UTILS_IMAGE_JPEG)
+ 	WLog_WARN(TAG, "JPEG not supported in this build");
+ 	return nullptr;
+ #else
+@@ -909,7 +939,10 @@ SSIZE_T winpr_convert_from_jpeg(WINPR_ATTR_UNUSED const BYTE* comp_data,
+ 	*ppdecomp_data = nullptr;
+ 	*scanline = 0;
+ 
+-#if !defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_UTILS_IMAGE_APPLE) && !defined(WINPR_UTILS_IMAGE_JPEG)
++	return winpr_apple_image_decode(comp_data, comp_data_bytes, width, height, bpp, ppdecomp_data,
++	                                scanline);
++#elif !defined(WINPR_UTILS_IMAGE_JPEG)
+ 	WLog_WARN(TAG, "JPEG not supported in this build");
+ 	return -1;
+ #else
+@@ -1373,6 +1406,8 @@ static void* winpr_convert_to_png(WINPR_ATTR_UNUSED const void* data, WINPR_ATTR
+ 		*pSize = (UINT32)dstsize;
+ 		return dst;
+ 	}
++#elif defined(WINPR_UTILS_IMAGE_APPLE)
++	return winpr_apple_image_encode(WINPR_IMAGE_PNG, data, width, height, stride, bpp, pSize);
+ #else
+ 	WLog_WARN(TAG, "PNG not supported in this build");
+ 	return nullptr;
+@@ -1412,6 +1447,9 @@ SSIZE_T winpr_convert_from_png(WINPR_ATTR_UNUSED const BYTE* comp_data,
+ 	    lodepng_decode32((unsigned char**)ppdecomp_data, width, height, comp_data, comp_data_bytes);
+ 	*scanline = *width * 4;
+ 	return rc;
++#elif defined(WINPR_UTILS_IMAGE_APPLE)
++	return winpr_apple_image_decode(comp_data, comp_data_bytes, width, height, bpp, ppdecomp_data,
++	                                scanline);
+ #else
+ 	WLog_WARN(TAG, "PNG not supported in this build");
+ 	return -1;
+@@ -1423,10 +1461,10 @@ BOOL winpr_image_format_is_supported(UINT32 format)
+ 	switch (format)
+ 	{
+ 		case WINPR_IMAGE_BITMAP:
+-#if defined(WINPR_UTILS_IMAGE_PNG) || defined(WITH_LODEPNG)
++#if defined(WINPR_IMAGE_CAN_PNG)
+ 		case WINPR_IMAGE_PNG:
+ #endif
+-#if defined(WINPR_UTILS_IMAGE_JPEG)
++#if defined(WINPR_IMAGE_CAN_JPEG)
+ 		case WINPR_IMAGE_JPEG:
+ #endif
+ #if defined(WINPR_UTILS_IMAGE_WEBP)
+diff --git a/winpr/libwinpr/utils/image_apple.c b/winpr/libwinpr/utils/image_apple.c
+new file mode 100644
+index 000000000000..4f9740118b70
+--- /dev/null
++++ b/winpr/libwinpr/utils/image_apple.c
+@@ -0,0 +1,266 @@
++/**
++ * WinPR: Windows Portable Runtime
++ * Image Utils: ImageIO backend for macOS
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <winpr/config.h>
++
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <winpr/image.h>
++
++#include "image_apple.h"
++#include "../log.h"
++
++#if defined(WINPR_UTILS_IMAGE_APPLE)
++
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreGraphics/CoreGraphics.h>
++#include <ImageIO/ImageIO.h>
++
++#define TAG WINPR_TAG("utils.image.apple")
++
++/* Clipboard images beyond this are almost certainly hostile or broken; 32768² BGRA is 4 GiB. */
++#define WINPR_APPLE_IMAGE_MAX_SIDE 32768u
++
++static BOOL dimensions_ok(size_t width, size_t height)
++{
++	if ((width == 0) || (height == 0))
++		return FALSE;
++	if ((width > WINPR_APPLE_IMAGE_MAX_SIDE) || (height > WINPR_APPLE_IMAGE_MAX_SIDE))
++		return FALSE;
++	/* The pixel buffer size is reported through SSIZE_T and UINT32 sized callers. */
++	return (width * 4u * height) <= UINT32_MAX;
++}
++
++static void unpremultiply_bgra(BYTE* pixels, size_t count)
++{
++	for (size_t x = 0; x < count; x++)
++	{
++		BYTE* p = &pixels[x * 4u];
++		const unsigned a = p[3];
++		if ((a == 0) || (a == 255))
++			continue;
++		for (size_t c = 0; c < 3; c++)
++		{
++			const unsigned v = (p[c] * 255u + a / 2u) / a;
++			p[c] = (BYTE)((v > 255u) ? 255u : v);
++		}
++	}
++}
++
++SSIZE_T winpr_apple_image_decode(const BYTE* data, size_t size, UINT32* width, UINT32* height,
++                                 UINT32* bpp, BYTE** pixels, UINT32* scanline)
++{
++	*width = 0;
++	*height = 0;
++	*bpp = 0;
++	*pixels = NULL;
++	*scanline = 0;
++
++	if (!data || (size == 0) || (size > (size_t)LONG_MAX))
++		return -1;
++
++	SSIZE_T rc = -1;
++	BYTE* buffer = NULL;
++	CFDataRef cfdata = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)size,
++	                                               kCFAllocatorNull);
++	CGImageSourceRef source = cfdata ? CGImageSourceCreateWithData(cfdata, NULL) : NULL;
++	CGImageRef image =
++	    (source && (CGImageSourceGetCount(source) > 0))
++	        ? CGImageSourceCreateImageAtIndex(source, 0, NULL)
++	        : NULL;
++	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++	CGContextRef ctx = NULL;
++
++	if (!image || !space)
++		goto fail;
++
++	const size_t w = CGImageGetWidth(image);
++	const size_t h = CGImageGetHeight(image);
++	if (!dimensions_ok(w, h))
++	{
++		WLog_WARN(TAG, "refusing to decode a %zux%zu image", w, h);
++		goto fail;
++	}
++
++	const size_t stride = w * 4u;
++	buffer = calloc(h, stride);
++	if (!buffer)
++		goto fail;
++
++	/* BGRA in memory, rows top-down: what WinPR expects. Quartz only draws premultiplied. */
++	ctx = CGBitmapContextCreate(buffer, w, h, 8, stride, space,
++	                            (CGBitmapInfo)kCGImageAlphaPremultipliedFirst |
++	                                kCGBitmapByteOrder32Little);
++	if (!ctx)
++		goto fail;
++	CGContextSetBlendMode(ctx, kCGBlendModeCopy);
++	CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
++	CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), image);
++	unpremultiply_bgra(buffer, w * h);
++
++	*width = (UINT32)w;
++	*height = (UINT32)h;
++	*bpp = 32;
++	*scanline = (UINT32)stride;
++	*pixels = buffer;
++	buffer = NULL;
++	rc = (SSIZE_T)(stride * h);
++
++fail:
++	if (ctx)
++		CGContextRelease(ctx);
++	if (space)
++		CGColorSpaceRelease(space);
++	if (image)
++		CGImageRelease(image);
++	if (source)
++		CFRelease(source);
++	if (cfdata)
++		CFRelease(cfdata);
++	free(buffer);
++	return rc;
++}
++
++/* Returns a BGRA copy of the source, and whether it carries any alpha at all. */
++static BYTE* to_bgra(const BYTE* src, UINT32 width, UINT32 height, UINT32 stride, UINT32 bpp,
++                     BOOL* hasAlpha)
++{
++	*hasAlpha = FALSE;
++	const size_t srcBytes = bpp / 8u;
++	if (((bpp != 24) && (bpp != 32)) || (stride < width * srcBytes))
++		return NULL;
++
++	BYTE* dst = calloc(height, width * 4ull);
++	if (!dst)
++		return NULL;
++
++	for (size_t y = 0; y < height; y++)
++	{
++		const BYTE* s = &src[y * stride];
++		BYTE* d = &dst[y * width * 4ull];
++		for (size_t x = 0; x < width; x++)
++		{
++			d[0] = s[0];
++			d[1] = s[1];
++			d[2] = s[2];
++			d[3] = (bpp == 32) ? s[3] : 0xFF;
++			if ((bpp == 32) && (s[3] != 0))
++				*hasAlpha = TRUE;
++			s += srcBytes;
++			d += 4;
++		}
++	}
++	return dst;
++}
++
++void* winpr_apple_image_encode(UINT32 format, const BYTE* pixels, UINT32 width, UINT32 height,
++                               UINT32 stride, UINT32 bpp, UINT32* size)
++{
++	*size = 0;
++	if (!pixels || !dimensions_ok(width, height))
++		return NULL;
++
++	CFStringRef type = NULL;
++	switch (format)
++	{
++		case WINPR_IMAGE_PNG:
++			type = CFSTR("public.png");
++			break;
++		case WINPR_IMAGE_JPEG:
++			type = CFSTR("public.jpeg");
++			break;
++		default:
++			return NULL;
++	}
++
++	void* result = NULL;
++	BOOL hasAlpha = FALSE;
++	BYTE* bgra = to_bgra(pixels, width, height, stride, bpp, &hasAlpha);
++	const size_t bgraStride = width * 4ull;
++	CFDataRef bgraData =
++	    bgra ? CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bgra,
++	                                       (CFIndex)(bgraStride * height), kCFAllocatorNull)
++	         : NULL;
++	CGDataProviderRef provider = bgraData ? CGDataProviderCreateWithCFData(bgraData) : NULL;
++	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++	CGImageRef image = NULL;
++	CFMutableDataRef out = CFDataCreateMutable(kCFAllocatorDefault, 0);
++	CGImageDestinationRef dest = NULL;
++	CFDictionaryRef props = NULL;
++
++	if (!provider || !space || !out)
++		goto fail;
++
++	/* A Windows BI_RGB DIB leaves the fourth byte zero: that is "no alpha", not "invisible".
++	 * JPEG has no alpha either. */
++	const CGImageAlphaInfo alpha = (hasAlpha && (format == WINPR_IMAGE_PNG))
++	                                   ? kCGImageAlphaFirst
++	                                   : kCGImageAlphaNoneSkipFirst;
++	image = CGImageCreate(width, height, 8, 32, bgraStride, space,
++	                      (CGBitmapInfo)alpha | kCGBitmapByteOrder32Little, provider, NULL, false,
++	                      kCGRenderingIntentDefault);
++	dest = image ? CGImageDestinationCreateWithData(out, type, 1, NULL) : NULL;
++	if (!dest)
++		goto fail;
++
++	if (format == WINPR_IMAGE_JPEG)
++	{
++		const float quality = 0.92f;
++		CFNumberRef q = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &quality);
++		const void* keys[] = { kCGImageDestinationLossyCompressionQuality };
++		const void* values[] = { q };
++		props = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
++		                           &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++		if (q)
++			CFRelease(q);
++	}
++
++	CGImageDestinationAddImage(dest, image, props);
++	if (!CGImageDestinationFinalize(dest))
++		goto fail;
++
++	const CFIndex len = CFDataGetLength(out);
++	if ((len <= 0) || ((unsigned long long)len > UINT32_MAX))
++		goto fail;
++	result = malloc((size_t)len);
++	if (!result)
++		goto fail;
++	memcpy(result, CFDataGetBytePtr(out), (size_t)len);
++	*size = (UINT32)len;
++
++fail:
++	if (props)
++		CFRelease(props);
++	if (dest)
++		CFRelease(dest);
++	if (image)
++		CGImageRelease(image);
++	if (out)
++		CFRelease(out);
++	if (space)
++		CGColorSpaceRelease(space);
++	if (provider)
++		CGDataProviderRelease(provider);
++	if (bgraData)
++		CFRelease(bgraData);
++	free(bgra);
++	return result;
++}
++
++#endif /* WINPR_UTILS_IMAGE_APPLE */
+diff --git a/winpr/libwinpr/utils/image_apple.h b/winpr/libwinpr/utils/image_apple.h
+new file mode 100644
+index 000000000000..7bd20730397a
+--- /dev/null
++++ b/winpr/libwinpr/utils/image_apple.h
+@@ -0,0 +1,51 @@
++/**
++ * WinPR: Windows Portable Runtime
++ * Image Utils: ImageIO backend for macOS
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef LIBWINPR_UTILS_IMAGE_APPLE_H
++#define LIBWINPR_UTILS_IMAGE_APPLE_H
++
++#include <winpr/config.h>
++#include <winpr/wtypes.h>
++
++#if defined(WINPR_UTILS_IMAGE_APPLE)
++
++/** Decodes any image ImageIO can read (PNG, JPEG, TIFF, HEIC, GIF, WebP ...) into 32 bpp
++ *  top-down BGRA with straight (not premultiplied) alpha.
++ *  @return the size of the pixel buffer or -1 on failure. The buffer is freed with free(). */
++SSIZE_T winpr_apple_image_decode(const BYTE* data, size_t size, UINT32* width, UINT32* height,
++                                 UINT32* bpp, BYTE** pixels, UINT32* scanline);
++
++/** Encodes top-down BGR (24 bpp) or BGRA/BGRX (32 bpp) pixels as WINPR_IMAGE_PNG or
++ *  WINPR_IMAGE_JPEG. A 32 bpp source whose alpha bytes are all zero (the usual BI_RGB DIB) is
++ *  treated as opaque. @return a buffer freed with free(), or nullptr. */
++void* winpr_apple_image_encode(UINT32 format, const BYTE* pixels, UINT32 width, UINT32 height,
++                               UINT32 stride, UINT32 bpp, UINT32* size);
++
++#endif
++
++/* What the clipboard can convert, whichever backend provides it. */
++#if defined(WINPR_UTILS_IMAGE_PNG) || defined(WITH_LODEPNG) || defined(WINPR_UTILS_IMAGE_APPLE)
++#define WINPR_IMAGE_CAN_PNG
++#endif
++#if defined(WINPR_UTILS_IMAGE_JPEG) || defined(WINPR_UTILS_IMAGE_APPLE)
++#define WINPR_IMAGE_CAN_JPEG
++#endif
++#if defined(WINPR_UTILS_IMAGE_APPLE)
++#define WINPR_IMAGE_CAN_READ_TIFF
++#endif
++
++#endif /* LIBWINPR_UTILS_IMAGE_APPLE_H */
+diff --git a/winpr/libwinpr/utils/test/CMakeLists.txt b/winpr/libwinpr/utils/test/CMakeLists.txt
+index 8a9f99b9fee6..8ef254fb7c52 100644
+--- a/winpr/libwinpr/utils/test/CMakeLists.txt
++++ b/winpr/libwinpr/utils/test/CMakeLists.txt
+@@ -40,6 +40,10 @@ if(WITH_LODEPNG)
+   list(APPEND ${MODULES_PREFIX}_TESTS TestImage.c)
+ endif()
+ 
++if(WINPR_UTILS_IMAGE_APPLE)
++  list(APPEND ${MODULE_PREFIX}_TESTS TestImageApple.c)
++endif()
++
+ create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
+ 
+ set(FUZZERS TestFuzzCredSSP_Asn1.c TestFuzzImage.c)
+diff --git a/winpr/libwinpr/utils/test/TestImageApple.c b/winpr/libwinpr/utils/test/TestImageApple.c
+new file mode 100644
+index 000000000000..bf03af8935dd
+--- /dev/null
++++ b/winpr/libwinpr/utils/test/TestImageApple.c
+@@ -0,0 +1,168 @@
++/**
++ * WinPR: ImageIO image conversion (macOS)
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <winpr/config.h>
++#include <winpr/image.h>
++
++#define W 4u
++#define H 3u
++
++static wImage* make_image(BOOL withAlpha)
++{
++	wImage* img = winpr_image_new();
++	if (!img)
++		return NULL;
++	img->width = W;
++	img->height = H;
++	img->bitsPerPixel = 32;
++	img->bytesPerPixel = 4;
++	img->scanline = W * 4u;
++	img->data = calloc(H, W * 4u);
++	if (!img->data)
++	{
++		winpr_image_free(img, TRUE);
++		return NULL;
++	}
++	for (UINT32 y = 0; y < H; y++)
++	{
++		for (UINT32 x = 0; x < W; x++)
++		{
++			BYTE* p = &img->data[y * img->scanline + x * 4u];
++			p[0] = (BYTE)(10u + 40u * x); /* B */
++			p[1] = (BYTE)(20u + 60u * y); /* G */
++			p[2] = (BYTE)(200u - 30u * x); /* R */
++			/* A BI_RGB DIB leaves this byte 0; it must not turn the image invisible. */
++			p[3] = withAlpha ? ((x == 0) ? 0 : ((x == 1) ? 128 : 255)) : 0;
++		}
++	}
++	return img;
++}
++
++static BOOL near(BYTE a, BYTE b, unsigned tolerance)
++{
++	return (unsigned)abs((int)a - (int)b) <= tolerance;
++}
++
++static wImage* roundtrip(wImage* src, UINT32 format)
++{
++	size_t size = 0;
++	void* buffer = winpr_image_write_buffer(src, format, &size);
++	if (!buffer || (size == 0))
++	{
++		(void)fprintf(stderr, "encode format %u failed\n", (unsigned)format);
++		free(buffer);
++		return NULL;
++	}
++	wImage* out = winpr_image_new();
++	if (!out || (winpr_image_read_buffer(out, buffer, size) <= 0) || (out->width != W) ||
++	    (out->height != H) || (out->bitsPerPixel != 32))
++	{
++		(void)fprintf(stderr, "decode format %u failed\n", (unsigned)format);
++		winpr_image_free(out, TRUE);
++		out = NULL;
++	}
++	free(buffer);
++	return out;
++}
++
++static BOOL test_opaque_png(void)
++{
++	BOOL rc = FALSE;
++	wImage* src = make_image(FALSE);
++	wImage* out = src ? roundtrip(src, WINPR_IMAGE_PNG) : NULL;
++	if (!out)
++		goto fail;
++	for (size_t i = 0; i < W * H; i++)
++	{
++		const BYTE* a = &src->data[i * 4u];
++		const BYTE* b = &out->data[i * 4u];
++		if ((a[0] != b[0]) || (a[1] != b[1]) || (a[2] != b[2]) || (b[3] != 255))
++		{
++			(void)fprintf(stderr, "opaque png pixel %zu differs\n", i);
++			goto fail;
++		}
++	}
++	rc = TRUE;
++fail:
++	winpr_image_free(src, TRUE);
++	winpr_image_free(out, TRUE);
++	return rc;
++}
++
++static BOOL test_alpha_png(void)
++{
++	BOOL rc = FALSE;
++	wImage* src = make_image(TRUE);
++	wImage* out = src ? roundtrip(src, WINPR_IMAGE_PNG) : NULL;
++	if (!out)
++		goto fail;
++	for (size_t i = 0; i < W * H; i++)
++	{
++		const BYTE* a = &src->data[i * 4u];
++		const BYTE* b = &out->data[i * 4u];
++		if (b[3] != a[3])
++		{
++			(void)fprintf(stderr, "alpha png pixel %zu alpha %u != %u\n", i, b[3], a[3]);
++			goto fail;
++		}
++		/* fully transparent pixels carry no colour; half transparent ones lose a little */
++		if ((a[3] != 0) &&
++		    (!near(a[0], b[0], 2) || !near(a[1], b[1], 2) || !near(a[2], b[2], 2)))
++		{
++			(void)fprintf(stderr, "alpha png pixel %zu colour differs\n", i);
++			goto fail;
++		}
++	}
++	rc = TRUE;
++fail:
++	winpr_image_free(src, TRUE);
++	winpr_image_free(out, TRUE);
++	return rc;
++}
++
++static BOOL test_jpeg(void)
++{
++	wImage* src = make_image(FALSE);
++	wImage* out = src ? roundtrip(src, WINPR_IMAGE_JPEG) : NULL;
++	const BOOL rc = (out != NULL) && (out->data[3] == 255);
++	winpr_image_free(src, TRUE);
++	winpr_image_free(out, TRUE);
++	return rc;
++}
++
++int TestImageApple(int argc, char* argv[])
++{
++	WINPR_UNUSED(argc);
++	WINPR_UNUSED(argv);
++
++	if (!winpr_image_format_is_supported(WINPR_IMAGE_PNG) ||
++	    !winpr_image_format_is_supported(WINPR_IMAGE_JPEG))
++	{
++		(void)fprintf(stderr, "PNG/JPEG not reported as supported\n");
++		return -1;
++	}
++	if (!test_opaque_png())
++		return -1;
++	if (!test_alpha_png())
++		return -1;
++	if (!test_jpeg())
++		return -1;
++	return 0;
++}

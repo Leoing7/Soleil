@@ -1,0 +1,153 @@
+From b8969208c2ce7337ec192a50374882b6d0686343 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:14:22 +0800
+Subject: [PATCH 073/100] Expose and activate the exact reattached RemoteApp
+ start window
+
+---
+ client/SDL/SDL3/sdl_rail.cpp        | 42 ++++++++++++++++++++++-------
+ client/SDL/SDL3/sdl_rail.hpp        |  1 +
+ client/SDL/SDL3/sdl_rail_window.hpp |  6 +++++
+ 3 files changed, 40 insertions(+), 9 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index e47c7eca80fc..60f80ec287fa 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -969,11 +969,17 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 	{
+ 		auto& activation = _dockActivation;
+ 		auto result = soleil::dock::Activation::rejected;
+-		if (auto* window = getWindow(activation.id); window && window->visible() && window->presented() &&
++		if (auto* window = getWindow(activation.id); window && window->visible() &&
+ 		                                                 window->activatable() &&
+ 		                                                 dockGroupMatches(*window, activation.group))
+-			result = soleil::dock::activate(window->window(), activation.pid, activation.deadlineNS,
+-			                                activation.requested);
++		{
++			if (window->presented())
++				result = soleil::dock::activate(window->window(), activation.pid,
++				                                activation.deadlineNS, activation.requested);
++			else if (activation.group.empty() && window->reusedStartWindow())
++				result = soleil::dock::activate(nullptr, activation.pid, activation.deadlineNS,
++				                                activation.requested);
++		}
+ 		if (result == soleil::dock::Activation::waiting && sdl_push_update_after(25))
+ 			activation.retryAt = dockNow + 25;
+ 		else
+@@ -1493,9 +1499,11 @@ bool SdlRail::takePendingStart(bool timedOut)
+ 		_startPending = false;
+ 		/* The session works: programs opened later need no first exec result. */
+ 		_launchConfirmed = true;
++		w.markReusedStartWindow();
++		const auto name = soleil::railExecLogName(program ? program : "");
+ 		WLog_INFO(TAG, "'%s' is already open in window 0x%08" PRIx64 ", not opened again",
+-		          program ? program : "", id);
+-		sendClientActivate(static_cast<uint32_t>(id), true);
++		          name.empty() ? "-" : name.c_str(), id);
++		activateReusedWindow(w);
+ 		return false;
+ 	}
+ 	if (unknown && !timedOut)
+@@ -1504,6 +1512,19 @@ bool SdlRail::takePendingStart(bool timedOut)
+ 	return true;
+ }
+ 
++void SdlRail::activateReusedWindow(SdlRailWindow& window)
++{
++	if (window.serverMinimized() || window.railMinimized())
++		sendSystemCommand(&window, SC_RESTORE);
++	if (!window.presented())
++	{
++		/* A reattached window can need its first pixels even after other windows rendered. */
++		_refreshSent = false;
++		window.invalidateAll();
++	}
++	sendClientActivate(static_cast<uint32_t>(window.id()), true);
++}
++
+ bool SdlRail::executeStartProgram()
+ {
+ 	const auto* settings = _context->context()->settings;
+@@ -1843,10 +1864,12 @@ bool SdlRail::dockActivate(rdpContext* context, uint32_t id, int32_t pid, uint64
+ 	if (!rail)
+ 		return false;
+ 	std::unique_lock lock(rail->_windowsLock);
+-	const auto* window = rail->getWindow(id);
++	auto* window = rail->getWindow(id);
+ 	if (!rail->_rail || !window || !window->visible() || !window->activatable() ||
+ 	    (rail->_dockActivation.id && deadlineNS < rail->_dockActivation.deadlineNS))
+ 		return false;
++	if ((!group || !*group) && !window->presented() && window->reusedStartWindow())
++		rail->activateReusedWindow(*window);
+ 	rail->_dockActivation = { id, pid, deadlineNS, group ? group : "" };
+ 	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+@@ -1872,20 +1895,21 @@ void SdlRail::publishDockWindows()
+ 	_dockLastPublish = now;
+ 	for (const auto& [id, window] : _windows)
+ 	{
+-		if (window.isPopup() || !window.activatable())
++		if (window.isDeleted() || window.isPopup() || !window.activatable())
+ 			continue;
+ 		if (_dockWindows.count(id) == 0 && _dockWindows.size() >= 128)
+ 			continue;
+ 		const auto title = window.title();
+ 		const auto app = window.appId();
+ 		const auto& image = window.imageName();
+-		json_t* event = json_pack("{s:s,s:I,s:I,s:s,s:s,s:s,s:b}",
++		json_t* event = json_pack("{s:s,s:I,s:I,s:s,s:s,s:s,s:b,s:b}",
+ 		                         "type", "rail-window", "id", static_cast<json_int_t>(id),
+ 		                         "owner", static_cast<json_int_t>(window.owner()),
+ 		                         "appID", app.size() <= 1024 ? app.c_str() : "",
+ 		                         "image", image.size() <= 1024 ? image.c_str() : "",
+ 		                         "title", title.size() <= 2048 ? title.c_str() : "",
+-		                         "visible", window.visible() && window.presented());
++		                         "visible", window.visible() && window.presented(),
++		                         "reusedStartWindow", window.visible() && window.reusedStartWindow());
+ 		if (!event)
+ 			continue;
+ 		char* json = json_dumps(event, JSON_COMPACT);
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 5dedfebe38eb..324edac5a25b 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -202,6 +202,7 @@ class SdlRail
+ 	/* True when the exec waiting in startProgram() must go out now; activates the program's
+ 	 * window instead when one turned up. Caller holds _windowsLock. */
+ 	[[nodiscard]] bool takePendingStart(bool timedOut);
++	void activateReusedWindow(SdlRailWindow& window);
+ 	/* The exec client_rail_server_start_cmd would send. */
+ 	[[nodiscard]] bool executeStartProgram();
+ 	[[nodiscard]] UINT sendExecute(const RAIL_EXEC_ORDER& exec);
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 4352af47b760..1ade96749632 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -191,6 +191,10 @@ class SdlRailWindow
+ 	{
+ 		return _mapped;
+ 	}
++	/* The reconnect selected this exact server window for the startup program.
++	 * Guarded by the owning SdlRail's window lock. */
++	void markReusedStartWindow() { _reusedStartWindow = true; }
++	[[nodiscard]] bool reusedStartWindow() const { return _reusedStartWindow; }
+ 	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. */
+ 	void setIcon(const SdlRailIcon& icon);
+ #if defined(WITH_SOLEIL_RAIL_TRAY)
+@@ -228,6 +232,7 @@ class SdlRailWindow
+ 		_minState.rail = m;
+ 	}
+ 	void setServerMinimized(bool m);
++	[[nodiscard]] bool serverMinimized() const { return _minState.server; }
+ 	void noteLocalRestore();
+ 	[[nodiscard]] bool takeRestoreRetry();
+ 	/* Max or min pins the geometry (server/WM owns it): the client geometry apply is skipped. */
+@@ -273,6 +278,7 @@ class SdlRailWindow
+ 	[[nodiscard]] int hitAt(float x, float y) const;
+ 
+   private:
++	bool _reusedStartWindow = false;
+ 	void logPresent(bool presented, uint64_t scheduledAt);
+ 	void prepareGfxOpacity(int width, int height, bool localResize);
+ 	bool preparePaintVisibility();

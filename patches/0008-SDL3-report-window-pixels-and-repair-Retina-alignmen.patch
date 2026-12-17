@@ -1,0 +1,811 @@
+From 6f25956bdbfe2e662afa0c6611f668cc6c9694f3 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:08:49 +0800
+Subject: [PATCH 008/100] SDL3: report window pixels and repair Retina
+ alignment
+
+Report coherent SDL geometry to the stats worker, repair through the existing local control socket, and optionally restore a single windowed desktop within usable display bounds after a host-directed restart.
+---
+ client/SDL/SDL3/sdl_context.cpp    | 151 ++++++++++++++++++++++++++++-
+ client/SDL/SDL3/sdl_context.hpp    |   4 +
+ client/SDL/SDL3/sdl_disp.cpp       |  22 ++++-
+ client/SDL/SDL3/sdl_disp.hpp       |   6 +-
+ client/SDL/SDL3/sdl_utils.cpp      |   1 +
+ client/SDL/SDL3/sdl_utils.hpp      |   1 +
+ client/SDL/SDL3/sdl_window.cpp     |  65 +++++++++++++
+ client/SDL/SDL3/sdl_window.hpp     |   3 +
+ client/SDL/SDL3/soleil_control.cpp |  83 +++++++++++++++-
+ client/SDL/SDL3/soleil_control.hpp |  18 ++++
+ client/SDL/SDL3/soleil_stats.cpp   |  33 +++++++
+ client/SDL/SDL3/soleil_stats.hpp   |  12 +++
+ 12 files changed, 391 insertions(+), 8 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 7ab488fc2703..ac0c172765f1 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -19,12 +19,14 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <charconv>
+ #include <cmath>
+ #include <cfloat>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <string_view>
+ 
+ #include "sdl_context.hpp"
+ #include "soleil_stats.hpp"
+@@ -40,10 +42,38 @@
+ 
+ #include "dialogs/sdl_dialogs.hpp"
+ #include <freerdp/client/aad_helper.h>
++#include <freerdp/channels/disp.h>
+ 
+ static constexpr auto sdl_allow_screensaver = "sdl-allow-screensaver";
+ static constexpr auto sdl_connection_dialog = "sdl-connection-dialog";
+ 
++static std::optional<SDL_Rect> restoredWindowPlacement()
++{
++	const auto* value = getenv("SOLEIL_RESTORE_WINDOW");
++	if (!value)
++		return std::nullopt;
++	std::string_view fields(value);
++	SDL_Rect bounds{};
++	for (int* field : { &bounds.x, &bounds.y, &bounds.w, &bounds.h })
++	{
++		const auto delimiter = fields.find(',');
++		if ((field == &bounds.h) != (delimiter == std::string_view::npos))
++			return std::nullopt;
++		const auto item = fields.substr(0, delimiter);
++		if (item.empty())
++			return std::nullopt;
++		const auto end = item.data() + item.size();
++		const auto parsed = std::from_chars(item.data(), end, *field);
++		if (parsed.ec != std::errc{} || parsed.ptr != end || *field < -100000 || *field > 100000)
++			return std::nullopt;
++		if (delimiter != std::string_view::npos)
++			fields.remove_prefix(delimiter + 1);
++	}
++	if (bounds.w <= 0 || bounds.h <= 0)
++		return std::nullopt;
++	return bounds;
++}
++
+ /* Soleil: single-line lifecycle events on stderr for a hosting GUI.
+  * Only active when the environment variable SOLEIL_EVENT_PROTOCOL=1 is set,
+  * otherwise the client behaves exactly like upstream. */
+@@ -607,6 +637,13 @@ bool SdlContext::createWindows()
+ 		_windows.insert({ window.id(), std::move(window) });
+ 	}
+ 
++	if (soleil::eventsEnabled() && singleDesktopWindow() &&
++	    !freerdp_settings_get_bool(settings, FreeRDP_Fullscreen))
++	{
++		if (const auto bounds = restoredWindowPlacement())
++			std::ignore = _windows.begin()->second.restorePlacement(*bounds);
++	}
++	updateWindowMetrics();
+ 	return true;
+ }
+ 
+@@ -693,6 +730,13 @@ bool SdlContext::updateWindow(SDL_WindowID id)
+ 		return true;
+ 
+ 	auto& w = _windows.at(id);
++	if (pixelAlignmentEnabled())
++	{
++		const auto monitor = w.measureMonitor();
++		if (monitor.width > 0 && monitor.height > 0)
++			w.setMonitor(monitor);
++		return true;
++	}
+ 	auto m = w.monitor(true);
+ 	auto r = w.rect();
+ 	m.width = r.w;
+@@ -963,6 +1007,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 		{
+ #if defined(WITH_SOLEIL_CONTROL)
+ 			_control.cancelTyping("not-connected");
++			_control.cancelPixelAlignment("not-connected");
+ #endif
+ 			if (soleil::eventsEnabled())
+ 				_reconnectAuth = ReconnectAuth::ReuseCredentials;
+@@ -1541,11 +1586,23 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 
+ 	switch (ev.type)
+ 	{
++		case SDL_EVENT_WINDOW_SHOWN:
++		case SDL_EVENT_WINDOW_HIDDEN:
++		case SDL_EVENT_WINDOW_MINIMIZED:
++		case SDL_EVENT_WINDOW_MAXIMIZED:
++		case SDL_EVENT_WINDOW_RESTORED:
++		case SDL_EVENT_WINDOW_RESIZED:
++		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
++		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
++		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
++			updateWindowMetrics();
++			break;
+ 		case SDL_EVENT_WINDOW_MOUSE_ENTER:
+ 			return restoreCursor();
+ 		case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+ 			if (!resizeToScale(window))
+ 				return false;
++			updateWindowMetrics();
+ 			if (isConnected())
+ 			{
+ 				if (!window->fill())
+@@ -1557,8 +1614,11 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 			}
+ 			break;
+ 		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+-			if (!resizeToScale(window))
++			// With opt-in Retina alignment, keep the user's windowed resize until they ask
++			// to fit the negotiated desktop. Preserve the normal density-change handler.
++			if (!(pixelAlignmentEnabled() && singleDesktopWindow()) && !resizeToScale(window))
+ 				return false;
++			updateWindowMetrics();
+ 			if (!window->fill())
+ 				return false;
+ 			if (!drawToWindow(*window))
+@@ -1568,6 +1628,7 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 			break;
+ 		case SDL_EVENT_WINDOW_MOVED:
+ 		{
++			updateWindowMetrics();
+ 			auto r = window->rect();
+ 			auto id = window->id();
+ 			SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "%u: %dx%d-%dx%d", id, r.x, r.y, r.w, r.h);
+@@ -1867,6 +1928,10 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 	switch (ev.type)
+ 	{
+ #if defined(WITH_SOLEIL_CONTROL)
++		case SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN:
++			if (_control.pixelAlignmentPending(ev.user.code))
++				_control.finishPixelAlignment(ev.user.code, alignPixels());
++			return true;
+ 		case SDL_EVENT_USER_SOLEIL_FULLSCREEN:
+ 			std::ignore = ev.user.code < 0 ? toggleFullscreen() : setFullscreen(ev.user.code != 0);
+ 			return true;
+@@ -2026,6 +2091,87 @@ void SdlContext::setCredentialsRead()
+ 	_credentialsRead = true;
+ }
+ 
++bool SdlContext::singleDesktopWindow() const
++{
++	const auto settings = context()->settings;
++	return _windows.size() == 1 && !freerdp_settings_get_bool(settings, FreeRDP_UseMultimon) &&
++	       !freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode);
++}
++
++bool SdlContext::pixelAlignmentEnabled() const
++{
++	const auto* density = getenv("SOLEIL_PIXEL_DENSITY");
++	return soleil::eventsEnabled() && density && strcmp(density, "retina") == 0 &&
++	       !freerdp_settings_get_bool(context()->settings, FreeRDP_SmartSizing);
++}
++
++void SdlContext::updateWindowMetrics()
++{
++	if (!soleil::eventsEnabled() || !singleDesktopWindow())
++		return;
++	auto window = _windows.begin()->second.window();
++	if (!window || (SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0)
++	{
++		soleil::statsWindow({});
++		return;
++	}
++
++	soleil::WindowMetrics geometry;
++	if (!SDL_GetWindowSizeInPixels(window, &geometry.width, &geometry.height))
++		return;
++	geometry.scale = SDL_GetWindowPixelDensity(window);
++	geometry.fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
++	int x = 0;
++	int y = 0;
++	if (SDL_GetWindowPosition(window, &x, &y))
++	{
++		geometry.x = x;
++		geometry.y = y;
++	}
++	soleil::statsWindow(geometry);
++}
++
++const char* SdlContext::alignPixels()
++{
++	if (!pixelAlignmentEnabled() || !singleDesktopWindow())
++		return "unsupported";
++
++	int remoteWidth = 0;
++	int remoteHeight = 0;
++	{
++		std::unique_lock lock(_critical);
++		if (!_primary)
++			return "not-connected";
++		remoteWidth = _primary->w;
++		remoteHeight = _primary->h;
++	}
++	auto& window = _windows.begin()->second;
++	int width = 0;
++	int height = 0;
++	if (!SDL_GetWindowSizeInPixels(window.window(), &width, &height))
++		return "operation-failed";
++	if (width == remoteWidth && height == remoteHeight)
++		return nullptr;
++
++	if (freerdp_settings_get_bool(context()->settings, FreeRDP_DynamicResolutionUpdate))
++	{
++		if (!_disp.canSendLayout() ||
++		    (width < DISPLAY_CONTROL_MIN_MONITOR_WIDTH) ||
++		    (width > DISPLAY_CONTROL_MAX_MONITOR_WIDTH) ||
++		    (height < DISPLAY_CONTROL_MIN_MONITOR_HEIGHT) ||
++		    (height > DISPLAY_CONTROL_MAX_MONITOR_HEIGHT))
++			return "unsupported";
++		// RDPEDISP requires an even width. On a 1x display a one-pixel adjustment
++		// causes a size event, which in turn requests the representable remote layout.
++		if ((width % 2) != 0)
++			return window.resizeToPixels(width - 1, height) ? nullptr : "unsupported";
++		return _disp.requestPixelAlignment(window.id()) ? nullptr : "operation-failed";
++	}
++	if ((SDL_GetWindowFlags(window.window()) & SDL_WINDOW_FULLSCREEN) != 0)
++		return "unsupported";
++	return window.resizeToPixels(remoteWidth, remoteHeight) ? nullptr : "operation-failed";
++}
++
+ bool SdlContext::resizeToScale(SdlWindow* window)
+ {
+ 	if (freerdp_settings_get_bool(context()->settings, FreeRDP_SmartSizing))
+@@ -2353,7 +2499,8 @@ bool SdlContext::setResizeable(bool enable)
+ 	const auto settings = context()->settings;
+ 	const bool dyn = freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate);
+ 	const bool smart = freerdp_settings_get_bool(settings, FreeRDP_SmartSizing);
+-	bool use = (dyn && enable) || smart;
++	const bool pixelResize = !dyn && pixelAlignmentEnabled() && singleDesktopWindow();
++	const bool use = (dyn && enable) || smart || pixelResize;
+ 
+ 	for (const auto& window : _windows)
+ 	{
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 26f427e777e1..adfdd274943c 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -179,6 +179,10 @@ class SdlContext
+ 	void setCredentialsRead();
+ 
+   private:
++	[[nodiscard]] bool singleDesktopWindow() const;
++	[[nodiscard]] bool pixelAlignmentEnabled() const;
++	[[nodiscard]] const char* alignPixels();
++	void updateWindowMetrics();
+ 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
+ 	[[nodiscard]] bool useLocalScale() const;
+ 
+diff --git a/client/SDL/SDL3/sdl_disp.cpp b/client/SDL/SDL3/sdl_disp.cpp
+index bb7524edde50..bcf182abe171 100644
+--- a/client/SDL/SDL3/sdl_disp.cpp
++++ b/client/SDL/SDL3/sdl_disp.cpp
+@@ -270,7 +270,8 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
+ 		layouts.emplace_back(layout);
+ 	}
+ 
+-	if (!settings_changed(layouts))
++	const auto force = _forcePixelLayout.exchange(false);
++	if (!force && !settings_changed(layouts))
+ 		return true;
+ 
+ 	WINPR_ASSERT(_disp);
+@@ -279,7 +280,11 @@ bool sdlDispContext::sendLayout(const rdpMonitor* monitors, size_t nmonitors)
+ 	const auto ret = IFCALLRESULT(CHANNEL_RC_OK, _disp->SendMonitorLayout, _disp,
+ 	                              static_cast<UINT32>(len), layouts.data());
+ 	if (ret != CHANNEL_RC_OK)
++	{
++		if (force)
++			_forcePixelLayout = true;
+ 		return false;
++	}
+ 	_last_sent_layout = std::move(layouts);
+ 	return true;
+ }
+@@ -313,6 +318,19 @@ bool sdlDispContext::updateMonitor(SDL_WindowID id)
+ 	return addTimer();
+ }
+ 
++bool sdlDispContext::canSendLayout() const
++{
++	return _activated;
++}
++
++bool sdlDispContext::requestPixelAlignment(SDL_WindowID id)
++{
++	if (!canSendLayout())
++		return false;
++	_forcePixelLayout = true;
++	return updateMonitor(id);
++}
++
+ bool sdlDispContext::updateMonitors(SDL_EventType type, SDL_DisplayID displayID)
+ {
+ 	auto settings = _sdl->context()->settings;
+@@ -502,6 +520,8 @@ bool sdlDispContext::uninit(DispClientContext* disp)
+ 	if (!disp)
+ 		return false;
+ 
++	_activated = false;
++	_forcePixelLayout = false;
+ 	_disp = nullptr;
+ 	return _sdl->setResizeable(false);
+ }
+diff --git a/client/SDL/SDL3/sdl_disp.hpp b/client/SDL/SDL3/sdl_disp.hpp
+index 8dd12f64cc5e..48ae47322706 100644
+--- a/client/SDL/SDL3/sdl_disp.hpp
++++ b/client/SDL/SDL3/sdl_disp.hpp
+@@ -18,6 +18,7 @@
+  */
+ #pragma once
+ 
++#include <atomic>
+ #include <vector>
+ 
+ #include <freerdp/types.h>
+@@ -45,6 +46,8 @@ class sdlDispContext
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_DisplayEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_WindowEvent& ev);
++	[[nodiscard]] bool requestPixelAlignment(SDL_WindowID id);
++	[[nodiscard]] bool canSendLayout() const;
+ 
+   private:
+ 	[[nodiscard]] UINT DisplayControlCaps(UINT32 maxNumMonitors, UINT32 maxMonitorAreaFactorA,
+@@ -70,7 +73,8 @@ class sdlDispContext
+ 	SdlContext* _sdl = nullptr;
+ 	DispClientContext* _disp = nullptr;
+ 	UINT64 _lastSentDate = 0;
+-	bool _activated = false;
++	std::atomic<bool> _activated{ false };
++	std::atomic<bool> _forcePixelLayout{ false };
+ 	bool _waitingResize = false;
+ 	SDL_TimerID _timer = 0;
+ 	unsigned _timer_retries = 0;
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 884351c113b4..03455bcdc1ba 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -408,6 +408,7 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_RESIZEABLE);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_FULLSCREEN);
+ 			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_FULLSCREEN);
++			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_MINIMIZE);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_NULL);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_DEFAULT);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index bef0a6e024df..822621ed154a 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -52,6 +52,7 @@ enum
+ 	SDL_EVENT_USER_AUTH_DIALOG,
+ 	SDL_EVENT_USER_SCARD_DIALOG,
+ 	SDL_EVENT_USER_SOLEIL_FULLSCREEN,
++	SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN,
+ 	SDL_EVENT_USER_RETRY_DIALOG,
+ 
+ 	SDL_EVENT_USER_CERT_RESULT,
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 4d5ef066d230..437d763772bc 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -17,6 +17,7 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
++#include <algorithm>
+ #include <limits>
+ #include <sstream>
+ #include <cmath>
+@@ -171,6 +172,11 @@ rdpMonitor SdlWindow::monitor(bool isPrimary) const
+ 	return m;
+ }
+ 
++rdpMonitor SdlWindow::measureMonitor() const
++{
++	return query(_window, SDL_GetDisplayForWindow(_window), true);
++}
++
+ void SdlWindow::setMonitor(rdpMonitor monitor)
+ {
+ 	_monitor = monitor;
+@@ -276,6 +282,65 @@ bool SdlWindow::resize(const SDL_Point& size)
+ 	return SDL_SetWindowSize(_window, size.x, size.y);
+ }
+ 
++bool SdlWindow::resizeToPixels(int width, int height)
++{
++	if (!_window || width <= 0 || height <= 0 ||
++	    (SDL_GetWindowFlags(_window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) != 0)
++		return false;
++	const auto density = static_cast<double>(SDL_GetWindowPixelDensity(_window));
++	if (!std::isfinite(density) || density < 1.0)
++		return false;
++	const auto w = static_cast<int>(std::lround(static_cast<double>(width) / density));
++	const auto h = static_cast<int>(std::lround(static_cast<double>(height) / density));
++	// SDL accepts whole window coordinates. Refuse a backing size the display cannot represent.
++	if ((w <= 0) || (h <= 0) || (std::lround(w * density) != width) ||
++	    (std::lround(h * density) != height))
++		return false;
++	if ((SDL_GetWindowFlags(_window) & SDL_WINDOW_MAXIMIZED) && !SDL_RestoreWindow(_window))
++		return false;
++	if (!resize({ w, h }))
++		return false;
++	// Keep subsequent display-density changes based on the negotiated pixels.
++	_initialW = width;
++	_initialH = height;
++	return true;
++}
++
++bool SdlWindow::restorePlacement(const SDL_Rect& bounds)
++{
++	if (!_window || (SDL_GetWindowFlags(_window) & SDL_WINDOW_FULLSCREEN) != 0)
++		return false;
++	const auto display = SDL_GetDisplayForRect(&bounds);
++	SDL_Rect usable{};
++	if (!display || !SDL_GetDisplayUsableBounds(display, &usable))
++		return false;
++
++	int top = 0;
++	int left = 0;
++	int bottom = 0;
++	int right = 0;
++	std::ignore = SDL_GetWindowBordersSize(_window, &top, &left, &bottom, &right);
++	usable.x += left;
++	usable.y += top;
++	usable.w -= left + right;
++	usable.h -= top + bottom;
++	if (usable.w <= 0 || usable.h <= 0)
++		return false;
++
++	const int width = std::min(bounds.w, usable.w);
++	const int height = std::min(bounds.h, usable.h);
++	const int x = std::clamp(bounds.x, usable.x, usable.x + usable.w - width);
++	const int y = std::clamp(bounds.y, usable.y, usable.y + usable.h - height);
++	if (!SDL_SetWindowPosition(_window, x, y) || !resize({ width, height }))
++		return false;
++
++	const auto* mode = SDL_GetDesktopDisplayMode(display);
++	const auto density = (mode && mode->pixel_density > 0) ? mode->pixel_density : 1.0f;
++	_initialW = static_cast<int>(std::lround(width * static_cast<double>(density)));
++	_initialH = static_cast<int>(std::lround(height * static_cast<double>(density)));
++	return true;
++}
++
+ void SdlWindow::ensureRenderTarget()
+ {
+ 	if (!_renderer)
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index b386c89f21da..e20b81f09b47 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -60,6 +60,7 @@ class SdlWindow
+ 	[[nodiscard]] Sint32 offsetY() const;
+ 
+ 	[[nodiscard]] rdpMonitor monitor(bool isPrimary) const;
++	[[nodiscard]] rdpMonitor measureMonitor() const;
+ 	void setMonitor(rdpMonitor monitor);
+ 
+ 	[[nodiscard]] float scale() const;
+@@ -74,6 +75,8 @@ class SdlWindow
+ 	void minimize();
+ 
+ 	[[nodiscard]] bool resizeToScale();
++	[[nodiscard]] bool resizeToPixels(int width, int height);
++	[[nodiscard]] bool restorePlacement(const SDL_Rect& bounds);
+ 	[[nodiscard]] bool resize(const SDL_Point& size);
+ 
+ 	[[nodiscard]] bool drawRect(SDL_Surface* surface, SDL_Point offset, const SDL_Rect& srcRect);
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 880d18085d16..4cf95c01e14b 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -23,6 +23,9 @@
+ #include <winpr/string.h>
+ #include <winpr/synch.h>
+ 
++#include <algorithm>
++#include <utility>
++
+ #include <scoped_guard.hpp>
+ 
+ #include "sdl_utils.hpp"
+@@ -185,6 +188,7 @@ namespace soleil
+ 		_line.clear();
+ 		_discardLine = false;
+ 		cancelTyping(nullptr);
++		cancelPixelAlignment();
+ 	}
+ 
+ 	bool Control::active() const
+@@ -199,18 +203,22 @@ namespace soleil
+ 
+ 	DWORD Control::waitTime() const
+ 	{
+-		if (!_typing)
++		if (!active())
+ 			return INFINITE;
+ 		const auto now = SDL_GetTicks();
+-		return (now < _typing->nextTick) ? static_cast<DWORD>(_typing->nextTick - now) : 0;
++		const DWORD typingWait = !_typing ? INFINITE :
++		    ((now < _typing->nextTick) ? static_cast<DWORD>(_typing->nextTick - now) : 0);
++		std::lock_guard lock(_pixelMutex);
++		return _pixelAlignment ? std::min<DWORD>(typingWait, 20) : typingWait;
+ 	}
+ 
+ 	void Control::pump(rdpContext* context, SDL_Surface* surface, bool connected, bool readable)
+ 	{
+ 		if (readable)
+ 			readCommands(context, surface, connected);
+-		if (_typing && waitTime() == 0)
++		if (_typing && SDL_GetTicks() >= _typing->nextTick)
+ 			sendNextScalar(context, connected);
++		replyToPixelAlignment(connected);
+ 	}
+ 
+ 	void Control::readCommands(rdpContext* context, SDL_Surface* surface, bool connected)
+@@ -263,7 +271,8 @@ namespace soleil
+ 
+ 		const std::string_view name(command);
+ 		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
+-		    name != "screenshot" && name != "disconnect" && name != "stats-interval")
++		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
++		    name != "pixel-align")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -313,6 +322,12 @@ namespace soleil
+ 		}
+ 		else if (name == "screenshot")
+ 			error = saveScreenshot(surface, json_string_value(json_object_get(body.get(), "path")));
++		else if (name == "pixel-align")
++		{
++			error = startPixelAlignment(id);
++			if (!error)
++				return;
++		}
+ 		else if (name == "disconnect")
+ 		{
+ 			cancelTyping("not-connected");
+@@ -338,6 +353,66 @@ namespace soleil
+ 		reply(id, error);
+ 	}
+ 
++	const char* Control::startPixelAlignment(int64_t id)
++	{
++		std::lock_guard lock(_pixelMutex);
++		if (_pixelAlignment)
++			return "operation-failed";
++		_pixelSerial = (_pixelSerial == INT32_MAX) ? 1 : _pixelSerial + 1;
++		_pixelAlignment = PixelAlignment{ id, _pixelSerial, SDL_GetTicks() + 1500 };
++		SDL_Event event{};
++		event.type = SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN;
++		event.user.code = _pixelSerial;
++		if (!SDL_PushEvent(&event))
++		{
++			_pixelAlignment.reset();
++			return "operation-failed";
++		}
++		return nullptr;
++	}
++
++	bool Control::pixelAlignmentPending(Sint32 serial)
++	{
++		std::lock_guard lock(_pixelMutex);
++		return _pixelAlignment && _pixelAlignment->serial == serial &&
++		       SDL_GetTicks() < _pixelAlignment->deadline;
++	}
++
++	void Control::finishPixelAlignment(Sint32 serial, const char* error)
++	{
++		std::lock_guard lock(_pixelMutex);
++		if (!_pixelAlignment || _pixelAlignment->serial != serial)
++			return;
++		_pixelAlignment->error = error;
++		_pixelAlignment->complete = true;
++	}
++
++	void Control::cancelPixelAlignment(const char* error)
++	{
++		std::optional<PixelAlignment> cancelled;
++		{
++			std::lock_guard lock(_pixelMutex);
++			cancelled = std::exchange(_pixelAlignment, std::nullopt);
++		}
++		if (cancelled && error)
++			reply(cancelled->id, error);
++	}
++
++	void Control::replyToPixelAlignment(bool connected)
++	{
++		std::optional<PixelAlignment> completed;
++		{
++			std::lock_guard lock(_pixelMutex);
++			if (!_pixelAlignment || (connected && !_pixelAlignment->complete &&
++			                         SDL_GetTicks() < _pixelAlignment->deadline))
++				return;
++			completed = std::exchange(_pixelAlignment, std::nullopt);
++		}
++		const char* error = connected ? (completed->complete ? completed->error : "operation-failed") :
++		                               "not-connected";
++		reply(completed->id, error);
++	}
++
+ 	void Control::reply(int64_t id, const char* error)
+ 	{
+ 		const std::string message = "{\"id\":" + std::to_string(id) +
+diff --git a/client/SDL/SDL3/soleil_control.hpp b/client/SDL/SDL3/soleil_control.hpp
+index cc77412dfc6d..73d40b62b08d 100644
+--- a/client/SDL/SDL3/soleil_control.hpp
++++ b/client/SDL/SDL3/soleil_control.hpp
+@@ -4,6 +4,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -29,6 +30,9 @@ namespace soleil
+ 		[[nodiscard]] DWORD waitTime() const;
+ 		void pump(rdpContext* context, SDL_Surface* surface, bool connected, bool readable);
+ 		void cancelTyping(const char* error);
++		void cancelPixelAlignment(const char* error = nullptr);
++		[[nodiscard]] bool pixelAlignmentPending(Sint32 serial);
++		void finishPixelAlignment(Sint32 serial, const char* error);
+ 
+ 	  private:
+ 		void readCommands(rdpContext* context, SDL_Surface* surface, bool connected);
+@@ -37,6 +41,8 @@ namespace soleil
+ 		[[nodiscard]] const char* saveScreenshot(SDL_Surface* surface, const char* path);
+ 		[[nodiscard]] const char* startTyping(int64_t id, const char* text);
+ 		void sendNextScalar(rdpContext* context, bool connected);
++		[[nodiscard]] const char* startPixelAlignment(int64_t id);
++		void replyToPixelAlignment(bool connected);
+ 
+ 		struct Typing
+ 		{
+@@ -46,6 +52,15 @@ namespace soleil
+ 			Uint64 nextTick = 0;
+ 		};
+ 
++		struct PixelAlignment
++		{
++			int64_t id;
++			Sint32 serial;
++			Uint64 deadline;
++			const char* error = nullptr;
++			bool complete = false;
++		};
++
+ 		std::atomic<bool> _active{ false };
+ 		int _socket = -1;
+ 		int _directory = -1;
+@@ -54,6 +69,9 @@ namespace soleil
+ 		std::string _line;
+ 		bool _discardLine = false;
+ 		std::optional<Typing> _typing;
++		mutable std::mutex _pixelMutex;
++		std::optional<PixelAlignment> _pixelAlignment;
++		Sint32 _pixelSerial = 0;
+ 	};
+ } // namespace soleil
+ 
+diff --git a/client/SDL/SDL3/soleil_stats.cpp b/client/SDL/SDL3/soleil_stats.cpp
+index a880dfea63e8..dce685fa3fae 100644
+--- a/client/SDL/SDL3/soleil_stats.cpp
++++ b/client/SDL/SDL3/soleil_stats.cpp
+@@ -5,6 +5,7 @@
+ #include <atomic>
+ #include <charconv>
+ #include <chrono>
++#include <cmath>
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdlib>
+@@ -291,6 +292,12 @@ namespace
+ 				sawTcp.store(true, std::memory_order_relaxed);
+ 		}
+ 
++		void setWindow(WindowMetrics window)
++		{
++			std::lock_guard lock(_windowMutex);
++			_window = window;
++		}
++
+ 		Traffic tcp;
+ 		std::array<Traffic, channelNames.size()> channels;
+ 		std::array<Counter, codecNames.size()> codecs{};
+@@ -308,6 +315,23 @@ namespace
+ 		Durations presentTimes;
+ 
+ 	  private:
++		void emitWindow(std::ostream& out)
++		{
++			const auto window = [this]()
++			{
++				std::lock_guard lock(_windowMutex);
++				return _window;
++			}();
++			if (window.width <= 0 || window.height <= 0)
++				return;
++			out << ",\"winW\":" << window.width << ",\"winH\":" << window.height;
++			if (window.scale > 0 && std::isfinite(window.scale))
++				out << ",\"scale\":" << window.scale;
++			if (window.x && window.y)
++				out << ",\"winX\":" << *window.x << ",\"winY\":" << *window.y;
++			out << ",\"fullscreen\":" << (window.fullscreen ? "true" : "false");
++		}
++
+ 		void emitTcp(std::ostream& out)
+ 		{
+ #if defined(__APPLE__)
+@@ -410,6 +434,7 @@ namespace
+ 				out << "\"type\":\"stats\",\"t\":" << (winpr_GetTickCount64NS() - _start) / 1000000;
+ 				emitCounters(out);
+ 				emitTcp(out);
++				emitWindow(out);
+ 				const auto size = resolution.load(std::memory_order_relaxed);
+ 				if (size && size != _lastSize)
+ 				{
+@@ -432,6 +457,8 @@ namespace
+ 		bool _stopped = false;
+ 		uint64_t _lastSize = 0;
+ 		bool _sentAutodetect = false;
++		std::mutex _windowMutex;
++		WindowMetrics _window;
+ #if defined(__APPLE__)
+ 		std::mutex _socketMutex;
+ 		std::map<int, TcpSocket> _sockets;
+@@ -591,6 +618,12 @@ void statsResolution(uint32_t width, uint32_t height)
+ 	stats().isConnected.store(true, std::memory_order_relaxed);
+ }
+ 
++void statsWindow(WindowMetrics window)
++{
++	if (eventsEnabled())
++		stats().setWindow(window);
++}
++
+ uint64_t statsPaintTime()
+ {
+ 	return statsActive() ? winpr_GetTickCount64NS() : 0;
+diff --git a/client/SDL/SDL3/soleil_stats.hpp b/client/SDL/SDL3/soleil_stats.hpp
+index ef4c44043f8e..266c5edc1ae7 100644
+--- a/client/SDL/SDL3/soleil_stats.hpp
++++ b/client/SDL/SDL3/soleil_stats.hpp
+@@ -1,14 +1,26 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <optional>
+ #include <freerdp/types.h>
+ 
+ namespace soleil
+ {
++	struct WindowMetrics
++	{
++		int width = 0;
++		int height = 0;
++		float scale = 0;
++		std::optional<int> x;
++		std::optional<int> y;
++		bool fullscreen = false;
++	};
++
+ 	void startStats(rdpContext* context);
+ 	void stopStats();
+ 	[[nodiscard]] bool setStatsInterval(uint32_t intervalMs);
+ 	void statsResolution(uint32_t width, uint32_t height);
++	void statsWindow(WindowMetrics window);
+ 	[[nodiscard]] uint64_t statsPaintTime();
+ 	void statsUsePaintTime(uint64_t time);
+ 	void statsPresented(bool success);

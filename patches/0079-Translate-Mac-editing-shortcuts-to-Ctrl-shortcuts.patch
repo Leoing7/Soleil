@@ -1,0 +1,809 @@
+From 2f5bc9290b25852b3a047e3154ec62c11b4d2664 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:57:38 +0800
+Subject: [PATCH 079/100] Translate Mac editing shortcuts to Ctrl shortcuts
+
+With SOLEIL_MAC_SHORTCUTS on (the default), Cmd+A/C/F/V/X/Z reach the
+server as Ctrl+<key> and Cmd+Shift+Z as Ctrl+Y (the server's Shift is
+lifted for it and pressed again afterwards). The Cmd press is held back
+until the next key decides what it is, so a translated shortcut never
+leaks a Win press and opens the Start menu. Any other key, a mouse
+click, or Cmd tapped alone still sends Win as before.
+
+Keys are matched by position before the remap table. Every press the
+translator sends is tracked and released on focus loss, mode switches
+and hotkeys; after a transport loss the state is dropped silently.
+SOLEIL_MAC_SHORTCUTS=0 keeps Cmd a plain Win key.
+---
+ client/SDL/SDL3/CMakeLists.txt                |   3 +
+ client/SDL/SDL3/sdl_context.cpp               |   2 +
+ client/SDL/SDL3/sdl_input.cpp                 |  56 +++
+ client/SDL/SDL3/sdl_input.hpp                 |   7 +
+ client/SDL/SDL3/sdl_text_input.cpp            |   4 +
+ client/SDL/SDL3/soleil_mac_shortcuts.hpp      | 406 ++++++++++++++++++
+ .../SDL/SDL3/test/TestSoleilMacShortcuts.cpp  | 166 +++++++
+ 7 files changed, 644 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_mac_shortcuts.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 5fbcc302bed3..856bb0943768 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -262,6 +262,9 @@ if(BUILD_TESTING)
+   add_executable(TestSoleilTextKeys test/TestSoleilTextKeys.cpp)
+   set_target_properties(TestSoleilTextKeys PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+   add_test(NAME TestSoleilTextKeys COMMAND TestSoleilTextKeys)
++  add_executable(TestSoleilMacShortcuts test/TestSoleilMacShortcuts.cpp)
++  set_target_properties(TestSoleilMacShortcuts PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
++  add_test(NAME TestSoleilMacShortcuts COMMAND TestSoleilMacShortcuts)
+   add_executable(TestSoleilScroll test/TestSoleilScroll.cpp)
+   add_test(NAME TestSoleilScroll COMMAND TestSoleilScroll)
+   add_executable(TestSoleilTray test/TestSoleilTray.cpp soleil_rail_icon.cpp)
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 83658fd2254c..c6d080dc5d04 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -2150,6 +2150,8 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 		ev.x = native->x;
+ 		ev.y = native->y;
+ 	}
++	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
++		_input.flushMacShortcutCmd();
+ 	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button == SDL_BUTTON_LEFT)
+ 		_input.recordTextClick(ev.windowID, ev.x, ev.y);
+ 	SDL_Event copy = {};
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 287c34494745..bb484921e60f 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -31,6 +31,8 @@
+ #include <tuple>
+ 
+ #include <freerdp/utils/string.h>
++#include <cstdlib>
++#include <cstring>
+ #include <freerdp/scancode.h>
+ #include <freerdp/locale/keyboard.h>
+ #include <freerdp/locale/locale.h>
+@@ -625,6 +627,8 @@ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ 		return false;
+ 
+ 	_controlKeys.set(ev.scancode);
++	/* The Cmd of Ctrl+Alt+Cmd belongs to the hotkey: its release must not tap Win. */
++	_macShortcuts.discardPending();
+ 	if (keyboardModeManaged())
+ 		releaseKeyboardKeys();
+ 
+@@ -678,6 +682,8 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 	if ((rdp_scancode == RDP_SCANCODE_UNKNOWN) && (ev.raw == 0xE036))
+ 		rdp_scancode = RDP_SCANCODE_RSHIFT;
+ #endif
++	if (handleMacShortcut(ev, rdp_scancode))
++		return true;
+ 	/* The modifiers held when this key was pressed: SDL_GetModState() is the state after every
+ 	 * event already queued, so a hotkey could be missed, or fire on a plain key typed just
+ 	 * before a modifier. */
+@@ -776,6 +782,50 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 	                                            ev.type == SDL_EVENT_KEY_DOWN, ev.repeat, scancode);
+ }
+ 
++bool sdlInput::handleMacShortcut(const SDL_KeyboardEvent& ev, UINT32 rdp_scancode)
++{
++	if (keyboardModeManaged() && !_keyboardReady)
++		return false;
++	const bool down = ev.type == SDL_EVENT_KEY_DOWN;
++	const bool isShift =
++	    rdp_scancode == RDP_SCANCODE_LSHIFT || rdp_scancode == RDP_SCANCODE_RSHIFT;
++	if (!_macShortcuts.wants(rdp_scancode))
++	{
++		if (isShift)
++			_macShortcuts.shiftSent(rdp_scancode, down);
++		return false;
++	}
++	const auto mods = ev.mod;
++	const auto result =
++	    down ? _macShortcuts.keyDown(ev.scancode, rdp_scancode, ev.repeat, mods & SDL_KMOD_SHIFT,
++	                                 mods & SDL_KMOD_CTRL, mods & SDL_KMOD_ALT)
++	         : _macShortcuts.keyUp(ev.scancode, rdp_scancode, mods & SDL_KMOD_SHIFT);
++	sendMacShortcutEmits(result.emits);
++	if (result.passthrough && isShift)
++		_macShortcuts.shiftSent(rdp_scancode, down);
++	return !result.passthrough;
++}
++
++void sdlInput::sendMacShortcutEmits(const std::vector<soleil::MacShortcutEmit>& emits)
++{
++	auto* input = _sdl->context()->input;
++	for (const auto& e : emits)
++	{
++		const auto code = freerdp_keyboard_remap_key(_remapTable, e.scancode);
++		std::ignore = freerdp_input_send_keyboard_event_ex(input, e.down, e.repeat, code);
++	}
++}
++
++void sdlInput::releaseMacShortcuts()
++{
++	sendMacShortcutEmits(_macShortcuts.release());
++}
++
++void sdlInput::flushMacShortcutCmd()
++{
++	sendMacShortcutEmits(_macShortcuts.flushPending());
++}
++
+ bool sdlInput::keyboard_grab(Uint32 windowID, bool enable)
+ {
+ 	const auto window = _sdl->getWindowForId(windowID);
+@@ -824,6 +874,10 @@ sdlInput::sdlInput(SdlContext* sdl)
+ 	_hotkeyGrab = prefKeyValue("SDL_Grab", SDL_SCANCODE_G);
+ 	_hotkeyDisconnect = prefKeyValue("SDL_Disconnect", SDL_SCANCODE_D);
+ 	_hotkeyMinimize = prefKeyValue("SDL_Minimize", SDL_SCANCODE_M);
++	/* SOLEIL_MAC_SHORTCUTS=0 keeps Cmd as a plain Win key. Default: on. */
++	const char* macShortcuts = std::getenv("SOLEIL_MAC_SHORTCUTS");
++	_macShortcuts.setEnabled(!macShortcuts || (strcmp(macShortcuts, "0") != 0 &&
++	                                           strcmp(macShortcuts, "off") != 0));
+ }
+ 
+ sdlInput::~sdlInput()
+@@ -861,6 +915,8 @@ bool sdlInput::initialize()
+ #if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
+ bool sdlInput::sendSystemShortcut(UINT32 scancode, bool down, bool repeat)
+ {
++	/* The forwarded system shortcut delivers its own Win press: a pending Cmd must not tap. */
++	_macShortcuts.discardPending();
+ 	const auto remapped = freerdp_keyboard_remap_key(_remapTable, scancode);
+ 	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input, down, repeat, remapped);
+ }
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index a0a8614986c4..2f4c287f7412 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -35,6 +35,7 @@
+ #include <SDL3/SDL.h>
+ 
+ #include "sdl_types.hpp"
++#include "soleil_mac_shortcuts.hpp"
+ #include "soleil_text_keys.hpp"
+ #if defined(WITH_SOLEIL_MAC_IME)
+ #include "soleil_ime_mac.hpp"
+@@ -68,6 +69,8 @@ class sdlInput
+ 	void selectKeyboardMode(bool text);
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
++	/* Mouse button pressed: a pending Cmd becomes a real Win press (Win+click). */
++	void flushMacShortcutCmd();
+ 	void handleTextEditing(const SDL_TextEditingEvent& ev);
+ 	void handleTextInput(const SDL_TextInputEvent& ev);
+ #if defined(WITH_SOLEIL_SYSTEM_SHORTCUTS)
+@@ -97,6 +100,9 @@ class sdlInput
+ 	[[nodiscard]] UINT32 keyboardLockFlags() const;
+ 	void sendManagedKeyDown(Uint32 key, UINT32 scancode, bool repeat);
+ 	void releaseKeyboardKeys();
++	[[nodiscard]] bool handleMacShortcut(const SDL_KeyboardEvent& ev, UINT32 rdp_scancode);
++	void sendMacShortcutEmits(const std::vector<soleil::MacShortcutEmit>& emits);
++	void releaseMacShortcuts();
+ 	void stopTextInput();
+ 	void applyKeyboardMode();
+ 	void announceKeyboardMode();
+@@ -121,6 +127,7 @@ class sdlInput
+ 
+ 	std::array<UINT32, SDL_SCANCODE_COUNT> _keyboardKeys{};
+ 	soleil::TextKeys _textKeys;
++	soleil::MacShortcuts _macShortcuts;
+ #if defined(WITH_SOLEIL_MAC_IME)
+ 	soleil::MacIME _ime;
+ #endif
+diff --git a/client/SDL/SDL3/sdl_text_input.cpp b/client/SDL/SDL3/sdl_text_input.cpp
+index 07a8a3b6dbd7..1676518e7eaa 100644
+--- a/client/SDL/SDL3/sdl_text_input.cpp
++++ b/client/SDL/SDL3/sdl_text_input.cpp
+@@ -134,6 +134,7 @@ void sdlInput::keyboardModeReady(int unicodeCapability)
+ 	{
+ 		// This runs after a transport failure. The old peer can no longer receive key-up events.
+ 		_keyboardKeys.fill(0);
++		std::ignore = _macShortcuts.release();
+ 		_keyboardWindow = 0;
+ 		_announcedKeyboardState = -1;
+ 		_textClickAnchors.clear();
+@@ -184,6 +185,7 @@ void sdlInput::applyKeyboardMode()
+ 
+ void sdlInput::releaseKeyboardKeys()
+ {
++	releaseMacShortcuts();
+ 	auto* input = _sdl->context()->input;
+ 	for (auto& pressed : _keyboardKeys)
+ 	{
+@@ -233,6 +235,8 @@ void sdlInput::keyboardFocusGained(SDL_WindowID id)
+ 
+ void sdlInput::keyboardFocusLost(SDL_WindowID id)
+ {
++	if (id != 0 && (!keyboardModeManaged() || _keyboardReady))
++		releaseMacShortcuts();
+ 	if (id == 0 || id != _keyboardWindow)
+ 		return;
+ 	if (_keyboardReady)
+diff --git a/client/SDL/SDL3/soleil_mac_shortcuts.hpp b/client/SDL/SDL3/soleil_mac_shortcuts.hpp
+new file mode 100644
+index 000000000000..496bf005a229
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_mac_shortcuts.hpp
+@@ -0,0 +1,406 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++/* Mac shortcut translation: Cmd+C/V/X/A/Z/F become Ctrl+<key> on the server and Cmd+Shift+Z
++ * becomes Ctrl+Y. The Cmd key itself is deferred so a translated shortcut never leaks a Win press
++ * (which would open the Start menu). Pure logic, no SDL dependency, so it is unit-testable.
++ *
++ * Keys are identified by a caller-chosen physical id (the SDL scancode) and carry the unremapped
++ * RDP scancode. The machine returns the RDP key events to send; the caller applies its remap
++ * table and delivers them. Every down it emits is tracked so release() can undo it. */
++
++#include <cstdint>
++#include <vector>
++
++namespace soleil
++{
++	struct MacShortcutEmit
++	{
++		uint32_t scancode = 0; // RDP scancode (with extended bit as in freerdp/scancode.h)
++		bool down = false;
++		bool repeat = false;
++	};
++
++	struct MacShortcutResult
++	{
++		/* Events to send first. */
++		std::vector<MacShortcutEmit> emits;
++		/* true: the caller then handles the key event itself, as without this feature. */
++		bool passthrough = true;
++	};
++
++	class MacShortcuts
++	{
++	  public:
++		static constexpr uint32_t ScanLCtrl = 0x001D;
++		static constexpr uint32_t ScanLShift = 0x002A;
++		static constexpr uint32_t ScanRShift = 0x0036;
++		static constexpr uint32_t ScanLAlt = 0x0038;
++		static constexpr uint32_t ScanRCtrl = 0x011D;
++		static constexpr uint32_t ScanRAlt = 0x0138;
++		static constexpr uint32_t ScanLWin = 0x015B;
++		static constexpr uint32_t ScanRWin = 0x015C;
++		static constexpr uint32_t ScanA = 0x001E;
++		static constexpr uint32_t ScanC = 0x002E;
++		static constexpr uint32_t ScanF = 0x0021;
++		static constexpr uint32_t ScanV = 0x002F;
++		static constexpr uint32_t ScanX = 0x002D;
++		static constexpr uint32_t ScanY = 0x0015;
++		static constexpr uint32_t ScanZ = 0x002C;
++
++		void setEnabled(bool enabled)
++		{
++			_enabled = enabled;
++		}
++		[[nodiscard]] bool enabled() const
++		{
++			return _enabled;
++		}
++
++		static bool isCmd(uint32_t scancode)
++		{
++			return scancode == ScanLWin || scancode == ScanRWin;
++		}
++		static bool isModifier(uint32_t scancode)
++		{
++			switch (scancode)
++			{
++				case ScanLCtrl:
++				case ScanRCtrl:
++				case ScanLShift:
++				case ScanRShift:
++				case ScanLAlt:
++				case ScanRAlt:
++					return true;
++				default:
++					return isCmd(scancode);
++			}
++		}
++
++		/* Whether the machine wants to see this event at all. Unrelated keys bypass it. */
++		[[nodiscard]] bool wants(uint32_t scancode) const
++		{
++			if (!_enabled)
++				return active();
++			return isCmd(scancode) || active();
++		}
++
++		/* shift/ctrl/alt: the local modifier state when this key was pressed. */
++		MacShortcutResult keyDown(uint32_t id, uint32_t scancode, bool repeat, bool shift, bool ctrl,
++		                          bool alt)
++		{
++			MacShortcutResult r;
++			if (isCmd(scancode))
++			{
++				r.passthrough = false;
++				Cmd* cmd = findCmd(id);
++				if (cmd)
++				{
++					if (cmd->winSent && repeat)
++						r.emits.push_back({ cmd->scancode, true, true });
++					return r;
++				}
++				if (!_enabled)
++				{
++					r.passthrough = true;
++					return r;
++				}
++				_cmds.push_back({ id, scancode, false });
++				return r;
++			}
++
++			if (Mapped* m = findMapped(id))
++			{
++				r.passthrough = false;
++				if (repeat)
++					r.emits.push_back({ m->sent, true, true });
++				return r;
++			}
++
++			if (_cmds.empty() || !_enabled)
++				return r;
++
++			/* Plain modifiers keep the Cmd pending (Cmd+Shift+Z, Ctrl+Alt+Cmd hotkeys). */
++			if (isModifier(scancode))
++				return r;
++
++			uint32_t target = 0;
++			if (!ctrl && !alt && !anyWinSent())
++				target = mapKey(scancode, shift);
++			if (target == 0)
++			{
++				flushWin(r.emits);
++				return r;
++			}
++
++			r.passthrough = false;
++			Mapped m{ id, target, {} };
++			if (shift)
++			{
++				/* Ctrl+Shift+Y is not redo: lift the Shift the server holds for this shortcut. */
++				for (uint32_t s : { ScanLShift, ScanRShift })
++				{
++					if (_heldShifts & shiftBit(s))
++					{
++						r.emits.push_back({ s, false, false });
++						m.liftedShifts.push_back(s);
++					}
++				}
++			}
++			if (!_ctrlSent)
++			{
++				r.emits.push_back({ ScanLCtrl, true, false });
++				_ctrlSent = true;
++			}
++			r.emits.push_back({ target, true, false });
++			_mapped.push_back(m);
++			return r;
++		}
++
++		/* shiftHeld: whether Shift is still held locally after this event. */
++		MacShortcutResult keyUp(uint32_t id, uint32_t scancode, bool shiftHeld)
++		{
++			MacShortcutResult r;
++			if (Mapped* m = findMapped(id))
++			{
++				r.passthrough = false;
++				r.emits.push_back({ m->sent, false, false });
++				const auto lifted = m->liftedShifts;
++				eraseMapped(id);
++				if (shiftHeld)
++				{
++					for (uint32_t s : lifted)
++						r.emits.push_back({ s, true, false });
++				}
++				else
++				{
++					for (uint32_t s : lifted)
++						_heldShifts &= ~shiftBit(s);
++				}
++				return r;
++			}
++
++			for (auto it = _swallowUps.begin(); it != _swallowUps.end(); ++it)
++			{
++				if (*it == id)
++				{
++					/* Its translated key was already released together with Cmd. */
++					_swallowUps.erase(it);
++					r.passthrough = false;
++					return r;
++				}
++			}
++
++			if (Cmd* cmd = findCmd(id))
++			{
++				r.passthrough = false;
++				const Cmd c = *cmd;
++				eraseCmd(id);
++				if (c.winSent)
++					r.emits.push_back({ c.scancode, false, false });
++				else if (!_ctrlSent && !c.silent)
++				{
++					/* Cmd tapped alone: Win press and release (Start menu). */
++					r.emits.push_back({ c.scancode, true, false });
++					r.emits.push_back({ c.scancode, false, false });
++				}
++				if (_cmds.empty())
++				{
++					releaseMappedKeys(r.emits);
++					if (_ctrlSent)
++					{
++						r.emits.push_back({ ScanLCtrl, false, false });
++						_ctrlSent = false;
++					}
++				}
++				return r;
++			}
++
++			if (scancode == ScanLShift || scancode == ScanRShift)
++			{
++				/* A Shift lifted for a mapped key was already released on the server. */
++				if (liftedNow(scancode))
++				{
++					r.passthrough = false;
++					for (auto& m : _mapped)
++						eraseValue(m.liftedShifts, scancode);
++				}
++				_heldShifts &= ~shiftBit(scancode);
++			}
++			return r;
++		}
++
++		/* The caller reports Shift presses it delivered so they can be lifted for Ctrl+Y. */
++		void shiftSent(uint32_t scancode, bool down)
++		{
++			if (down)
++				_heldShifts |= shiftBit(scancode);
++			else
++				_heldShifts &= ~shiftBit(scancode);
++		}
++
++		/* Mouse button down while Cmd is pending: Win+click keeps working. */
++		std::vector<MacShortcutEmit> flushPending()
++		{
++			std::vector<MacShortcutEmit> out;
++			if (!_ctrlSent)
++				flushWin(out);
++			return out;
++		}
++
++		/* Another path (system shortcuts, control hotkeys) consumed the Cmd press: a later Cmd
++		 * release must not produce a Win tap. Pending Cmds become silent. */
++		void discardPending()
++		{
++			for (auto& c : _cmds)
++			{
++				if (!c.winSent)
++					c.silent = true;
++			}
++		}
++
++		/* Focus loss, keyboard release, mode switch: release every down this machine sent and
++		 * forget all state. */
++		std::vector<MacShortcutEmit> release()
++		{
++			std::vector<MacShortcutEmit> out;
++			releaseMappedKeys(out);
++			if (_ctrlSent)
++				out.push_back({ ScanLCtrl, false, false });
++			for (const auto& c : _cmds)
++			{
++				if (c.winSent)
++					out.push_back({ c.scancode, false, false });
++			}
++			_cmds.clear();
++			_mapped.clear();
++			_swallowUps.clear();
++			_ctrlSent = false;
++			_heldShifts = 0;
++			return out;
++		}
++
++		[[nodiscard]] bool active() const
++		{
++			return !_cmds.empty() || !_mapped.empty() || !_swallowUps.empty() || _ctrlSent;
++		}
++
++		static uint32_t mapKey(uint32_t scancode, bool shift)
++		{
++			if (shift)
++				return scancode == ScanZ ? ScanY : 0;
++			switch (scancode)
++			{
++				case ScanA:
++				case ScanC:
++				case ScanF:
++				case ScanV:
++				case ScanX:
++				case ScanZ:
++					return scancode;
++				default:
++					return 0;
++			}
++		}
++
++	  private:
++		struct Cmd
++		{
++			uint32_t id = 0;
++			uint32_t scancode = 0;
++			bool winSent = false;
++			bool silent = false;
++		};
++		struct Mapped
++		{
++			uint32_t id = 0;
++			uint32_t sent = 0;
++			std::vector<uint32_t> liftedShifts;
++		};
++
++		static uint32_t shiftBit(uint32_t scancode)
++		{
++			return scancode == ScanLShift ? 1u : (scancode == ScanRShift ? 2u : 0u);
++		}
++		static void eraseValue(std::vector<uint32_t>& v, uint32_t value)
++		{
++			for (auto it = v.begin(); it != v.end();)
++				it = (*it == value) ? v.erase(it) : it + 1;
++		}
++
++		Cmd* findCmd(uint32_t id)
++		{
++			for (auto& c : _cmds)
++				if (c.id == id)
++					return &c;
++			return nullptr;
++		}
++		Mapped* findMapped(uint32_t id)
++		{
++			for (auto& m : _mapped)
++				if (m.id == id)
++					return &m;
++			return nullptr;
++		}
++		void eraseCmd(uint32_t id)
++		{
++			for (auto it = _cmds.begin(); it != _cmds.end(); ++it)
++				if (it->id == id)
++				{
++					_cmds.erase(it);
++					return;
++				}
++		}
++		void eraseMapped(uint32_t id)
++		{
++			for (auto it = _mapped.begin(); it != _mapped.end(); ++it)
++				if (it->id == id)
++				{
++					_mapped.erase(it);
++					return;
++				}
++		}
++		bool anyWinSent() const
++		{
++			for (const auto& c : _cmds)
++				if (c.winSent)
++					return true;
++			return false;
++		}
++		bool liftedNow(uint32_t scancode) const
++		{
++			for (const auto& m : _mapped)
++				for (uint32_t s : m.liftedShifts)
++					if (s == scancode)
++						return true;
++			return false;
++		}
++		void flushWin(std::vector<MacShortcutEmit>& out)
++		{
++			for (auto& c : _cmds)
++			{
++				if (!c.winSent && !c.silent)
++				{
++					out.push_back({ c.scancode, true, false });
++					c.winSent = true;
++				}
++			}
++		}
++		void releaseMappedKeys(std::vector<MacShortcutEmit>& out)
++		{
++			for (const auto& m : _mapped)
++			{
++				out.push_back({ m.sent, false, false });
++				_swallowUps.push_back(m.id);
++			}
++			_mapped.clear();
++		}
++
++		bool _enabled = true;
++		bool _ctrlSent = false;
++		uint32_t _heldShifts = 0;
++		std::vector<Cmd> _cmds;
++		std::vector<Mapped> _mapped;
++		std::vector<uint32_t> _swallowUps;
++	};
++}
+diff --git a/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp b/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp
+new file mode 100644
+index 000000000000..6d8d160c2bed
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilMacShortcuts.cpp
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../soleil_mac_shortcuts.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <tuple>
++#include <vector>
++
++namespace
++{
++	using soleil::MacShortcutEmit;
++	using soleil::MacShortcuts;
++	using M = MacShortcuts;
++	constexpr uint32_t lcmd = 227;
++	constexpr uint32_t rcmd = 231;
++	constexpr uint32_t keyC = 6;
++	constexpr uint32_t keyE = 8;
++	constexpr uint32_t keyZ = 29;
++	constexpr uint32_t lshift = 225;
++	constexpr uint32_t scanE = 0x12;
++
++	void check(bool ok, int line)
++	{
++		if (!ok)
++		{
++			std::fprintf(stderr, "Mac shortcut mismatch at line %d\n", line);
++			std::exit(EXIT_FAILURE);
++		}
++	}
++#define CHECK(x) check((x), __LINE__)
++
++	bool same(const std::vector<MacShortcutEmit>& a, std::vector<MacShortcutEmit> b)
++	{
++		if (a.size() != b.size())
++			return false;
++		for (size_t i = 0; i < a.size(); ++i)
++			if (a[i].scancode != b[i].scancode || a[i].down != b[i].down)
++				return false;
++		return true;
++	}
++
++	void cmdC(uint32_t cmd, uint32_t cmdScan)
++	{
++		M m;
++		auto r = m.keyDown(cmd, cmdScan, false, false, false, false);
++		CHECK(!r.passthrough && r.emits.empty());
++		r = m.keyDown(keyC, M::ScanC, false, false, false, false);
++		CHECK(!r.passthrough && same(r.emits, { { M::ScanLCtrl, true }, { M::ScanC, true } }));
++		r = m.keyDown(keyC, M::ScanC, true, false, false, false);
++		CHECK(!r.passthrough && same(r.emits, { { M::ScanC, true } }));
++		r = m.keyUp(keyC, M::ScanC, false);
++		CHECK(!r.passthrough && same(r.emits, { { M::ScanC, false } }));
++		r = m.keyUp(cmd, cmdScan, false);
++		CHECK(!r.passthrough && same(r.emits, { { M::ScanLCtrl, false } }));
++		CHECK(!m.active());
++	}
++
++	void cmdShiftZ()
++	{
++		M m;
++		m.shiftSent(M::ScanLShift, true); // Shift passed through first
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		auto r = m.keyDown(lshift, M::ScanLShift, false, true, false, false);
++		CHECK(r.passthrough && r.emits.empty());
++		r = m.keyDown(keyZ, M::ScanZ, false, true, false, false);
++		CHECK(!r.passthrough && same(r.emits, { { M::ScanLShift, false },
++		                                        { M::ScanLCtrl, true },
++		                                        { M::ScanY, true } }));
++		r = m.keyUp(keyZ, M::ScanZ, true); // Shift still held: press it again
++		CHECK(same(r.emits, { { M::ScanY, false }, { M::ScanLShift, true } }));
++		r = m.keyUp(lcmd, M::ScanLWin, true);
++		CHECK(same(r.emits, { { M::ScanLCtrl, false } }));
++	}
++
++	void cmdEPassthrough()
++	{
++		M m;
++		std::ignore = m.keyDown(rcmd, M::ScanRWin, false, false, false, false);
++		auto r = m.keyDown(keyE, scanE, false, false, false, false);
++		CHECK(r.passthrough && same(r.emits, { { M::ScanRWin, true } }));
++		r = m.keyUp(keyE, scanE, false);
++		CHECK(r.passthrough && r.emits.empty());
++		/* Win already down: Cmd+C now stays Win+C. */
++		r = m.keyDown(keyC, M::ScanC, false, false, false, false);
++		CHECK(r.passthrough && r.emits.empty());
++		std::ignore = m.keyUp(keyC, M::ScanC, false);
++		r = m.keyUp(rcmd, M::ScanRWin, false);
++		CHECK(same(r.emits, { { M::ScanRWin, false } }));
++		CHECK(!m.active());
++	}
++
++	void cmdAlone()
++	{
++		M m;
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		auto r = m.keyDown(lcmd, M::ScanLWin, true, false, false, false);
++		CHECK(r.emits.empty());
++		r = m.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(same(r.emits, { { M::ScanLWin, true }, { M::ScanLWin, false } }));
++	}
++
++	void cmdClick()
++	{
++		M m;
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		CHECK(same(m.flushPending(), { { M::ScanLWin, true } }));
++		CHECK(m.flushPending().empty());
++		auto r = m.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(same(r.emits, { { M::ScanLWin, false } }));
++	}
++
++	void focusLoss()
++	{
++		M m;
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		std::ignore = m.keyDown(keyC, M::ScanC, false, false, false, false);
++		CHECK(same(m.release(), { { M::ScanC, false }, { M::ScanLCtrl, false } }));
++		CHECK(!m.active());
++		/* Late key-ups after the loss pass through untouched; nothing is sent twice. */
++		CHECK(!m.wants(M::ScanC));
++		auto r = m.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(r.emits.empty());
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		CHECK(m.release().empty()); // pending Cmd: nothing was sent
++	}
++
++	void cmdReleasedFirst()
++	{
++		M m;
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, false, false);
++		std::ignore = m.keyDown(keyC, M::ScanC, false, false, false, false);
++		auto r = m.keyUp(lcmd, M::ScanLWin, false);
++		CHECK(same(r.emits, { { M::ScanC, false }, { M::ScanLCtrl, false } }));
++		r = m.keyUp(keyC, M::ScanC, false);
++		CHECK(!r.passthrough && r.emits.empty()); // no orphan C up
++		CHECK(!m.active());
++	}
++
++	void hotkeyAndDisabled()
++	{
++		M m;
++		std::ignore = m.keyDown(lcmd, M::ScanLWin, false, false, true, true);
++		m.discardPending();
++		CHECK(m.keyUp(lcmd, M::ScanLWin, false).emits.empty());
++
++		M off;
++		off.setEnabled(false);
++		CHECK(!off.wants(M::ScanLWin));
++		CHECK(off.keyDown(lcmd, M::ScanLWin, false, false, false, false).passthrough);
++	}
++}
++
++int main()
++{
++	cmdC(lcmd, M::ScanLWin);
++	cmdC(rcmd, M::ScanRWin);
++	cmdShiftZ();
++	cmdEPassthrough();
++	cmdAlone();
++	cmdClick();
++	focusLoss();
++	cmdReleasedFirst();
++	hotkeyAndDisabled();
++	std::puts("TestSoleilMacShortcuts: ok");
++	return EXIT_SUCCESS;
++}

@@ -1,0 +1,321 @@
+From 7daca25d5bd4b439ba77bf908b6e26023a4038e9 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:42:19 +0800
+Subject: [PATCH 098/100] Zoom the remote application with a trackpad pinch
+
+SDL_EVENT_PINCH_* events were only logged. Now, unless SOLEIL_PINCH_ZOOM=0,
+a pinch that starts in a session window (desktop or RemoteApp) holding the
+keyboard focus with the pointer in it holds Ctrl on the remote side and turns
+each 10% of scale into one vertical wheel notch, as Windows App does. SDL may
+report windowID 0 on macOS, so the window is chosen at the start and kept.
+Only a Ctrl the gesture pressed is released, at its end or when that window
+loses focus; a Ctrl the user holds is left to their key-up.
+soleil_pinch.hpp with TestSoleilPinch.
+---
+ client/SDL/SDL3/CMakeLists.txt           |  2 +
+ client/SDL/SDL3/sdl_context.cpp          | 72 +++++++++++++++++++++
+ client/SDL/SDL3/sdl_context.hpp          |  4 ++
+ client/SDL/SDL3/sdl_touch.cpp            |  5 ++
+ client/SDL/SDL3/sdl_touch.hpp            |  3 +
+ client/SDL/SDL3/soleil_pinch.hpp         | 79 ++++++++++++++++++++++++
+ client/SDL/SDL3/test/TestSoleilPinch.cpp | 41 ++++++++++++
+ 7 files changed, 206 insertions(+)
+ create mode 100644 client/SDL/SDL3/soleil_pinch.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilPinch.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 77034c4d441a..362f3bc393d3 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -291,6 +291,8 @@ if(BUILD_TESTING)
+   add_test(NAME TestSoleilMacShortcuts COMMAND TestSoleilMacShortcuts)
+   add_executable(TestSoleilClipRequests test/TestSoleilClipRequests.cpp)
+   add_test(NAME TestSoleilClipRequests COMMAND TestSoleilClipRequests)
++  add_executable(TestSoleilPinch test/TestSoleilPinch.cpp)
++  add_test(NAME TestSoleilPinch COMMAND TestSoleilPinch)
+   add_executable(TestSoleilScroll test/TestSoleilScroll.cpp)
+   add_test(NAME TestSoleilScroll COMMAND TestSoleilScroll)
+   add_executable(TestSoleilTray test/TestSoleilTray.cpp soleil_rail_icon.cpp)
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 3cfe12203cf6..dafe710f20b5 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1925,8 +1925,76 @@ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
+ 	return SdlTouch::handleEvent(this, copy.wheel);
+ }
+ 
++/* SOLEIL_PINCH_ZOOM=0 leaves pinches to the Mac (nothing is sent). Default: on. */
++static bool sdl_pinch_zoom_enabled()
++{
++	static const bool enabled = []()
++	{
++		const char* value = std::getenv("SOLEIL_PINCH_ZOOM");
++		return !value || (strcmp(value, "0") != 0 && strcmp(value, "off") != 0);
++	}();
++	return enabled;
++}
++
++static bool sdl_ctrl_held()
++{
++	return (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
++}
++
++bool SdlContext::handlePinch(const SDL_PinchFingerEvent& ev)
++{
++	if (!sdl_pinch_zoom_enabled())
++		return true;
++	if (ev.type == SDL_EVENT_PINCH_BEGIN)
++	{
++		if (_pinch.active() && !endPinch())
++			return false;
++		/* windowID may be 0 on macOS: the gesture belongs to the session window that has the
++		 * keyboard focus with the pointer in it, or to nobody (it stays local). */
++		auto* focus = SDL_GetKeyboardFocus();
++		if (!focus || focus != SDL_GetMouseFocus())
++			return true;
++		const auto id = SDL_GetWindowID(focus);
++		if (!getWindowForId(id) && !(_rail.enabled() && _rail.ownsWindow(id)))
++			return true;
++		_pinch.begin(id);
++		return true;
++	}
++	if (!_pinch.active())
++		return true;
++	if (ev.type == SDL_EVENT_PINCH_END)
++		return endPinch();
++
++	const int notches = _pinch.update(static_cast<double>(ev.scale));
++	if (notches == 0)
++		return true;
++#if defined(WITH_SOLEIL_CONTROL)
++	if (soleil::Control::noteLocalInput())
++		soleil::emit("\"type\":\"ai-user-input\"");
++#endif
++	auto* input = context()->input;
++	if (_pinch.pressCtrl(sdl_ctrl_held()) &&
++	    !freerdp_input_send_keyboard_event_ex(input, TRUE, FALSE, RDP_SCANCODE_LCONTROL))
++		return false;
++	return SdlTouch::sendWheelNotches(this, notches);
++}
++
++bool SdlContext::endPinch()
++{
++	if (!_pinch.active())
++		return true;
++	if (!_pinch.end(sdl_ctrl_held()))
++		return true;
++	return freerdp_input_send_keyboard_event_ex(context()->input, FALSE, FALSE, RDP_SCANCODE_LCONTROL);
++}
++
+ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ {
++	/* Leaving the gesture's window releases the Ctrl it holds. */
++	if ((ev.type == SDL_EVENT_WINDOW_FOCUS_LOST || ev.type == SDL_EVENT_WINDOW_DESTROYED ||
++	     ev.type == SDL_EVENT_WINDOW_HIDDEN || ev.type == SDL_EVENT_WINDOW_MINIMIZED) &&
++	    _pinch.active() && _pinch.window() == ev.windowID && !endPinch())
++		return false;
+ 	if ((ev.type == SDL_EVENT_WINDOW_FOCUS_LOST || ev.type == SDL_EVENT_WINDOW_DESTROYED ||
+ 	     ev.type == SDL_EVENT_WINDOW_HIDDEN || ev.type == SDL_EVENT_WINDOW_MINIMIZED) &&
+ 	    !finishCocoaButtonReleases(ev.windowID))
+@@ -2699,6 +2767,10 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 			const auto& cev = ev.wheel;
+ 			return handleEvent(cev);
+ 		}
++		case SDL_EVENT_PINCH_BEGIN:
++		case SDL_EVENT_PINCH_UPDATE:
++		case SDL_EVENT_PINCH_END:
++			return handlePinch(ev.pinch);
+ 		case SDL_EVENT_CLIPBOARD_UPDATE:
+ 		{
+ 			const auto& cev = ev.clipboard;
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 5870f9e28836..37e772215e4d 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -44,6 +44,7 @@
+ #include "sdl_rail.hpp"
+ #include "sdl_rail_cocoa_button.hpp"
+ #include "soleil_scroll.hpp"
++#include "soleil_pinch.hpp"
+ 
+ #include "dialogs/sdl_connection_dialog_wrapper.hpp"
+ 
+@@ -227,6 +228,8 @@ class SdlContext
+ 	[[nodiscard]] bool handleCocoaReleaseTimeout();
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseMotionEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseWheelEvent& ev);
++	[[nodiscard]] bool handlePinch(const SDL_PinchFingerEvent& ev);
++	[[nodiscard]] bool endPinch();
+ 	[[nodiscard]] bool handleEvent(const SDL_TouchFingerEvent& ev);
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	void handleDrop(const SDL_DropEvent& ev);
+@@ -295,6 +298,7 @@ class SdlContext
+ 	bool _grabMouse = false;
+ 	bool _grabKeyboard = false;
+ 	soleil::WheelAxes _wheel;
++	soleil::PinchZoom _pinch; /* SDL thread */
+ 
+ 	/* RemoteApp pointer state */
+ 	struct
+diff --git a/client/SDL/SDL3/sdl_touch.cpp b/client/SDL/SDL3/sdl_touch.cpp
+index 91ae0c62d71b..c7fedc04e6f4 100644
+--- a/client/SDL/SDL3/sdl_touch.cpp
++++ b/client/SDL/SDL3/sdl_touch.cpp
+@@ -169,6 +169,11 @@ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseMotionEvent& ev)
+ 	return freerdp_client_send_button_event(sdl->common(), relative, PTR_FLAGS_MOVE, x, y);
+ }
+ 
++bool SdlTouch::sendWheelNotches(SdlContext* sdl, int notches)
++{
++	return send_mouse_wheel(sdl, PTR_FLAGS_WHEEL, notches * 120);
++}
++
+ bool SdlTouch::handleEvent(SdlContext* sdl, const SDL_MouseWheelEvent& ev)
+ {
+ 	WINPR_ASSERT(sdl);
+diff --git a/client/SDL/SDL3/sdl_touch.hpp b/client/SDL/SDL3/sdl_touch.hpp
+index 951a98e1733b..9978b387d98f 100644
+--- a/client/SDL/SDL3/sdl_touch.hpp
++++ b/client/SDL/SDL3/sdl_touch.hpp
+@@ -33,6 +33,9 @@ class SdlTouch
+ 
+ 	[[nodiscard]] static bool handleEvent(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
+ 
++	/* Vertical wheel notches (120 each, positive away from the user), for pinch zoom. */
++	[[nodiscard]] static bool sendWheelNotches(SdlContext* sdl, int notches);
++
+   private:
+ 	[[nodiscard]] static bool touchDown(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
+ 	[[nodiscard]] static bool touchUp(SdlContext* sdl, const SDL_TouchFingerEvent& ev);
+diff --git a/client/SDL/SDL3/soleil_pinch.hpp b/client/SDL/SDL3/soleil_pinch.hpp
+new file mode 100644
+index 000000000000..0ac0b34ec3c2
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_pinch.hpp
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++
++/* A trackpad pinch on the Mac zooms the remote application, as in Windows App: while the
++ * gesture lasts Ctrl is held on the remote side and the change of scale goes out as vertical
++ * wheel notches, which browsers, PDF readers and Office read as zoom. The local window size and
++ * the Windows resolution stay as they are. */
++namespace soleil
++{
++	class PinchZoom
++	{
++	  public:
++		/* One wheel notch per 10% of pinch. */
++		static constexpr double notchLog = 0.09531017980432486; /* ln(1.1) */
++
++		/* SDL on macOS may report windowID 0: the caller picks the window (keyboard focus with
++		 * the pointer in it) and the gesture stays bound to it until it ends. */
++		void begin(std::uint32_t window)
++		{
++			_active = true;
++			_window = window;
++			_rest = 0;
++		}
++
++		[[nodiscard]] bool active() const
++		{
++			return _active;
++		}
++
++		[[nodiscard]] std::uint32_t window() const
++		{
++			return _window;
++		}
++
++		/* `scale` is the change since the last update (> 1 zooms in). Returns the notches to
++		 * send, positive for zoom in; small changes add up until they make a notch. */
++		[[nodiscard]] int update(double scale)
++		{
++			if (!_active || !(scale > 0) || !std::isfinite(scale))
++				return 0;
++			_rest += std::log(scale);
++			const auto notches = static_cast<int>(_rest / notchLog);
++			_rest -= notches * notchLog;
++			return notches;
++		}
++
++		/* Before sending notches: whether to press Ctrl on the remote side. Ctrl the user holds
++		 * already does the job; otherwise it is pressed (again, should the keyboard have released
++		 * it meanwhile) and the gesture owns it. */
++		[[nodiscard]] bool pressCtrl(bool physicalCtrlHeld)
++		{
++			if (physicalCtrlHeld)
++				return false;
++			_ownsCtrl = true;
++			return true;
++		}
++
++		/* End, cancel, focus loss or disconnect: whether to release Ctrl. Only a Ctrl the gesture
++		 * pressed is released, and not while the user holds one: their key-up releases it. */
++		[[nodiscard]] bool end(bool physicalCtrlHeld)
++		{
++			const bool release = _ownsCtrl && !physicalCtrlHeld;
++			_active = false;
++			_ownsCtrl = false;
++			_rest = 0;
++			_window = 0;
++			return release;
++		}
++
++	  private:
++		bool _active = false;
++		bool _ownsCtrl = false;
++		std::uint32_t _window = 0;
++		double _rest = 0;
++	};
++} // namespace soleil
+diff --git a/client/SDL/SDL3/test/TestSoleilPinch.cpp b/client/SDL/SDL3/test/TestSoleilPinch.cpp
+new file mode 100644
+index 000000000000..bc06c4154273
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilPinch.cpp
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../soleil_pinch.hpp"
++
++int main()
++{
++	soleil::PinchZoom pinch;
++	if (pinch.update(2.0) != 0)
++		return 1; /* nothing before begin */
++
++	/* Zoom in by 21% in small steps: two notches, the rest is kept. */
++	pinch.begin(7);
++	int notches = 0;
++	for (int i = 0; i < 20; i++)
++		notches += pinch.update(1.00958); /* 1.00958^20 ≈ 1.21 */
++	if (notches != 2 || pinch.window() != 7)
++		return 2;
++	/* Zooming out 20% gives two notches back; invalid scales are ignored. */
++	if (pinch.update(1.0 / 1.25) != -2 || pinch.update(0) != 0 || pinch.update(-1) != 0 ||
++	    pinch.update(NAN) != 0)
++		return 3;
++
++	/* Ctrl: pressed by the gesture, released at the end. */
++	if (!pinch.pressCtrl(false) || !pinch.end(false) || pinch.active())
++		return 4;
++
++	/* The user holds Ctrl the whole time: the gesture never presses or releases it. */
++	pinch.begin(7);
++	if (pinch.pressCtrl(true) || pinch.end(true))
++		return 5;
++
++	/* The user presses Ctrl mid-gesture and still holds it when it ends: their key-up releases. */
++	pinch.begin(7);
++	if (!pinch.pressCtrl(false) || pinch.pressCtrl(true) || pinch.end(true))
++		return 6;
++
++	/* Focus moves away mid-gesture: Ctrl is released once, a second end does nothing. */
++	pinch.begin(7);
++	if (!pinch.pressCtrl(false) || !pinch.end(false) || pinch.end(false))
++		return 7;
++	return 0;
++}

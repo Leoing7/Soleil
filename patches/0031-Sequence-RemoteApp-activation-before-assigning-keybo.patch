@@ -1,0 +1,342 @@
+From f07530591b3d8c60c3a1b1182e3278c1e37c6bda Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:44:32 +0800
+Subject: [PATCH 031/100] Sequence RemoteApp activation before assigning
+ keyboard focus
+
+---
+ client/SDL/SDL3/sdl_rail.cpp                 | 16 +++++--
+ client/SDL/SDL3/sdl_rail.hpp                 |  2 +
+ client/SDL/SDL3/soleil_control.cpp           | 45 +++++++++++++++++-
+ client/SDL/SDL3/soleil_dock_mac.hpp          | 10 +++-
+ client/SDL/SDL3/soleil_dock_mac.mm           | 35 ++++++++++----
+ client/SDL/SDL3/soleil_tray_mac.hpp          |  9 ++++
+ client/SDL/SDL3/soleil_tray_mac.mm           | 49 ++++++++++++++++++--
+ client/SDL/SDL3/test/TestSoleilDockFocus.cpp | 12 +++++
+ 8 files changed, 162 insertions(+), 16 deletions(-)
+ create mode 100644 client/SDL/SDL3/test/TestSoleilDockFocus.cpp
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 0a97ac06f56f..cb372fda444b 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -641,12 +641,22 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 		if (sdl_push_update_after(static_cast<Uint32>(_dockManagedUntil - dockNow + 1)))
+ 			_dockWatchdog = _dockManagedUntil + 1;
+ 	}
+-	if (_dockActivation.id)
++	if (_dockActivation.id && dockNow >= _dockActivation.retryAt)
+ 	{
+-		const auto activation = std::exchange(_dockActivation, DockActivation{});
++		auto& activation = _dockActivation;
++		auto result = soleil::dock::Activation::rejected;
+ 		if (auto* window = getWindow(activation.id); window && window->visible() && window->activatable() &&
+ 		                                                 dockGroupMatches(*window, activation.group))
+-			(void)soleil::dock::activate(window->window(), activation.pid, activation.deadlineNS);
++			result = soleil::dock::activate(window->window(), activation.pid, activation.deadlineNS,
++			                                activation.requested);
++		if (result == soleil::dock::Activation::waiting && sdl_push_update_after(25))
++			activation.retryAt = dockNow + 25;
++		else
++		{
++			WLog_DBG(TAG, "Dock activation window=%" PRIu32 " key=%d", activation.id,
++			         result == soleil::dock::Activation::completed);
++			activation = {};
++		}
+ 	}
+ #endif
+ 	/* Windows displaced by a same-id recreate (addWindow) also die here, on the main thread. */
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 79985f052b5a..c1e1827b657e 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -221,6 +221,8 @@ class SdlRail
+ 		int32_t pid = 0;
+ 		uint64_t deadlineNS = 0;
+ 		std::string group;
++		bool requested = false;
++		Uint64 retryAt = 0;
+ 	};
+ 	DockActivation _dockActivation;
+ 
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 917756f3e44d..e039ef00abe6 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -43,6 +43,39 @@
+ 
+ namespace
+ {
++#if defined(WITH_SOLEIL_RAIL_TRAY)
++	bool setTrayGroups(rdpContext* context, json_t* input)
++	{
++		if (!json_is_array(input) || json_array_size(input) > 24)
++			return false;
++		std::vector<soleil::tray::Tray::Group> groups;
++		size_t index = 0;
++		json_t* row = nullptr;
++		json_array_foreach(input, index, row)
++		{
++			auto* key = json_string_value(json_object_get(row, "key"));
++			auto* name = json_string_value(json_object_get(row, "name"));
++			auto* icon = json_string_value(json_object_get(row, "iconPath"));
++			auto* ids = json_object_get(row, "windows");
++			if (!key || strnlen(key, 1031) >= 1031 || !name || strnlen(name, 1025) >= 1025 ||
++			    (icon && strnlen(icon, 2049) >= 2049) || !json_is_array(ids) || json_array_size(ids) > 128)
++				return false;
++			soleil::tray::Tray::Group group{ key, name, icon ? icon : "", {} };
++			size_t pos = 0;
++			json_t* id = nullptr;
++			json_array_foreach(ids, pos, id)
++			{
++				const auto value = json_integer_value(id);
++				if (value <= 0 || value > UINT32_MAX)
++					return false;
++				group.windows.push_back(static_cast<uint32_t>(value));
++			}
++			groups.push_back(std::move(group));
++		}
++		return soleil::tray::Tray::setGroups(context, std::move(groups));
++	}
++#endif
++
+ 	constexpr size_t MaxLine = 64 * 1024;
+ 	constexpr size_t MaxScalars = 4096;
+ 	constexpr Uint64 ScalarIntervalMs = 8;
+@@ -317,7 +350,8 @@ namespace soleil
+ 		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
+ 		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec" &&
+ 		    name != "drive-add" && name != "drive-remove" && name != "crop-windows" &&
+-		    name != "rail-activate-app" && name != "rail-activate-window" && name != "rail-dock-managed")
++		    name != "rail-activate-app" && name != "rail-activate-window" && name != "rail-dock-managed" &&
++		    name != "rail-tray-groups")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -367,6 +401,15 @@ namespace soleil
+ 		}
+ 		else if (name == "rail-exec")
+ 			error = executeRemoteApp(context, body.get());
++		else if (name == "rail-tray-groups")
++		{
++#if defined(WITH_SOLEIL_RAIL_TRAY)
++			if (!setTrayGroups(context, json_object_get(body.get(), "groups")))
++				error = "invalid-argument";
++#else
++			error = "unsupported";
++#endif
++		}
+ 		else if (name == "rail-dock-managed")
+ 		{
+ 			const auto* managed = json_object_get(body.get(), "on");
+diff --git a/client/SDL/SDL3/soleil_dock_mac.hpp b/client/SDL/SDL3/soleil_dock_mac.hpp
+index ebaab368acbf..b983bf73e5cb 100644
+--- a/client/SDL/SDL3/soleil_dock_mac.hpp
++++ b/client/SDL/SDL3/soleil_dock_mac.hpp
+@@ -10,5 +10,13 @@ namespace soleil::dock
+ void setManaged(bool managed);
+ bool isManaged();
+ std::string normalizedGroupIdentity(const std::string& value);
+-bool activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS);
++enum class FocusStep { reject, request, focus };
++constexpr FocusStep focusStep(bool expired, bool active, int32_t front, int32_t source, int32_t engine)
++{
++    if (expired || (front != source && front != engine))
++        return FocusStep::reject;
++    return active && front == engine ? FocusStep::focus : FocusStep::request;
++}
++enum class Activation { rejected, waiting, completed };
++Activation activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS, bool& requested);
+ }
+diff --git a/client/SDL/SDL3/soleil_dock_mac.mm b/client/SDL/SDL3/soleil_dock_mac.mm
+index 8e066d0b3875..1a1c0d669edc 100644
+--- a/client/SDL/SDL3/soleil_dock_mac.mm
++++ b/client/SDL/SDL3/soleil_dock_mac.mm
+@@ -1,6 +1,7 @@
+ #import <AppKit/AppKit.h>
+ #include <SDL3/SDL.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #include "soleil_dock_mac.hpp"
+ 
+@@ -58,16 +59,34 @@ void setManaged(bool managed)
+ 		}
+ 	}
+ 
+-	bool activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS)
++	Activation activate(SDL_Window* window, int32_t requestingPID, uint64_t deadlineNS, bool& requested)
+ 	{
+-		if (!window || !isManaged() || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > deadlineNS ||
+-		    NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != requestingPID)
+-			return false;
+-		/* SDL_RaiseWindow invokes the Cocoa focus path used by local clicks. RAIL activation
+-		 * follows the ordinary SDL focus event, including AA and text input handling. */
+-		[NSApp activate];
++		const auto front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
++		const auto step = focusStep(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNS,
++		                            NSApp.isActive, front, requestingPID, getpid());
++		if (step == FocusStep::reject)
++			return Activation::rejected;
++		if (!window)
++			return Activation::waiting;
++		if (step == FocusStep::request)
++		{
++			if (!requested)
++			{
++				[NSApp activate];
++				requested = true;
++			}
++			return Activation::waiting;
++		}
++
+ 		if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
+ 			SDL_RestoreWindow(window);
+-		return SDL_RaiseWindow(window);
++		auto* cocoa = (__bridge NSWindow*)SDL_GetPointerProperty(
++		    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++		if (cocoa)
++		{
++			[cocoa makeKeyAndOrderFront:nil];
++			return cocoa.isKeyWindow ? Activation::completed : Activation::waiting;
++		}
++		return SDL_RaiseWindow(window) ? Activation::completed : Activation::rejected;
+ 	}
+ }
+diff --git a/client/SDL/SDL3/soleil_tray_mac.hpp b/client/SDL/SDL3/soleil_tray_mac.hpp
+index b738da44b3ed..c3a21a5359ad 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.hpp
++++ b/client/SDL/SDL3/soleil_tray_mac.hpp
+@@ -21,6 +21,15 @@ class Tray
+ 	void end();
+ 	void ownerAppId(uint32_t id, const char* appId);
+ 
++	struct Group
++	{
++		std::string key;
++		std::string name;
++		std::string iconPath;
++		std::vector<uint32_t> windows;
++	};
++	static bool setGroups(rdpContext* context, std::vector<Group> groups);
++
+ 	static BOOL create(rdpContext* context, const WINDOW_ORDER_INFO* order,
+ 	                   const NOTIFY_ICON_STATE_ORDER* icon);
+ 	static BOOL update(rdpContext* context, const WINDOW_ORDER_INFO* order,
+diff --git a/client/SDL/SDL3/soleil_tray_mac.mm b/client/SDL/SDL3/soleil_tray_mac.mm
+index 8b3626aa7eb1..8b5897c6b7fc 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.mm
++++ b/client/SDL/SDL3/soleil_tray_mac.mm
+@@ -16,6 +16,9 @@
+ #include "sdl_context.hpp"
+ #include "sdl_rail.hpp"
+ #include "sdl_rail_platform.hpp"
++#if defined(WITH_SOLEIL_CONTROL)
++#include "soleil_dock_mac.hpp"
++#endif
+ 
+ #define TAG CLIENT_TAG("sdl.tray")
+ 
+@@ -225,6 +228,7 @@ void clear(bool disable, bool detach = false)
+ 			const std::lock_guard lock(mutex);
+ 			model.clear();
+ 			ownerIDs.clear();
++			groups.clear();
+ 			if (disable)
+ 				enabled = false;
+ 			if (detach)
+@@ -294,19 +298,46 @@ void fillMenu(NSMenu* menu)
+ 		for (const auto& [id, item] : entries)
+ 		{
+ 			std::pair<std::string, SdlRailIcon> group;
++			std::string dockIconPath;
+ 			{
+ 				const std::lock_guard lock(mutex);
+ 				const auto owner = static_cast<uint32_t>(id >> 32);
+ 				if (rail)
+ 					group = windowIdentity(*rail, owner);
+ 				const auto known = ownerIDs.find(owner);
+-				if (group.first.empty() && known != ownerIDs.end())
+-					group.first = known->second;
++				std::string key;
++#if defined(WITH_SOLEIL_CONTROL)
++				if (known != ownerIDs.end() && !known->second.empty())
++					key = "app:" + soleil::dock::normalizedGroupIdentity(known->second);
++#endif
++				const auto match = std::find_if(groups.begin(), groups.end(), [&](const Group& entry) {
++					return (!key.empty() && key == entry.key) ||
++					       std::find(entry.windows.begin(), entry.windows.end(), owner) != entry.windows.end();
++				});
++				if (match != groups.end())
++				{
++					group.first = match->name;
++					dockIconPath = match->iconPath;
++				}
++				else if (group.first.empty() && known != ownerIDs.end())
++					group.first = groupLabel(known->second);
+ 			}
+ 			auto* tip = toNSString(item.tooltip);
+ 			auto* title = rowTitle(tip, toNSString(group.first), item.serial);
+ 			auto* image = item.image ? statusImage(*item.image) : nil;
+ 			const bool bitmapRendered = image != nil;
++			if (!image && !dockIconPath.empty())
++			{
++				auto* path = toNSString(dockIconPath).stringByResolvingSymlinksInPath;
++				auto* root = [[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Soleil/Dock"]
++				    stringByResolvingSymlinksInPath] stringByAppendingString:@"/"];
++				if ([path hasPrefix:root] && [path hasSuffix:@"/Contents/Resources/RemoteApp.icns"])
++				{
++					image = [[NSImage alloc] initWithContentsOfFile:path];
++					if (image && image.size.width > 0 && image.size.height > 0)
++						image.size = NSMakeSize(std::min(24.0, image.size.width * 18 / image.size.height), 18);
++				}
++			}
+ 			if (!image && !group.second.bgra.empty())
+ 				image = statusImage(group.second);
+ 			const bool groupRendered = !bitmapRendered && image != nil;
+@@ -407,6 +438,7 @@ void present()
+ 	SdlRail* rail;
+ 	Model model;
+ 	std::map<uint32_t, std::string> ownerIDs;
++	std::vector<Group> groups;
+ 	std::string deviceName;
+ 	std::string deviceSymbol;
+ 	std::string deviceID;
+@@ -465,7 +497,18 @@ void present()
+ 	const auto entry = _state->ownerIDs.find(id);
+ 	if (entry == _state->ownerIDs.end() || !appId)
+ 		return;
+-	entry->second = groupLabel(appId);
++	entry->second.assign(appId, strnlen(appId, 1024));
++}
++
++bool Tray::setGroups(rdpContext* context, std::vector<Group> groups)
++{
++	auto* rail = SdlRail::get(context);
++	if (!rail)
++		return false;
++	auto& state = *rail->_tray._state;
++	const std::lock_guard lock(state.mutex);
++	state.groups = std::move(groups);
++	return true;
+ }
+ 
+ BOOL Tray::create(rdpContext* context, const WINDOW_ORDER_INFO* order,
+diff --git a/client/SDL/SDL3/test/TestSoleilDockFocus.cpp b/client/SDL/SDL3/test/TestSoleilDockFocus.cpp
+new file mode 100644
+index 000000000000..e96d1a9577dc
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilDockFocus.cpp
+@@ -0,0 +1,12 @@
++#include "../soleil_dock_mac.hpp"
++
++using soleil::dock::focusStep;
++using soleil::dock::FocusStep;
++
++static_assert(focusStep(false, false, 10, 10, 20) == FocusStep::request);
++static_assert(focusStep(false, false, 20, 10, 20) == FocusStep::request);
++static_assert(focusStep(false, true, 20, 10, 20) == FocusStep::focus);
++static_assert(focusStep(false, true, 30, 10, 20) == FocusStep::reject);
++static_assert(focusStep(true, true, 20, 10, 20) == FocusStep::reject);
++
++int main() { return 0; }

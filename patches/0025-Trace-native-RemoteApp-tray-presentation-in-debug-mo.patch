@@ -1,0 +1,40 @@
+From 433102cd925d33341f03751b77c9e24b4e48f69f Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:32:20 +0800
+Subject: [PATCH 025/100] Trace native RemoteApp tray presentation in debug
+ mode
+
+---
+ client/SDL/SDL3/soleil_tray_mac.mm | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/client/SDL/SDL3/soleil_tray_mac.mm b/client/SDL/SDL3/soleil_tray_mac.mm
+index 82304b66fda4..b03e9b584d60 100644
+--- a/client/SDL/SDL3/soleil_tray_mac.mm
++++ b/client/SDL/SDL3/soleil_tray_mac.mm
+@@ -261,6 +261,25 @@ void present()
+ 			button.toolTip = tip;
+ 			[button setAccessibilityLabel:tip];
+ 		}
++
++		/* A RAIL order can be accepted while a crowded Mac menu bar hides the native item. */
++		if (WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
++		{
++			size_t attached = 0;
++			size_t shown = 0;
++			for (const auto& pair : presented)
++			{
++				const auto& entry = pair.second;
++				auto* button = entry.item.button;
++				if (!button.window)
++					continue;
++				++attached;
++				if (entry.item.isVisible && button.window.isVisible)
++					++shown;
++			}
++			WLog_DBG(TAG, "tray presentation: known=%zu native=%zu attached=%zu visible=%zu",
++			         snapshot.size(), presented.size(), attached, shown);
++		}
+ 	}
+ 
+ 	struct Presented

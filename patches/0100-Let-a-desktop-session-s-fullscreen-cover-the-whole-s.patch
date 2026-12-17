@@ -1,0 +1,240 @@
+From 60fc0d2770b9d75ebf69f62e4f9505747e884507 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:18:03 +0800
+Subject: [PATCH 100/100] Let a desktop session's fullscreen cover the whole
+ screen, notch rows too
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With SOLEIL_FULLSCREEN_AREA=screen a desktop session (not RemoteApp) turns
+off SDL's macOS fullscreen Spaces and its topmost fullscreen level: the
+fullscreen window is borderless over CGDisplayBounds, beside a notch as
+well. While the focused session window is fullscreen the menu bar and Dock
+auto-hide, so the pointer at the top still reaches the menu bar. 切换全屏
+(⌃⌘F) then toggles SDL fullscreen, since SDL disables AppKit's Space toggle
+in its own fullscreen.
+---
+ client/SDL/SDL3/CMakeLists.txt            |  3 ++
+ client/SDL/SDL3/sdl_context.cpp           |  8 ++++
+ client/SDL/SDL3/sdl_freerdp.cpp           | 20 ++++++++++
+ client/SDL/SDL3/soleil_fullscreen_mac.hpp | 14 +++++++
+ client/SDL/SDL3/soleil_fullscreen_mac.mm  | 48 +++++++++++++++++++++++
+ client/SDL/SDL3/soleil_menu_mac.hpp       |  2 +
+ client/SDL/SDL3/soleil_menu_mac.mm        | 15 +++++--
+ 7 files changed, 107 insertions(+), 3 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_fullscreen_mac.hpp
+ create mode 100644 client/SDL/SDL3/soleil_fullscreen_mac.mm
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 362f3bc393d3..3eb7321c708a 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -199,6 +199,9 @@ if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_WAKE)
+   set_source_files_properties(soleil_wake_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_sources(${MODULE_NAME} PRIVATE soleil_menu_mac.mm soleil_menu_mac.hpp)
++  target_sources(${MODULE_NAME} PRIVATE soleil_fullscreen_mac.mm soleil_fullscreen_mac.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_FULLSCREEN)
++  set_source_files_properties(soleil_fullscreen_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+   target_sources(${MODULE_NAME} PRIVATE soleil_netwatch_mac.mm soleil_netwatch_mac.hpp)
+   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_MAC_NETWATCH)
+   target_link_libraries(${MODULE_NAME} PRIVATE "-framework Network")
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index dafe710f20b5..5d3c80ff6a56 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -47,6 +47,9 @@
+ #if defined(WITH_SOLEIL_MAC_WAKE)
+ #include "soleil_wake_mac.hpp"
+ #endif
++#if defined(WITH_SOLEIL_MAC_FULLSCREEN)
++#include "soleil_fullscreen_mac.hpp"
++#endif
+ 
+ #include <sdl_common_utils.hpp>
+ #include <scoped_guard.hpp>
+@@ -1999,6 +2002,11 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 	     ev.type == SDL_EVENT_WINDOW_HIDDEN || ev.type == SDL_EVENT_WINDOW_MINIMIZED) &&
+ 	    !finishCocoaButtonReleases(ev.windowID))
+ 		return false;
++#if defined(WITH_SOLEIL_MAC_FULLSCREEN)
++	if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED || ev.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
++	    ev.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)
++		soleil::updateFullscreenPresentation();
++#endif
+ 	if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+ 		_input.keyboardFocusGained(ev.windowID);
+ 	else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST || ev.type == SDL_EVENT_WINDOW_HIDDEN ||
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 82481a463983..74537ddab5c7 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -83,6 +83,9 @@
+ #if defined(WITH_SOLEIL_MAC_MENU)
+ #include "soleil_menu_mac.hpp"
+ #endif
++#if defined(WITH_SOLEIL_MAC_FULLSCREEN)
++#include "soleil_fullscreen_mac.hpp"
++#endif
+ #include "sdl_monitor.hpp"
+ #include "sdl_pointer.hpp"
+ #include "sdl_prefs.hpp"
+@@ -736,6 +739,10 @@ int main(int argc, char* argv[])
+ 	 * bar for good: no menu, no title bar, no way out. Fails if the environment variable is set,
+ 	 * which then wins, so the result is ignored. */
+ 	std::ignore = SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1");
++#if defined(WITH_SOLEIL_MAC_FULLSCREEN)
++	const bool wholeScreenFullscreen = soleil::configureFullscreenArea(
++	    freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode));
++#endif
+ 
+ #if defined(_WIN32)
+ 	/* Without vsync D3D11 drops a frame while one is still queued (DXGI_PRESENT_DO_NOT_WAIT). */
+@@ -777,6 +784,19 @@ int main(int argc, char* argv[])
+ 			event.user.code = text ? 1 : 0;
+ 			std::ignore = SDL_PushEvent(&event);
+ 		};
++#if defined(WITH_SOLEIL_MAC_FULLSCREEN)
++		/* AppKit's toggleFullScreen: only knows Spaces and SDL disables it in its own fullscreen */
++		if (wholeScreenFullscreen)
++			menu.toggleFullscreen = []()
++			{
++				SDL_Window* window = SDL_GetKeyboardFocus();
++				SDL_Event event{};
++				event.type = SDL_EVENT_USER_SOLEIL_FULLSCREEN;
++				event.user.code =
++				    (window && (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0) ? 0 : 1;
++				std::ignore = SDL_PushEvent(&event);
++			};
++#endif
+ 		menu.hotkey = [](const char* name)
+ 		{ soleil::emit(std::string("\"type\":\"hotkey\",\"name\":\"") + name + "\""); };
+ 		soleil::installSessionMenu(std::move(menu));
+diff --git a/client/SDL/SDL3/soleil_fullscreen_mac.hpp b/client/SDL/SDL3/soleil_fullscreen_mac.hpp
+new file mode 100644
+index 000000000000..ac56f67d3664
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_fullscreen_mac.hpp
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++namespace soleil
++{
++	/* SOLEIL_FULLSCREEN_AREA=screen: a desktop session's fullscreen is a borderless window over
++	 * the whole screen, beside a notch too, instead of a macOS fullscreen Space below it. Sets
++	 * SDL's hints for that, so call before SDL_Init. True when it is on. */
++	bool configureFullscreenArea(bool remoteApp);
++
++	/* While the focused session window covers the screen, the menu bar and Dock hide until the
++	 * pointer reaches them; otherwise they are back. Main thread. */
++	void updateFullscreenPresentation();
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_fullscreen_mac.mm b/client/SDL/SDL3/soleil_fullscreen_mac.mm
+new file mode 100644
+index 000000000000..58354cbb4ed7
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_fullscreen_mac.mm
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_fullscreen_mac.hpp"
++
++#import <AppKit/AppKit.h>
++
++#include <SDL3/SDL.h>
++
++#include <cstdlib>
++#include <cstring>
++#include <tuple>
++
++namespace
++{
++	bool s_wholeScreen = false;
++} // namespace
++
++namespace soleil
++{
++	bool configureFullscreenArea(bool remoteApp)
++	{
++		const char* area = getenv("SOLEIL_FULLSCREEN_AREA");
++		s_wholeScreen = !remoteApp && area && (strcmp(area, "screen") == 0);
++		if (!s_wholeScreen)
++			return false;
++		/* Without Spaces SDL sizes the fullscreen window to CGDisplayBounds, the notch rows
++		 * included. Above the menu bar (SDL's default level) it would leave no way to the menu
++		 * bar, so the window stays at the normal level and the presentation options below hide
++		 * the menu bar and Dock instead. Both fail if the environment sets them; that wins. */
++		std::ignore = SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
++		std::ignore = SDL_SetHint(SDL_HINT_WINDOW_ALLOW_TOPMOST, "0");
++		return true;
++	}
++
++	void updateFullscreenPresentation()
++	{
++		if (!s_wholeScreen)
++			return;
++		SDL_Window* window = SDL_GetKeyboardFocus();
++		const bool covers = window && ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
++		const NSApplicationPresentationOptions options =
++		    covers ? (NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock)
++		           : NSApplicationPresentationDefault;
++		/* macOS applies them only while the engine is the active app and restores the menu bar
++		 * and Dock for other apps itself. */
++		if (NSApp.presentationOptions != options)
++			NSApp.presentationOptions = options;
++	}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_menu_mac.hpp b/client/SDL/SDL3/soleil_menu_mac.hpp
+index bf1016bae67e..8e6f5391b47f 100644
+--- a/client/SDL/SDL3/soleil_menu_mac.hpp
++++ b/client/SDL/SDL3/soleil_menu_mac.hpp
+@@ -16,6 +16,8 @@ namespace soleil
+ 		std::function<void(bool text)> setKeyboardMode;
+ 		/* Report a hotkey to the app, as the key combination itself does */
+ 		std::function<void(const char* name)> hotkey;
++		/* When set, 切换全屏 (⌃⌘F) runs it instead of AppKit's fullscreen Space toggle */
++		std::function<void()> toggleFullscreen;
+ 	};
+ 
+ 	/* Replace SDL's English menu bar with the session's own, in Chinese. The keys SDL's menus
+diff --git a/client/SDL/SDL3/soleil_menu_mac.mm b/client/SDL/SDL3/soleil_menu_mac.mm
+index 900f53cee000..52eeecc1f235 100644
+--- a/client/SDL/SDL3/soleil_menu_mac.mm
++++ b/client/SDL/SDL3/soleil_menu_mac.mm
+@@ -24,7 +24,8 @@
+ 		TagDevices,
+ 		TagShareWithAI,
+ 		TagAllowAIControl,
+-		TagStopAI
++		TagStopAI,
++		TagFullscreen
+ 	};
+ 
+ 	std::unique_ptr<soleil::SessionMenuActions> s_actions;
+@@ -125,6 +126,10 @@ - (void)perform:(NSMenuItem*)item
+ 		case TagStopAI:
+ 			hotkey("ai-stop");
+ 			break;
++		case TagFullscreen:
++			if (actions.toggleFullscreen)
++				actions.toggleFullscreen();
++			break;
+ 		case TagSettings:
+ 		case TagDevices:
+ 		{
+@@ -284,8 +289,12 @@ void installSessionMenu(SessionMenuActions actions)
+ 			add(window, @"最小化", @selector(performMiniaturize:), @"m");
+ 			add(window, @"缩放", @selector(performZoom:));
+ 			[window addItem:NSMenuItem.separatorItem];
+-			add(window, @"切换全屏", @selector(toggleFullScreen:), @"f",
+-			    NSEventModifierFlagControl | NSEventModifierFlagCommand);
++			if (s_actions->toggleFullscreen)
++				addSession(window, @"切换全屏", TagFullscreen, @"f",
++				           NSEventModifierFlagControl | NSEventModifierFlagCommand);
++			else
++				add(window, @"切换全屏", @selector(toggleFullScreen:), @"f",
++				    NSEventModifierFlagControl | NSEventModifierFlagCommand);
+ 			if (app)
+ 			{
+ 				[window addItem:NSMenuItem.separatorItem];

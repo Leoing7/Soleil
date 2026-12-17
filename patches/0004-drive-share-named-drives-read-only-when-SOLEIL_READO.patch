@@ -1,0 +1,180 @@
+From cbc67ae9d021fa53d2777eb02074b2d5ec6aeb8a Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:54:20 +0800
+Subject: [PATCH 004/100] drive: share named drives read-only when
+ SOLEIL_READONLY_DRIVES lists them
+
+SOLEIL_READONLY_DRIVES holds comma-separated share names from
+/drive:<name>,<path>. On such a share the server may open, read and list
+files, but any request that writes, creates, deletes, renames or changes
+attributes is answered with STATUS_ACCESS_DENIED, and the volume reports
+FILE_READ_ONLY_VOLUME so Windows shows it as read-only.
+---
+ channels/drive/client/drive_main.c | 103 +++++++++++++++++++++++++++--
+ 1 file changed, 98 insertions(+), 5 deletions(-)
+
+diff --git a/channels/drive/client/drive_main.c b/channels/drive/client/drive_main.c
+index 670e45df9631..54d9729feb4e 100644
+--- a/channels/drive/client/drive_main.c
++++ b/channels/drive/client/drive_main.c
+@@ -54,6 +54,8 @@ typedef struct
+ 
+ 	WCHAR* path;
+ 	BOOL automount;
++	/* Soleil: the server may read but never change anything on this share. */
++	BOOL readOnly;
+ 	UINT32 PathLength;
+ 	wListDictionary* files;
+ 
+@@ -138,6 +140,73 @@ static NTSTATUS drive_map_windows_err(DWORD fs_errno)
+ }
+ 
+ WINPR_ATTR_NODISCARD
++/* Soleil: SOLEIL_READONLY_DRIVES lists share names, separated by commas, that the server may
++ * only read. Names are compared as given on the command line (/drive:<name>,<path>). */
++WINPR_ATTR_NODISCARD
++static BOOL drive_is_read_only(const char* name)
++{
++	const char* list = getenv("SOLEIL_READONLY_DRIVES");
++	if (!list || !name || !name[0])
++		return FALSE;
++
++	const size_t nameLength = strlen(name);
++	const char* cur = list;
++	while (*cur)
++	{
++		const char* end = strchr(cur, ',');
++		const size_t length = end ? (size_t)(end - cur) : strlen(cur);
++		if ((length == nameLength) && (strncmp(cur, name, length) == 0))
++			return TRUE;
++		if (!end)
++			break;
++		cur = end + 1;
++	}
++	return FALSE;
++}
++
++/* Access rights that change a file, its attributes or its security. */
++#define SOLEIL_DRIVE_WRITE_ACCESS                                                            \
++	(GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | \
++	 DELETE | WRITE_DAC | WRITE_OWNER)
++
++/**
++ * Soleil: adjusts a create request on a read-only share.
++ *
++ * @return TRUE if the request may go ahead (possibly with fewer rights), FALSE to deny it
++ */
++WINPR_ATTR_NODISCARD
++static BOOL drive_read_only_create(uint32_t* DesiredAccess, uint32_t* CreateDisposition,
++                                   uint32_t CreateOptions)
++{
++	WINPR_ASSERT(DesiredAccess);
++	WINPR_ASSERT(CreateDisposition);
++
++	if (*DesiredAccess & SOLEIL_DRIVE_WRITE_ACCESS)
++		return FALSE;
++	if (CreateOptions & FILE_DELETE_ON_CLOSE)
++		return FALSE;
++
++	switch (*CreateDisposition)
++	{
++		case FILE_OPEN:
++			break;
++		case FILE_OPEN_IF:
++			/* open what exists, never create */
++			*CreateDisposition = FILE_OPEN;
++			break;
++		default:
++			return FALSE;
++	}
++
++	/* "as much as allowed" and "everything" become read access */
++	if (*DesiredAccess & (MAXIMUM_ALLOWED | GENERIC_ALL))
++	{
++		*DesiredAccess &= ~(uint32_t)(MAXIMUM_ALLOWED | GENERIC_ALL);
++		*DesiredAccess |= GENERIC_READ;
++	}
++	return TRUE;
++}
++
+ static DRIVE_FILE* drive_get_file_by_id(DRIVE_DEVICE* drive, UINT32 id)
+ {
+ 	DRIVE_FILE* file = nullptr;
+@@ -167,17 +236,26 @@ static UINT drive_process_irp_create(DRIVE_DEVICE* drive, IRP* irp)
+ 	if (!Stream_CheckAndLogRequiredLength(TAG, irp->input, 6 * 4 + 8))
+ 		return ERROR_INVALID_DATA;
+ 
+-	const uint32_t DesiredAccess = Stream_Get_UINT32(irp->input);
++	uint32_t DesiredAccess = Stream_Get_UINT32(irp->input);
+ 	const uint64_t allocationSize = Stream_Get_UINT64(irp->input);
+ 	const uint32_t FileAttributes = Stream_Get_UINT32(irp->input);
+ 	const uint32_t SharedAccess = Stream_Get_UINT32(irp->input);
+-	const uint32_t CreateDisposition = Stream_Get_UINT32(irp->input);
++	uint32_t CreateDisposition = Stream_Get_UINT32(irp->input);
+ 	const uint32_t CreateOptions = Stream_Get_UINT32(irp->input);
+ 	const uint32_t PathLength = Stream_Get_UINT32(irp->input);
+ 
+ 	if (!Stream_CheckAndLogRequiredLength(TAG, irp->input, PathLength))
+ 		return ERROR_INVALID_DATA;
+ 
++	if (drive->readOnly &&
++	    !drive_read_only_create(&DesiredAccess, &CreateDisposition, CreateOptions))
++	{
++		irp->IoStatus = STATUS_ACCESS_DENIED;
++		Stream_Write_UINT32(irp->output, 0); /* FileId */
++		Stream_Write_UINT8(irp->output, 0);  /* Information */
++		return CHANNEL_RC_OK;
++	}
++
+ 	const WCHAR* path = Stream_ConstPointer(irp->input);
+ 	UINT32 FileId = irp->devman->id_sequence++;
+ 	DRIVE_FILE* file =
+@@ -358,7 +436,12 @@ static UINT drive_process_irp_write(DRIVE_DEVICE* drive, IRP* irp)
+ 		return ERROR_INVALID_DATA;
+ 	file = drive_get_file_by_id(drive, irp->FileId);
+ 
+-	if (!file)
++	if (drive->readOnly)
++	{
++		irp->IoStatus = STATUS_ACCESS_DENIED;
++		Length = 0;
++	}
++	else if (!file)
+ 	{
+ 		irp->IoStatus = STATUS_UNSUCCESSFUL;
+ 		Length = 0;
+@@ -435,7 +518,12 @@ static UINT drive_process_irp_set_information(DRIVE_DEVICE* drive, IRP* irp)
+ 	Stream_Seek(irp->input, 24); /* Padding */
+ 	file = drive_get_file_by_id(drive, irp->FileId);
+ 
+-	if (!file)
++	if (drive->readOnly)
++	{
++		/* times, attributes, size, rename and delete all change the share */
++		irp->IoStatus = STATUS_ACCESS_DENIED;
++	}
++	else if (!file)
+ 	{
+ 		irp->IoStatus = STATUS_UNSUCCESSFUL;
+ 	}
+@@ -565,7 +653,9 @@ static UINT drive_process_irp_query_volume_information(DRIVE_DEVICE* drive, IRP*
+ 			}
+ 
+ 			Stream_Write_UINT32(output, FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+-			                                FILE_UNICODE_ON_DISK); /* FileSystemAttributes */
++			                                FILE_UNICODE_ON_DISK |
++			                                (drive->readOnly ? FILE_READ_ONLY_VOLUME
++			                                                 : 0)); /* FileSystemAttributes */
+ 			Stream_Write_UINT32(output, MAX_PATH);                 /* MaximumComponentNameLength */
+ 			Stream_Write_UINT32(output, (UINT32)diskTypeLen);      /* FileSystemNameLength */
+ 			Stream_Write(output, diskType, diskTypeLen);           /* FileSystemName (Unicode) */
+@@ -1001,6 +1091,9 @@ static UINT drive_register_drive_path(PDEVICE_SERVICE_ENTRY_POINTS pEntryPoints,
+ 		drive->device.Free = drive_free;
+ 		drive->rdpcontext = pEntryPoints->rdpcontext;
+ 		drive->automount = automount;
++		drive->readOnly = drive_is_read_only(name);
++		if (drive->readOnly)
++			WLog_INFO(TAG, "drive %s is shared read-only", name);
+ 		length = strlen(name);
+ 		drive->device.data = Stream_New(nullptr, length + 1);
+ 

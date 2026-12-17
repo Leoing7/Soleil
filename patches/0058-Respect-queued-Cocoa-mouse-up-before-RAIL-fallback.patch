@@ -1,0 +1,1310 @@
+From 306f4fa9d0f9450686f8da372138cc63000e17fe Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:08:24 +0800
+Subject: [PATCH 058/100] Respect queued Cocoa mouse-up before RAIL fallback
+
+---
+ client/SDL/SDL3/sdl_context.cpp               | 132 +++++++--
+ client/SDL/SDL3/sdl_context.hpp               |   4 +-
+ client/SDL/SDL3/sdl_rail.cpp                  |  39 ++-
+ client/SDL/SDL3/sdl_rail.hpp                  |   9 +-
+ client/SDL/SDL3/sdl_rail_cocoa_button.hpp     | 254 +++++++++++++++---
+ client/SDL/SDL3/sdl_rail_platform.cpp         |   7 +-
+ client/SDL/SDL3/sdl_rail_platform.hpp         |   5 +-
+ client/SDL/SDL3/sdl_rail_platform_mac.mm      |  42 +--
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  | 254 ++++++++++++------
+ 9 files changed, 559 insertions(+), 187 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 4da794ef8536..84612506aad0 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1996,14 +1996,13 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
+ 	return true;
+ }
+ 
+-bool SdlContext::finishCocoaButtonReleases(SDL_WindowID lostWindow, bool finishPending)
++bool SdlContext::finishCocoaButtonReleases(SDL_WindowID lostWindow)
+ {
+ 	if (lostWindow != 0 && _rail.enabled() && _rail.dragActive(lostWindow))
+ 		return true; /* An active native or server drag handles its own physical release. */
+-	const Uint64 now = SDL_GetTicks();
+ 	for (Uint8 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; ++button)
+ 	{
+-		const auto release = _cocoaReleases.takeFallback(button, now, lostWindow, finishPending);
++		const auto release = _cocoaReleases.takeFallback(button, lostWindow);
+ 		if (release && _rail.enabled() && !handleMouseButton(*release))
+ 			return false;
+ 	}
+@@ -2016,30 +2015,83 @@ static Uint32 SDLCALL wakeCocoaRelease(void*, SDL_TimerID, Uint32)
+ 	return 0;
+ }
+ 
++static bool armCocoaRelease(Uint32 ms)
++{
++	return SDL_AddTimer(ms, wakeCocoaRelease, nullptr) != 0;
++}
++
++bool SdlContext::handleCocoaReleaseTimeout()
++{
++	const auto now = SDL_GetTicks();
++	for (Uint8 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; ++button)
++	{
++		const auto release =
++		    _cocoaReleases.takeTimeout(button, now, SDL_EVENT_USER_RAIL_NATIVE_UP,
++		                               railPlatformCocoaButtonPressed, armCocoaRelease);
++		if (release && _rail.enabled() && !handleMouseButton(*release))
++			return false;
++	}
++	return true;
++}
++
+ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ {
+ 	if (!_rail.enabled() || ev.which != 0 || !sdl::utils::isCocoaDriver())
+-		return handleMouseButton({ ev, {}, {} });
++	{
++		RailCocoaButtonRelease input{ ev };
++		if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
++			input.sdlUp = ev;
++		return handleMouseButton(input);
++	}
+ 	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+ 	{
+-		if (!finishCocoaButtonReleases(0, true))
++		if (!finishCocoaButtonReleases(0))
+ 			return false;
+ 		const auto prior = _cocoaReleases.beforeDown(ev);
+ 		if (prior && !handleMouseButton(*prior))
+ 			return false;
+-		return handleMouseButton({ ev, railPlatformCocoaButtonPosition(ev), {} });
++		RailCocoaButtonRelease input{ ev };
++		if (const auto position = railPlatformCocoaButtonPosition(ev))
++		{
++			input.native = position->point;
++			input.pressSerial = position->pressSerial;
++		}
++		return handleMouseButton(input);
+ 	}
+ 	bool wait = false;
+ 	const auto release =
+ 	    _cocoaReleases.takeSdl(ev, SDL_GetTicks(), _rail.suppressServerMotion(ev.windowID), wait);
+-	if (wait && !SDL_AddTimer(RailCocoaButtonReleases::waitMs, wakeCocoaRelease, nullptr))
++	if (wait && !armCocoaRelease(RailCocoaButtonReleases::waitMs))
+ 	{
+-		const auto fallback = _cocoaReleases.takeFallback(ev.button, SDL_GetTicks(), 0, true);
++		const auto fallback =
++		    _cocoaReleases.takeTimeout(ev.button, SDL_GetTicks(), SDL_EVENT_USER_RAIL_NATIVE_UP,
++		                               railPlatformCocoaButtonPressed, armCocoaRelease, true);
+ 		return !fallback || handleMouseButton(*fallback);
+ 	}
+ 	return !release || handleMouseButton(*release);
+ }
+ 
++void railLogLeftRelease(const RailCocoaButtonRelease& release, RailCocoaReleasePath path,
++                        std::optional<SDL_Point> final)
++{
++	static constexpr std::array paths{
++		"native-first", "sdl-early-paired", "timeout-fallback", "lost-window", "modal", "unpaired"
++	};
++	const auto down = release.downLocal.value_or(SDL_FPoint{ -1, -1 });
++	const auto native = release.native.value_or(SDL_FPoint{ -1, -1 });
++	const auto sdl =
++	    release.sdlUp ? SDL_FPoint{ release.sdlUp->x, release.sdlUp->y } : SDL_FPoint{ -1, -1 };
++	const auto sent = final.value_or(SDL_Point{ -1, -1 });
++	WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
++	         "RAIL left-up path=%s deltaMs=%" PRId64 " sdlWindowId=%" PRIu32
++	         " downX=%.2f downY=%.2f sdlX=%.2f sdlY=%.2f nativeX=%.2f nativeY=%.2f"
++	         " finalX=%d finalY=%d",
++	         paths.at(static_cast<size_t>(path)), release.deltaMs(), release.event.windowID,
++	         static_cast<double>(down.x), static_cast<double>(down.y), static_cast<double>(sdl.x),
++	         static_cast<double>(sdl.y), static_cast<double>(native.x),
++	         static_cast<double>(native.y), sent.x, sent.y);
++}
++
+ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ {
+ 	const auto& sdlEvent = input.event;
+@@ -2055,27 +2107,59 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 		_input.recordTextClick(ev.windowID, ev.x, ev.y);
+ 	SDL_Event copy = {};
+ 	copy.button = ev;
++	const bool audit =
++	    railEnabled && ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button == SDL_BUTTON_LEFT;
++	auto path = input.path;
++	std::optional<SDL_Point> sent;
++	ScopeGuard logRelease(
++	    [&]()
++	    {
++		    if (audit)
++			    railLogLeftRelease(input, path, sent);
++	    });
++	const auto send = [&]()
++	{
++		const bool active = audit && freerdp_get_state(context()) == CONNECTION_STATE_ACTIVE;
++		if (!SdlTouch::handleEvent(this, copy.button))
++			return false;
++		if (active)
++		{
++			const bool relative =
++			    freerdp_client_use_relative_mouse_events(common()) && !hasCursor();
++			sent = SDL_Point{ static_cast<int>(relative ? 0 : copy.button.x),
++				              static_cast<int>(relative ? 0 : copy.button.y) };
++		}
++		return true;
++	};
+ 	if (railEnabled)
+ 	{
+ 		const bool legacy = _rail.usesLegacyPrimary();
+ 		const bool fallback = input.pressOnServer && !native;
+-		const auto send = [&]()
++		const auto forward = [&]()
+ 		{
+-			if (!SdlTouch::handleEvent(this, copy.button))
++			if (!send())
+ 				return false;
+ 			if (native && ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+-				_cocoaReleases.press(ev, { copy.button.x, copy.button.y });
++				_cocoaReleases.press(ev, { copy.button.x, copy.button.y }, input.pressSerial);
+ 			return true;
+ 		};
+ 		const auto suppressedRelease = [&]()
+ 		{
+ 			if (legacy && ev.type == SDL_EVENT_MOUSE_BUTTON_UP &&
+ 			    _rail.translateLegacyButton(ev, copy.button.x, copy.button.y, false))
+-				return SdlTouch::handleEvent(this, copy.button);
++				return send();
+ 			return true;
+ 		};
+-		if (_rail.handleTrackedMouseButton(ev))
++		/* Tracked and native resizes own their up. An expired synthetic edge must not end
++		 * an active drag or emit another release while the physical button is still held. */
++		if (fallback && !input.nativeUpNs && _rail.suppressServerMotion(ev.windowID))
++		{
++			path = RailCocoaReleasePath::Modal;
++			return true;
++		}
++		if (_rail.handleTrackedMouseButton(ev, sent))
+ 		{
++			path = RailCocoaReleasePath::Modal;
+ 			_lastRelease = { ev.windowID, ev.timestamp };
+ 			return suppressedRelease();
+ 		}
+@@ -2091,7 +2175,10 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 		if (!legacy && ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+ 			_rail.ensureActive(ev.windowID);
+ 		if (suppress)
++		{
++			path = RailCocoaReleasePath::Modal;
+ 			return suppressedRelease();
++		}
+ 		if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP)
+ 		{
+ 			_lastRelease = { ev.windowID, ev.timestamp };
+@@ -2106,7 +2193,7 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 					if (ev.button == SDL_BUTTON_LEFT)
+ 						_rail.noteLeftPress(ev, copy.button.x, copy.button.y);
+ 				}
+-				return send();
++				return forward();
+ 			}
+ 		}
+ 		else if (!fallback && _rail.translateToServer(ev.windowID, copy.button.x, copy.button.y))
+@@ -2140,23 +2227,25 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 			 * loop this press starts (the loop moves the window by release - anchor). */
+ 			if ((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) && (ev.button == SDL_BUTTON_LEFT))
+ 				_rail.noteLeftPress(ev, copy.button.x, copy.button.y);
+-			return send();
++			return forward();
+ 		}
+ 		else if (input.pressOnServer)
+ 		{
+ 			/* The window lost the real up, or no longer has a valid coordinate space. */
++			if (native)
++				path = RailCocoaReleasePath::LostWindow;
+ 			copy.button.x = input.pressOnServer->x;
+ 			copy.button.y = input.pressOnServer->y;
+ 			WLog_DBG(CLIENT_TAG("sdl.rail.pointer"),
+ 			         "RAIL button fallback sdl=%" PRIu32 " button=%u final=%.2f,%.2f", ev.windowID,
+ 			         static_cast<unsigned>(ev.button), static_cast<double>(copy.button.x),
+ 			         static_cast<double>(copy.button.y));
+-			return send();
++			return forward();
+ 		}
+ 	}
+ #if defined(WITH_SOLEIL_CROP)
+ 	if (soleil::crop::toServer(ev.windowID, copy.button.x, copy.button.y))
+-		return SdlTouch::handleEvent(this, copy.button);
++		return send();
+ #endif
+ 
+ 	if (!getWindowForId(ev.windowID))
+@@ -2165,7 +2254,7 @@ bool SdlContext::handleMouseButton(const RailCocoaButtonRelease& input)
+ 		return true;
+ 	removeLocalScaling(copy.button.x, copy.button.y);
+ 	applyMonitorOffset(copy.button.windowID, copy.button.x, copy.button.y);
+-	return SdlTouch::handleEvent(this, copy.button);
++	return send();
+ }
+ 
+ bool SdlContext::handleEvent(const SDL_TouchFingerEvent& ev)
+@@ -2402,14 +2491,11 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 		}
+ 		case SDL_EVENT_USER_RAIL_NATIVE_UP:
+ 		{
+-			const auto point = ev.button.clicks
+-			                       ? std::optional(SDL_FPoint{ ev.button.x, ev.button.y })
+-			                       : std::nullopt;
+-			const auto release = _cocoaReleases.takeNative(ev.button, point);
++			const auto release = _cocoaReleases.takeNative(ev.button);
+ 			return !release || !_rail.enabled() || handleMouseButton(*release);
+ 		}
+ 		case SDL_EVENT_USER_RAIL_UP_TIMEOUT:
+-			return finishCocoaButtonReleases();
++			return handleCocoaReleaseTimeout();
+ 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+ 		case SDL_EVENT_MOUSE_BUTTON_UP:
+ 			return handleEvent(ev.button);
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 23ce7006ab9e..8872d201350e 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -224,8 +224,8 @@ class SdlContext
+ 	[[nodiscard]] bool handleEvent(const SDL_DisplayEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseButtonEvent& ev);
+ 	[[nodiscard]] bool handleMouseButton(const RailCocoaButtonRelease& button);
+-	[[nodiscard]] bool finishCocoaButtonReleases(SDL_WindowID lostWindow = 0,
+-	                                             bool finishPending = false);
++	[[nodiscard]] bool finishCocoaButtonReleases(SDL_WindowID lostWindow);
++	[[nodiscard]] bool handleCocoaReleaseTimeout();
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseMotionEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseWheelEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_TouchFingerEvent& ev);
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 3c111a35c987..7e5ad5d18dea 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -2084,6 +2084,7 @@ SDL_Window* SdlRail::beginLocalMove(uint32_t windowId, uint16_t moveType)
+ 		_localMove.type = moveType;
+ 		if (tracked)
+ 		{
++			_localMove.trackedWindow = appWindow->sdlId();
+ 			_localMove.trackedPointer = _trackedPress.pointer;
+ 			_localMove.trackedStart = _trackedPress.local;
+ 			_localMove.trackedServerRect = _trackedPress.server;
+@@ -2610,7 +2611,8 @@ void SdlRail::completeLocalMoveIfPending()
+ 	railPlatformEndDrag(appWindow->window());
+ }
+ 
+-bool SdlRail::handleTrackedMouseButton(const SDL_MouseButtonEvent& event)
++bool SdlRail::handleTrackedMouseButton(const SDL_MouseButtonEvent& event,
++                                       std::optional<SDL_Point>& sent)
+ {
+ 	if (!clientTrackedDrag() || event.button != SDL_BUTTON_LEFT || event.which == SDL_TOUCH_MOUSEID)
+ 		return false;
+@@ -2627,7 +2629,7 @@ bool SdlRail::handleTrackedMouseButton(const SDL_MouseButtonEvent& event)
+ 	}
+ 	if (_localMove.id != 0)
+ 	{
+-		updateTrackedMove(true);
++		updateTrackedMove(true, &sent);
+ 		return true;
+ 	}
+ 	/* Cocoa can reconcile its cached button state on re-entry after the global fallback. */
+@@ -2655,18 +2657,36 @@ void SdlRail::scheduleTrackedMove(Uint64 now)
+ 		WLog_WARN(TAG, "could not schedule Cocoa drag pointer check");
+ }
+ 
+-void SdlRail::releaseTrackedButton(uint32_t id, SDL_Point pointer, bool leftUpEvent)
++void SdlRail::releaseTrackedButton(uint32_t id, SDL_WindowID sdlWindow, SDL_Point pointer,
++                                   std::optional<SDL_Point>* sent)
+ {
+-	_swallowTrackedLeftUp = !leftUpEvent;
++	_swallowTrackedLeftUp = !sent;
++	const bool active = freerdp_get_state(_context->context()) == CONNECTION_STATE_ACTIVE;
++	std::optional<SDL_Point> final;
+ 	if (!freerdp_client_send_button_event(_context->common(), FALSE, PTR_FLAGS_BUTTON1, pointer.x,
+ 	                                      pointer.y))
+ 		WLog_WARN(TAG, "Cocoa drag button release failed id=0x%08" PRIx32, id);
+-	else if (usesLegacyPrimary())
+-		_legacyButtons[SDL_BUTTON_LEFT].reset();
++	else
++	{
++		if (active)
++			final = pointer;
++		if (usesLegacyPrimary())
++			_legacyButtons[SDL_BUTTON_LEFT].reset();
++	}
++	if (sent)
++		*sent = final;
++	else
++	{
++		SDL_MouseButtonEvent up{};
++		up.type = SDL_EVENT_MOUSE_BUTTON_UP;
++		up.button = SDL_BUTTON_LEFT;
++		up.windowID = sdlWindow;
++		railLogLeftRelease(RailCocoaButtonRelease{ up }, RailCocoaReleasePath::Modal, final);
++	}
+ 	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
+ }
+ 
+-void SdlRail::updateTrackedMove(bool leftUpEvent)
++void SdlRail::updateTrackedMove(bool leftUpEvent, std::optional<SDL_Point>* final)
+ {
+ 	SDL_FPoint pointer{};
+ 	const auto buttons = SDL_GetGlobalMouseState(&pointer.x, &pointer.y);
+@@ -2675,6 +2695,7 @@ void SdlRail::updateTrackedMove(bool leftUpEvent)
+ 	if (!releasing && now < _localMove.trackedNextTick)
+ 		return;
+ 	const uint32_t id = _localMove.id;
++	const SDL_WindowID sdlWindow = _localMove.trackedWindow;
+ 	auto* appWindow = getWindow(id);
+ 	if (!appWindow || !appWindow->window() || appWindow->isDeleted())
+ 		cancelTrackedMove(nullptr);
+@@ -2692,7 +2713,7 @@ void SdlRail::updateTrackedMove(bool leftUpEvent)
+ 			const SDL_Point lastServerPointer =
+ 			    railTrackedDragRelease(_localMove.pointer, {}, RAIL_WMSZ_MOVE, desktop);
+ 			_localMove = {};
+-			releaseTrackedButton(id, lastServerPointer, leftUpEvent);
++			releaseTrackedButton(id, sdlWindow, lastServerPointer, final);
+ 		}
+ 		else
+ 			scheduleTrackedMove(now);
+@@ -2779,7 +2800,7 @@ void SdlRail::updateTrackedMove(bool leftUpEvent)
+ 	         id, leftUpEvent, display, at.x, at.y, top, exact.x, exact.y, sent.x, sent.y,
+ 	         releaseArea.x, releaseArea.y, releaseArea.w, releaseArea.h, rect.x, rect.y, rect.w,
+ 	         rect.h, defer);
+-	releaseTrackedButton(id, sent, leftUpEvent);
++	releaseTrackedButton(id, sdlWindow, sent, final);
+ }
+ 
+ bool SdlRail::correctTrackedDragFrame(SdlRailWindow* window, const SDL_Rect& rect)
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index 734400301fc1..534732168526 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -133,7 +133,8 @@ class SdlRail
+ 	/* Suppress motion events during active local move/resize. */
+ 	bool suppressServerMotion(SDL_WindowID id);
+ 	/* Cocoa consumes the physical left-up it handles as part of a local drag. */
+-	bool handleTrackedMouseButton(const SDL_MouseButtonEvent& event);
++	bool handleTrackedMouseButton(const SDL_MouseButtonEvent& event,
++	                              std::optional<SDL_Point>& sent);
+ 
+ 	/* Start native interactive window move/resize. */
+ 	void handleLocalMoveRequested(uint32_t windowId, uint16_t moveType);
+@@ -160,9 +161,10 @@ class SdlRail
+ 	/* Latch a local move/resize; returns the window for a modal or client-tracked drag. */
+ 	[[nodiscard]] SDL_Window* beginLocalMove(uint32_t windowId, uint16_t moveType);
+ 	/* Run on the main thread with _windowsLock held. */
+-	void updateTrackedMove(bool leftUpEvent);
++	void updateTrackedMove(bool leftUpEvent, std::optional<SDL_Point>* sent = nullptr);
+ 	void scheduleTrackedMove(Uint64 now);
+-	void releaseTrackedButton(uint32_t windowId, SDL_Point pointer, bool leftUpEvent);
++	void releaseTrackedButton(uint32_t windowId, SDL_WindowID sdlWindow, SDL_Point pointer,
++	                          std::optional<SDL_Point>* sent);
+ 	/* The server ended or discarded the window while the physical button was still in use. */
+ 	void cancelTrackedMove(SdlRailWindow* window);
+ 	bool correctTrackedDragFrame(SdlRailWindow* window, const SDL_Rect& rect);
+@@ -366,6 +368,7 @@ class SdlRail
+ 		SDL_Point wmSize = { 0, 0 };
+ 		/* Cocoa: pointer and window geometry both use SDL global logical points. */
+ 		SDL_FPoint trackedPointer{};
++		SDL_WindowID trackedWindow = 0;
+ 		SDL_Rect trackedStart{};
+ 		SDL_Rect trackedServerRect{};
+ 		Uint64 trackedNextTick = 0;
+diff --git a/client/SDL/SDL3/sdl_rail_cocoa_button.hpp b/client/SDL/SDL3/sdl_rail_cocoa_button.hpp
+index 143b710ac9e4..26db1a5cb6db 100644
+--- a/client/SDL/SDL3/sdl_rail_cocoa_button.hpp
++++ b/client/SDL/SDL3/sdl_rail_cocoa_button.hpp
+@@ -6,8 +6,11 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <optional>
++#include <utility>
++#include <vector>
+ 
+ #include <SDL3/SDL_events.h>
++#include <SDL3/SDL_timer.h>
+ 
+ struct RailCocoaNativeButton
+ {
+@@ -26,13 +29,30 @@ struct RailCocoaNativeButton
+ 	}
+ };
+ 
++struct RailCocoaButtonPosition
++{
++	SDL_FPoint point;
++	Uint32 pressSerial;
++};
++
+ /* The watch can run before the AppKit monitor when SDL reconciles a real mouse-up. */
+ class RailCocoaButtonPositions
+ {
+   public:
+-	void observeNative(RailCocoaNativeButton native, SDL_FPoint point, uint64_t now)
++	void observeNative(RailCocoaNativeButton native, std::optional<SDL_FPoint> point, uint64_t now)
+ 	{
+-		_monitored = { native, point, now };
++		Uint32 serial = 0;
++		if (native.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
++		{
++			auto& press = _presses.at(native.button);
++			if (++_nextSerial == 0)
++				++_nextSerial;
++			press = point ? _nextSerial : 0;
++			serial = press;
++		}
++		if (!point)
++			return;
++		_monitored = { native, { *point, serial }, now };
+ 		match();
+ 	}
+ 
+@@ -44,15 +64,20 @@ class RailCocoaButtonPositions
+ 		match();
+ 	}
+ 
+-	[[nodiscard]] std::optional<SDL_FPoint> take(const SDL_MouseButtonEvent& event)
++	[[nodiscard]] Uint32 takePressSerial(Uint8 button)
++	{
++		return std::exchange(_presses.at(button), 0);
++	}
++
++	[[nodiscard]] std::optional<RailCocoaButtonPosition> take(const SDL_MouseButtonEvent& event)
+ 	{
+ 		for (auto& match : _ready)
+ 		{
+ 			if (match && sameSdlButton(match->event, event))
+ 			{
+-				const auto point = match->point;
++				const auto position = match->position;
+ 				match.reset();
+-				return point;
++				return position;
+ 			}
+ 		}
+ 		return std::nullopt;
+@@ -82,18 +107,18 @@ class RailCocoaButtonPositions
+ 		{
+ 			if (earlier && sameSdlButton(earlier->event, _dispatched->event))
+ 			{
+-				earlier->point.reset();
++				earlier->position.reset();
+ 				return; /* Ambiguous timestamp: leave the SDL position intact. */
+ 			}
+ 		}
+-		_ready[_next] = Ready{ _dispatched->event, _monitored->point };
++		_ready[_next] = Ready{ _dispatched->event, _monitored->position };
+ 		_next = (_next + 1) % _ready.size();
+ 	}
+ 
+ 	struct Monitored
+ 	{
+ 		RailCocoaNativeButton native;
+-		SDL_FPoint point;
++		RailCocoaButtonPosition position;
+ 		uint64_t observed;
+ 	};
+ 	struct Dispatched
+@@ -105,100 +130,181 @@ class RailCocoaButtonPositions
+ 	struct Ready
+ 	{
+ 		SDL_MouseButtonEvent event;
+-		std::optional<SDL_FPoint> point;
++		std::optional<RailCocoaButtonPosition> position;
+ 	};
+ 	std::optional<Monitored> _monitored;
+ 	std::optional<Dispatched> _dispatched;
+ 	std::optional<RailCocoaNativeButton> _published;
+ 	std::array<std::optional<Ready>, 32> _ready{};
+ 	size_t _next = 0;
++	std::array<Uint32, SDL_BUTTON_X2 + 1> _presses{};
++	Uint32 _nextSerial = 0;
++};
++
++enum class RailCocoaReleasePath
++{
++	NativeFirst,
++	SdlEarlyPaired,
++	TimeoutFallback,
++	LostWindow,
++	Modal,
++	Unpaired
+ };
+ 
+ struct RailCocoaButtonRelease
+ {
++	RailCocoaButtonRelease(const SDL_MouseButtonEvent& event, std::optional<SDL_FPoint> native = {},
++	                       std::optional<SDL_FPoint> pressOnServer = {},
++	                       RailCocoaReleasePath path = RailCocoaReleasePath::Unpaired)
++	    : event(event), native(native), pressOnServer(pressOnServer), path(path)
++	{
++	}
++
+ 	SDL_MouseButtonEvent event;
+ 	std::optional<SDL_FPoint> native;
+ 	std::optional<SDL_FPoint> pressOnServer;
++	RailCocoaReleasePath path = RailCocoaReleasePath::Unpaired;
++	std::optional<SDL_FPoint> downLocal;
++	std::optional<SDL_MouseButtonEvent> sdlUp;
++	Uint64 nativeUpNs = 0;
++	Uint32 pressSerial = 0;
++
++	[[nodiscard]] int64_t deltaMs() const
++	{
++		if (!sdlUp || !sdlUp->timestamp || !nativeUpNs)
++			return -1;
++		const auto sdlNs = sdlUp->timestamp;
++		return static_cast<int64_t>(
++		    SDL_NS_TO_MS(std::max(sdlNs, nativeUpNs) - std::min(sdlNs, nativeUpNs)));
++	}
+ };
+ 
++void railLogLeftRelease(const RailCocoaButtonRelease& release, RailCocoaReleasePath path,
++                        std::optional<SDL_Point> final);
++
++/* Custom native up packets carry the window-local press serial in the `which` field. */
++[[nodiscard]] inline SDL_Event railCocoaNativeUpEvent(Uint32 type, SDL_WindowID window,
++                                                      Uint8 button, Uint32 pressSerial,
++                                                      Uint64 timestamp,
++                                                      std::optional<SDL_FPoint> point)
++{
++	SDL_Event packet{};
++	packet.button.type = static_cast<SDL_EventType>(type);
++	packet.button.windowID = window;
++	packet.button.which = pressSerial;
++	packet.button.timestamp = timestamp;
++	packet.button.button = button;
++	packet.button.clicks = point.has_value();
++	if (point)
++	{
++		packet.button.x = point->x;
++		packet.button.y = point->y;
++	}
++	return packet;
++}
++
+ /* SDL may reconcile up on an earlier native event. The AppKit up keeps its own queue order. */
+ class RailCocoaButtonReleases
+ {
+   public:
+ 	static constexpr Uint32 waitMs = 40;
++	static constexpr Uint32 maxWaitMs = 2000;
+ 
+ 	[[nodiscard]] std::optional<RailCocoaButtonRelease> beforeDown(const SDL_MouseButtonEvent& down)
+ 	{
+ 		if (!absoluteButton(down))
+ 			return {};
+ 		auto& slot = _slots[down.button];
+-		const auto previous = fallback(slot);
++		const auto previous = fallback(slot, RailCocoaReleasePath::TimeoutFallback);
+ 		slot = {};
+ 		return previous;
+ 	}
+ 
+-	void press(const SDL_MouseButtonEvent& down, SDL_FPoint server)
++	void press(const SDL_MouseButtonEvent& down, SDL_FPoint server, Uint32 serial)
+ 	{
+-		if (absoluteButton(down))
+-			_slots[down.button].press = Press{ down, server };
++		if (absoluteButton(down) && serial)
++			_slots[down.button].press = Press{ down, server, serial };
+ 	}
+ 
+ 	[[nodiscard]] std::optional<RailCocoaButtonRelease>
+ 	takeSdl(const SDL_MouseButtonEvent& up, Uint64 now, bool modal, bool& startTimer)
+ 	{
+ 		startTimer = false;
++		RailCocoaButtonRelease release{ up, {}, {} };
++		release.sdlUp = up;
++		if (modal)
++			release.path = RailCocoaReleasePath::Modal;
+ 		if (!absoluteButton(up))
+-			return RailCocoaButtonRelease{ up, {}, {} };
++			return release;
+ 		auto& slot = _slots[up.button];
+ 		if (slot.completed)
+ 			return {};
+-		if (!slot.press)
+-			return RailCocoaButtonRelease{ up, {}, {} };
+-		if (modal)
++		if (!slot.press || modal)
+ 		{
++			if (slot.press)
++				release.downLocal = SDL_FPoint{ slot.press->event.x, slot.press->event.y };
+ 			finish(slot);
+-			return RailCocoaButtonRelease{ up, {}, {} };
++			return release;
+ 		}
+ 		if (!slot.early)
+ 		{
+ 			slot.early = up;
+ 			slot.deadline = now + waitMs;
++			slot.limit = now + maxWaitMs;
+ 			startTimer = true;
+ 		}
+ 		return {};
+ 	}
+ 
+ 	[[nodiscard]] std::optional<RailCocoaButtonRelease>
+-	takeNative(const SDL_MouseButtonEvent& observed, std::optional<SDL_FPoint> point)
++	takeNative(const SDL_MouseButtonEvent& observed)
+ 	{
+-		if (!absoluteButton(observed))
++		if (!supportedButton(observed.button))
+ 			return {};
+ 		auto& slot = _slots[observed.button];
+-		if (!slot.press)
++		if (!matchesNative(slot, observed))
+ 			return {};
+-		if (slot.press->event.windowID != observed.windowID || !point)
+-			return fallback(slot);
+-		SDL_MouseButtonEvent up = slot.early.value_or(observed);
+-		up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+-		up.windowID = observed.windowID;
+-		up.down = false;
+-		const auto server = slot.press->server;
++		const auto path = !observed.clicks ? RailCocoaReleasePath::LostWindow
++		                  : slot.early     ? RailCocoaReleasePath::SdlEarlyPaired
++		                                   : RailCocoaReleasePath::NativeFirst;
++		auto release = makeRelease(slot, path, observed);
++		if (observed.clicks)
++			release.native = SDL_FPoint{ observed.x, observed.y };
++		release.nativeUpNs = observed.timestamp;
++		if (!release.sdlUp)
++			release.sdlUp = queuedSdlUp(observed, slot.press->event.timestamp);
+ 		finish(slot);
+-		return RailCocoaButtonRelease{ up, point, server };
++		return release;
+ 	}
+ 
+-	[[nodiscard]] std::optional<RailCocoaButtonRelease>
+-	takeFallback(Uint8 button, Uint64 now, SDL_WindowID lostWindow, bool finishPending = false)
++	[[nodiscard]] std::optional<RailCocoaButtonRelease> takeFallback(Uint8 button,
++	                                                                 SDL_WindowID lostWindow = 0)
+ 	{
+ 		auto& slot = _slots.at(button);
+-		if (lostWindow != 0)
+-			return slot.press && slot.press->event.windowID == lostWindow ? fallback(slot)
+-			                                                              : std::nullopt;
+-		if (slot.early && (finishPending || now >= slot.deadline))
+-			return fallback(slot);
++		if (lostWindow && slot.press && slot.press->event.windowID == lostWindow)
++			return fallback(slot, RailCocoaReleasePath::LostWindow);
++		if (!lostWindow && slot.early)
++			return fallback(slot, RailCocoaReleasePath::TimeoutFallback);
+ 		return {};
+ 	}
+ 
++	template <typename Pressed, typename Arm>
++	[[nodiscard]] std::optional<RailCocoaButtonRelease>
++	takeTimeout(Uint8 button, Uint64 now, Uint32 nativeType, Pressed&& pressed, Arm&& arm,
++	            bool timerFailed = false)
++	{
++		auto& slot = _slots.at(button);
++		if (!slot.early || (!timerFailed && now < slot.deadline) || queuedNative(slot, nativeType))
++			return {};
++		if (!timerFailed && now < slot.limit && pressed(button))
++		{
++			slot.deadline = std::min(slot.limit, now + waitMs);
++			if (arm(static_cast<Uint32>(slot.deadline - now)))
++				return {};
++		}
++		return fallback(slot, RailCocoaReleasePath::TimeoutFallback);
++	}
++
+ 	[[nodiscard]] bool awaitingNative() const
+ 	{
+ 		return std::any_of(_slots.begin(), _slots.end(),
+@@ -210,18 +316,69 @@ class RailCocoaButtonReleases
+ 	{
+ 		SDL_MouseButtonEvent event;
+ 		SDL_FPoint server;
++		Uint32 serial;
+ 	};
+ 	struct Slot
+ 	{
+ 		std::optional<Press> press;
+ 		std::optional<SDL_MouseButtonEvent> early;
+ 		Uint64 deadline = 0;
++		Uint64 limit = 0;
+ 		bool completed = false;
+ 	};
+ 
++	static bool supportedButton(Uint8 button)
++	{
++		return button >= SDL_BUTTON_LEFT && button <= SDL_BUTTON_X2;
++	}
++
+ 	static bool absoluteButton(const SDL_MouseButtonEvent& event)
+ 	{
+-		return event.which == 0 && event.button >= SDL_BUTTON_LEFT && event.button <= SDL_BUTTON_X2;
++		return event.which == 0 && supportedButton(event.button);
++	}
++
++	static bool matchesNative(const Slot& slot, const SDL_MouseButtonEvent& observed)
++	{
++		return slot.press && slot.press->event.windowID == observed.windowID &&
++		       slot.press->event.button == observed.button &&
++		       slot.press->serial == observed.which &&
++		       observed.timestamp >= slot.press->event.timestamp;
++	}
++
++	static std::vector<SDL_Event> peek(Uint32 first, Uint32 last)
++	{
++		const int count = SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, first, last);
++		if (count <= 0)
++			return {};
++		std::vector<SDL_Event> events(static_cast<size_t>(count));
++		const int found = SDL_PeepEvents(events.data(), count, SDL_PEEKEVENT, first, last);
++		events.resize(static_cast<size_t>(std::max(0, found)));
++		return events;
++	}
++
++	static bool queuedNative(const Slot& slot, Uint32 nativeType)
++	{
++		const auto events = peek(nativeType, nativeType);
++		return std::any_of(events.begin(), events.end(), [&](const SDL_Event& event)
++		                   { return matchesNative(slot, event.button); });
++	}
++
++	static std::optional<SDL_MouseButtonEvent> queuedSdlUp(const SDL_MouseButtonEvent& native,
++	                                                       Uint64 downNs)
++	{
++		for (const auto& event : peek(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP))
++		{
++			const auto& button = event.button;
++			if (button.which != 0 || button.button != native.button)
++				continue;
++			/* The first following edge for this button belongs to this press only until another
++			 * down begins. Keep all these events queued, including the duplicate SDL up. */
++			if (button.type == SDL_EVENT_MOUSE_BUTTON_UP && button.windowID == native.windowID &&
++			    button.timestamp >= downNs)
++				return button;
++			break;
++		}
++		return {};
+ 	}
+ 
+ 	static void finish(Slot& slot)
+@@ -230,17 +387,28 @@ class RailCocoaButtonReleases
+ 		slot.completed = true;
+ 	}
+ 
+-	[[nodiscard]] static std::optional<RailCocoaButtonRelease> fallback(Slot& slot)
++	[[nodiscard]] static RailCocoaButtonRelease
++	makeRelease(const Slot& slot, RailCocoaReleasePath path, const SDL_MouseButtonEvent& observed)
+ 	{
+-		if (!slot.press)
+-			return {};
+-		SDL_MouseButtonEvent up = slot.early.value_or(slot.press->event);
++		SDL_MouseButtonEvent up = slot.early.value_or(observed);
+ 		up.type = SDL_EVENT_MOUSE_BUTTON_UP;
++		up.which = 0;
+ 		up.windowID = slot.press->event.windowID;
+ 		up.down = false;
+-		const auto server = slot.press->server;
++		RailCocoaButtonRelease release{ up, {}, slot.press->server, path };
++		release.downLocal = SDL_FPoint{ slot.press->event.x, slot.press->event.y };
++		release.sdlUp = slot.early;
++		return release;
++	}
++
++	[[nodiscard]] static std::optional<RailCocoaButtonRelease> fallback(Slot& slot,
++	                                                                    RailCocoaReleasePath path)
++	{
++		if (!slot.press)
++			return {};
++		const auto release = makeRelease(slot, path, slot.press->event);
+ 		finish(slot);
+-		return RailCocoaButtonRelease{ up, {}, server };
++		return release;
+ 	}
+ 
+ 	std::array<Slot, SDL_BUTTON_X2 + 1> _slots{};
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index e8ea9e9c0510..252a5fee35bb 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -41,11 +41,16 @@ RailCocoaResize railPlatformCocoaResize([[maybe_unused]] SDL_Window* window)
+ 	return RailCocoaResize::None;
+ }
+ 
+-std::optional<SDL_FPoint>
++std::optional<RailCocoaButtonPosition>
+ railPlatformCocoaButtonPosition([[maybe_unused]] const SDL_MouseButtonEvent& event)
+ {
+ 	return std::nullopt;
+ }
++
++bool railPlatformCocoaButtonPressed([[maybe_unused]] Uint8 button)
++{
++	return false;
++}
+ #endif
+ 
+ static std::atomic_bool cocoaPointGeometry{ false };
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index 21c851b36219..bc8133e0ad7d 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -24,6 +24,8 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++#include "sdl_rail_cocoa_button.hpp"
++
+ enum class RailPlatformKind
+ {
+ 	None,
+@@ -86,8 +88,9 @@ void railPlatformSetCocoaPointGeometry(bool enabled);
+ void railPlatformPrepareWindow(SDL_Window* window, bool trackCocoaButtons);
+ 
+ /* Consume the native client position tied to this exact SDL button event, if recorded. */
+-[[nodiscard]] std::optional<SDL_FPoint>
++[[nodiscard]] std::optional<RailCocoaButtonPosition>
+ railPlatformCocoaButtonPosition(const SDL_MouseButtonEvent& event);
++[[nodiscard]] bool railPlatformCocoaButtonPressed(Uint8 button);
+ 
+ enum class RailCocoaResize
+ {
+diff --git a/client/SDL/SDL3/sdl_rail_platform_mac.mm b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+index 5b5411b25ff7..74d7d7144250 100644
+--- a/client/SDL/SDL3/sdl_rail_platform_mac.mm
++++ b/client/SDL/SDL3/sdl_rail_platform_mac.mm
+@@ -2,7 +2,6 @@
+ #import <AppKit/AppKit.h>
+ 
+ #include "sdl_rail_platform.hpp"
+-#include "sdl_rail_cocoa_button.hpp"
+ #include "sdl_utils.hpp"
+ 
+ #include <cmath>
+@@ -11,6 +10,8 @@
+ static constexpr NSEventMask kMouseButtons = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                                              NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
+                                              NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp;
++static constexpr uint8_t kCocoaButtons[] = { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE,
++                                             SDL_BUTTON_X1, SDL_BUTTON_X2 };
+ 
+ static std::optional<RailCocoaNativeButton> nativeButton(NSEvent *event, NSWindow *window)
+ {
+@@ -36,10 +37,8 @@
+ 	}
+ 	if (event.subtype != NSEventSubtypeMouseEvent)
+ 		return std::nullopt;
+-	constexpr uint8_t buttons[] = { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE,
+-		                            SDL_BUTTON_X1, SDL_BUTTON_X2 };
+ 	const NSInteger button = event.buttonNumber;
+-	if (button < 0 || static_cast<size_t>(button) >= std::size(buttons))
++	if (button < 0 || static_cast<size_t>(button) >= std::size(kCocoaButtons))
+ 		return std::nullopt;
+ 	const double timestamp = event.timestamp;
+ 	if (!std::isfinite(timestamp) || timestamp <= 0)
+@@ -49,7 +48,7 @@
+ 		                          event.eventNumber,
+ 		                          timestamp,
+ 		                          type,
+-		                          buttons[button] };
++		                          kCocoaButtons[button] };
+ }
+ 
+ static std::optional<SDL_FPoint> nativeButtonPosition(NSEvent *event, NSWindow *window)
+@@ -73,7 +72,7 @@ - (instancetype)initWithWindow:(NSWindow *)window
+                       windowID:(SDL_WindowID)windowID
+                   trackButtons:(BOOL)trackButtons;
+ - (void)observeSDLButton:(const SDL_MouseButtonEvent &)event;
+-- (std::optional<SDL_FPoint>)takeButtonPosition:(const SDL_MouseButtonEvent &)event;
++- (std::optional<RailCocoaButtonPosition>)takeButtonPosition:(const SDL_MouseButtonEvent &)event;
+ @end
+ 
+ static bool SDLCALL observeSDLButton(void *userdata, SDL_Event *event)
+@@ -140,27 +139,20 @@ - (void)observeNativeButton:(NSEvent *)event
+ 	if (const auto native = nativeButton(event, window))
+ 	{
+ 		const auto point = nativeButtonPosition(event, window);
++		const auto now = SDL_GetTicksNS();
+ 		if (native->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+ 		{
+-			if (point)
+-				_buttons.observeNative(*native, *point, SDL_GetTicksNS());
++			_buttons.observeNative(*native, point, now);
+ 			return;
+ 		}
++		const auto serial = _buttons.takePressSerial(native->button);
+ 		SDL_Window *sdlWindow = SDL_GetWindowFromID(_windowID);
+-		if (!sdlWindow || SDL_GetWindowRelativeMouseMode(sdlWindow))
++		if (!serial || !sdlWindow || SDL_GetWindowRelativeMouseMode(sdlWindow))
+ 			return;
+ 		/* SDL may already have released the button against an earlier Cocoa event. Queue
+ 		 * this physical release independently, even if SDL will suppress its own release. */
+-		SDL_Event queued{};
+-		queued.button.type = static_cast<SDL_EventType>(SDL_EVENT_USER_RAIL_NATIVE_UP);
+-		queued.button.windowID = _windowID;
+-		queued.button.button = native->button;
+-		queued.button.clicks = point.has_value();
+-		if (point)
+-		{
+-			queued.button.x = point->x;
+-			queued.button.y = point->y;
+-		}
++		auto queued = railCocoaNativeUpEvent(SDL_EVENT_USER_RAIL_NATIVE_UP, _windowID, native->button,
++		                                     serial, now, point);
+ 		(void)SDL_PushEvent(&queued);
+ 	}
+ }
+@@ -178,7 +170,7 @@ - (void)observeSDLButton:(const SDL_MouseButtonEvent &)event
+ 		_buttons.observeSdl(*native, event, SDL_GetTicksNS());
+ }
+ 
+-- (std::optional<SDL_FPoint>)takeButtonPosition:(const SDL_MouseButtonEvent &)event
++- (std::optional<RailCocoaButtonPosition>)takeButtonPosition:(const SDL_MouseButtonEvent &)event
+ {
+ 	return _buttons.take(event);
+ }
+@@ -238,7 +230,7 @@ void railPlatformWatchCocoaWindow(SDL_Window *window, bool trackButtons)
+ 	    SDL_GetWindowProperties(window), kWindowObserverProperty, nullptr);
+ }
+ 
+-std::optional<SDL_FPoint> railPlatformCocoaButtonPosition(const SDL_MouseButtonEvent &event)
++std::optional<RailCocoaButtonPosition> railPlatformCocoaButtonPosition(const SDL_MouseButtonEvent &event)
+ {
+ 	if (SDL_Window *window = SDL_GetWindowFromID(event.windowID))
+ 	{
+@@ -248,6 +240,14 @@ void railPlatformWatchCocoaWindow(SDL_Window *window, bool trackButtons)
+ 	return std::nullopt;
+ }
+ 
++bool railPlatformCocoaButtonPressed(Uint8 button)
++{
++	const auto* first = std::begin(kCocoaButtons);
++	const auto* last = std::end(kCocoaButtons);
++	const auto* entry = std::find(first, last, button);
++	return entry != last && (NSEvent.pressedMouseButtons & (NSUInteger{ 1 } << (entry - first)));
++}
++
+ RailCocoaResize railPlatformCocoaResize(SDL_Window *window)
+ {
+ 	const SDL_PropertiesID properties = SDL_GetWindowProperties(window);
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+index 5bea5b6a88b3..2385429a0e7b 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -264,11 +264,15 @@ static void testCocoaButtonPositions()
+ 
+ 	const auto released = positions.take(up);
+ 	expect("Cocoa release uses this release's native point even if SDL watches first",
+-	       released && released->x == actual.x && released->y == actual.y);
++	       released && released->point.x == actual.x && released->point.y == actual.y);
+ 	const auto pressed = positions.take(down);
+ 	expect("Cocoa press uses this press's native point instead of stale motion",
+-	       pressed && pressed->x == actual.x && pressed->y == actual.y);
++	       pressed && pressed->point.x == actual.x && pressed->point.y == actual.y);
+ 	expect("a native point is consumed exactly once", !positions.take(down) && !positions.take(up));
++	expect("a matched press has a serial for exactly one native release",
++	       pressed->pressSerial &&
++	           positions.takePressSerial(SDL_BUTTON_LEFT) == pressed->pressSerial &&
++	           positions.takePressSerial(SDL_BUTTON_LEFT) == 0);
+ 
+ 	RailCocoaButtonPositions missing;
+ 	missing.observeSdl(nativeUp, up, 1261);
+@@ -299,7 +303,7 @@ static void testCocoaButtonPositions()
+ 	RailCocoaButtonPositions duplicate;
+ 	duplicate.observeNative(nativeUp, actual, 1261);
+ 	duplicate.observeSdl(nativeUp, up, 1263);
+-	duplicate.observeNative(other, { 3, 4 }, 1267);
++	duplicate.observeNative(other, SDL_FPoint{ 3, 4 }, 1267);
+ 	duplicate.observeSdl(other, up, 1271);
+ 	expect("two physical events with indistinguishable SDL identity use the SDL fallback",
+ 	       !duplicate.take(up));
+@@ -308,124 +312,206 @@ static void testCocoaButtonPositions()
+ static void testCocoaReleaseQueue()
+ {
+ 	expect("SDL event queue initializes without video", SDL_Init(SDL_INIT_EVENTS));
+-	const Uint32 cocoaUp = SDL_RegisterEvents(1);
+-	expect("SDL allocates the AppKit release event type", cocoaUp != 0);
++	const Uint32 cocoaUp = SDL_RegisterEvents(3);
++	const Uint32 timeout = cocoaUp + 1;
++	const Uint32 unrelated = cocoaUp + 2;
++	expect("SDL allocates the test event types", cocoaUp != 0);
+ 	constexpr SDL_FPoint anchor{ 384, 314 };
+ 	constexpr SDL_FPoint finish{ 193, 211 };
++	constexpr SDL_WindowID window = 29;
++	constexpr Uint32 first = 61;
++	constexpr Uint32 second = first + 1;
+ 	SDL_Event down{};
+ 	down.button.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+-	down.button.windowID = 29;
++	down.button.windowID = window;
+ 	down.button.button = SDL_BUTTON_LEFT;
++	down.button.timestamp = SDL_MS_TO_NS(100);
+ 	down.button.down = true;
+ 	down.button.x = 182;
+ 	down.button.y = 188;
+ 	SDL_Event early = down;
+ 	early.button.type = SDL_EVENT_MOUSE_BUTTON_UP;
++	early.button.timestamp = SDL_MS_TO_NS(103);
+ 	early.button.down = false;
+ 	early.button.x = 2141;
+ 	early.button.y = 877;
+-	SDL_Event raw = early;
+-	raw.button.type = static_cast<SDL_EventType>(cocoaUp);
+-	raw.button.x = finish.x;
+-	raw.button.y = finish.y;
+-	const auto add = [](SDL_Event& ev) { expect("SDL enqueues this edge", SDL_PushEvent(&ev)); };
++	const auto add = [](SDL_Event ev) { expect("SDL enqueues this event", SDL_PushEvent(&ev)); };
+ 	const auto next = [](Uint32 type)
+ 	{
+ 		SDL_Event ev{};
+-		expect("SDL preserves button and AppKit edge order in its queue",
++		expect("SDL preserves event order",
+ 		       SDL_PeepEvents(&ev, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_LAST) ==
+ 		               1 &&
+ 		           ev.type == type);
+ 		return ev.button;
+ 	};
++	const auto packet = [&](SDL_WindowID id, Uint8 button, Uint32 serial, Uint64 ms,
++	                        bool inContent = true)
++	{
++		const auto point = inContent ? std::optional(finish) : std::nullopt;
++		return railCocoaNativeUpEvent(cocoaUp, id, button, serial, SDL_MS_TO_NS(ms), point);
++	};
+ 
+ 	RailCocoaButtonReleases releases;
++	bool timer = false;
++	Uint32 delay = 0;
++	bool held = false;
++	int calls = 0;
++	const auto due = [&](Uint64 now)
++	{
++		return releases.takeTimeout(
++		    SDL_BUTTON_LEFT, now, cocoaUp,
++		    [&](Uint8 button)
++		    {
++			    expect("Cocoa hardware state is checked for the correct button",
++			           button == SDL_BUTTON_LEFT);
++			    ++calls;
++			    return held;
++		    },
++		    [&](Uint32 ms)
++		    {
++			    delay = ms;
++			    return true;
++		    });
++	};
++	const auto atAnchor =
++	    [&](const std::optional<RailCocoaButtonRelease>& ev, RailCocoaReleasePath path)
++	{
++		return ev && ev->path == path && !ev->native && ev->pressOnServer &&
++		       ev->event.type == SDL_EVENT_MOUSE_BUTTON_UP && ev->pressOnServer->x == anchor.x &&
++		       ev->pressOnServer->y == anchor.y;
++	};
++	const auto reset = [&](Uint32 serial)
++	{
++		expect("the previous press is complete", !releases.beforeDown(down.button));
++		releases.press(down.button, anchor, serial);
++	};
++
++	SDL_Event expired{};
++	expired.type = timeout;
++	SDL_Event marker{};
++	marker.type = unrelated;
+ 	add(down);
+ 	add(early);
+-	add(raw);
++	add(expired);
++	add(packet(window + 1, SDL_BUTTON_LEFT, first, 198));
++	add(marker);
++	add(packet(window, SDL_BUTTON_LEFT, first, 200));
+ 	add(early);
+ 	add(down);
+-	add(raw);
+-	add(early);
++	add(packet(window, SDL_BUTTON_LEFT, second, 211));
++	auto laterSdl = early;
++	laterSdl.button.timestamp = SDL_MS_TO_NS(212);
++	add(laterSdl);
++
+ 	auto press = next(SDL_EVENT_MOUSE_BUTTON_DOWN);
+ 	expect("the first physical press has no release to flush", !releases.beforeDown(press));
+-	releases.press(press, anchor);
+-	bool timer = false;
++	releases.press(press, anchor, first);
+ 	auto up = next(SDL_EVENT_MOUSE_BUTTON_UP);
+-	expect("0052 stale SDL up waits and blocks misleading motion",
+-	       !releases.takeSdl(up, 100, false, timer) && timer && releases.awaitingNative());
+-	auto physical = next(cocoaUp);
+-	const auto release = releases.takeNative(physical, SDL_FPoint{ physical.x, physical.y });
+-	expect("the late physical event pairs with the same SDL release and uses its own endpoint",
+-	       release && release->event.type == SDL_EVENT_MOUSE_BUTTON_UP && release->native &&
+-	           release->native->x == finish.x && release->native->y == finish.y &&
+-	           release->event.x == 2141 && release->event.y == 877 && !releases.awaitingNative());
++	expect("early SDL up waits and blocks cached motion",
++	       !releases.takeSdl(up, 103, false, timer) && timer && releases.awaitingNative());
++	(void)next(timeout);
++	expect("a timeout in front of its native up leaves the press pending",
++	       !due(224) && releases.awaitingNative() && calls == 0 && delay == 0);
++	expect("an unrelated native up remains queued and cannot finish the press",
++	       !releases.takeNative(next(cocoaUp)));
++	(void)next(unrelated);
++	const auto paired = releases.takeNative(next(cocoaUp));
++	expect("the physical up releases once at its own endpoint with the original timestamp gap",
++	       paired && paired->path == RailCocoaReleasePath::SdlEarlyPaired && paired->native &&
++	           paired->native->x == finish.x && paired->native->y == finish.y &&
++	           paired->event.x == 2141 && paired->event.y == 877 && paired->deltaMs() == 97 &&
++	           !releases.awaitingNative());
+ 	expect("an SDL duplicate does not release again",
+-	       !releases.takeSdl(next(SDL_EVENT_MOUSE_BUTTON_UP), 109, false, timer) && !timer);
++	       !releases.takeSdl(next(SDL_EVENT_MOUSE_BUTTON_UP), 224, false, timer) && !timer);
++
+ 	press = next(SDL_EVENT_MOUSE_BUTTON_DOWN);
+-	expect("a new physical press clears the previous release guard", !releases.beforeDown(press));
+-	releases.press(press, anchor);
+-	physical = next(cocoaUp);
+-	const auto fromAppKitFirst =
+-	    releases.takeNative(physical, SDL_FPoint{ physical.x, physical.y });
+-	expect("native up can complete the press without an SDL up",
+-	       fromAppKitFirst && fromAppKitFirst->native && fromAppKitFirst->native->x == finish.x);
+-	expect("native-first then SDL up emits only once",
+-	       !releases.takeSdl(next(SDL_EVENT_MOUSE_BUTTON_UP), 111, false, timer));
+-	SDL_Quit();
++	expect("a rapid next press clears the old release guard", !releases.beforeDown(press));
++	releases.press(press, anchor, second);
++	const auto nativeFirst = releases.takeNative(next(cocoaUp));
++	expect("native-first reads the following SDL up without removing it",
++	       nativeFirst && nativeFirst->path == RailCocoaReleasePath::NativeFirst &&
++	           nativeFirst->native && nativeFirst->native->x == finish.x &&
++	           nativeFirst->deltaMs() == 1);
++	expect("native-first followed by SDL up releases only once",
++	       !releases.takeSdl(next(SDL_EVENT_MOUSE_BUTTON_UP), 224, false, timer) && !timer);
+ 
+-	const auto atAnchor = [](const std::optional<RailCocoaButtonRelease>& ev)
+-	{
+-		return ev && !ev->native && ev->pressOnServer &&
+-		       ev->event.type == SDL_EVENT_MOUSE_BUTTON_UP && ev->pressOnServer->x == anchor.x &&
+-		       ev->pressOnServer->y == anchor.y;
+-	};
+-	const auto reset = [&]()
+-	{
+-		expect("a finished edge pair has no pending release", !releases.beforeDown(down.button));
+-		releases.press(down.button, anchor);
+-	};
+-	reset();
+-	expect("unmatched SDL up arms a bounded wait",
+-	       !releases.takeSdl(up, 123, false, timer) && timer);
+-	expect("the fallback cannot fire before the timeout",
+-	       !releases.takeFallback(SDL_BUTTON_LEFT, 162, 0));
+-	expect("no physical up releases at the trusted press point after the timeout",
+-	       atAnchor(releases.takeFallback(SDL_BUTTON_LEFT, 163, 0)));
+-	expect("late physical up cannot cause a second release",
+-	       !releases.takeNative(physical, finish));
+-	reset();
++	reset(second);
++	held = true;
++	expect("a fresh early edge starts a wait", !releases.takeSdl(up, 300, false, timer) && timer);
++	expect("a stale timer cannot act on a new release", !due(339) && calls == 0 && delay == 0);
++	expect("a held physical button extends the wait",
++	       !due(340) && calls == 1 && delay == 40 && releases.awaitingNative());
++	expect("a timer cannot run again before the extended deadline", !due(379) && calls == 1);
++	delay = 0;
++	expect("rearming stops exactly at two seconds",
++	       !due(2299) && calls == 2 && delay == 1 && releases.awaitingNative());
++	expect("the two-second limit falls back even while the button stays held",
++	       atAnchor(due(2300), RailCocoaReleasePath::TimeoutFallback) && calls == 2);
++	expect("another timer and a late physical up cannot release twice",
++	       !due(2301) &&
++	           !releases.takeNative(packet(window, SDL_BUTTON_LEFT, second, 2301).button));
++
++	reset(second);
++	held = false;
++	expect("a new early edge awaits its own native up",
++	       !releases.takeSdl(up, 400, false, timer) && timer);
++	add(packet(window + 1, SDL_BUTTON_LEFT, second, 405));
++	add(packet(window, SDL_BUTTON_RIGHT, second, 406));
++	add(packet(window, SDL_BUTTON_LEFT, first, 407));
++	add(packet(window, SDL_BUTTON_LEFT, second, 99));
++	expect("foreign-window, foreign-button, old-press and stale-time packets do not defer",
++	       atAnchor(due(440), RailCocoaReleasePath::TimeoutFallback));
++	for (int i = 0; i < 4; ++i)
++		expect("timeout inspection leaves each unrelated packet untouched",
++		       !releases.takeNative(next(cocoaUp)));
++
++	reset(first);
+ 	auto misrouted = up;
+ 	misrouted.windowID++;
+-	expect("an early SDL up's cached window cannot discard the true physical same-window up",
+-	       !releases.takeSdl(misrouted, 140, false, timer) && timer);
+-	const auto correctedWindow = releases.takeNative(physical, finish);
+-	expect("true AppKit up restores the correct SDL window after prematurely released focus",
+-	       correctedWindow && correctedWindow->native &&
+-	           correctedWindow->event.windowID == down.button.windowID);
+-	reset();
+-	physical.windowID++;
+-	expect("an AppKit release in another window cannot translate as the original window",
+-	       atAnchor(releases.takeNative(physical, finish)));
+-	reset();
+-	physical.windowID = down.button.windowID;
+-	expect("a physical release outside the content pairs safely without using stale SDL position",
+-	       atAnchor(releases.takeNative(physical, {})));
+-	reset();
++	expect("a cached SDL window cannot discard the true same-window up",
++	       !releases.takeSdl(misrouted, 450, false, timer) && timer);
++	const auto corrected = releases.takeNative(packet(window, SDL_BUTTON_LEFT, first, 451).button);
++	expect("native up restores the correct window after premature SDL release",
++	       corrected && corrected->native && corrected->event.windowID == window);
++	reset(first);
++	expect("native up outside content uses the recorded press point",
++	       atAnchor(releases.takeNative(packet(window, SDL_BUTTON_LEFT, first, 520, false).button),
++	                RailCocoaReleasePath::LostWindow));
++	reset(first);
+ 	expect("loss of another window cannot release this button",
+-	       !releases.takeFallback(SDL_BUTTON_LEFT, 140, down.button.windowID + 1));
+-	expect("focus loss or destruction closes the outstanding pair",
+-	       atAnchor(releases.takeFallback(SDL_BUTTON_LEFT, 140, down.button.windowID)));
+-	reset();
+-	expect("active RAIL drag takes priority over release waiting",
+-	       releases.takeSdl(up, 200, true, timer).has_value() && !timer);
+-	reset();
++	       !releases.takeFallback(SDL_BUTTON_LEFT, window + 1));
++	expect(
++	    "loss of the pressed window closes the outstanding pair",
++	    atAnchor(releases.takeFallback(SDL_BUTTON_LEFT, window), RailCocoaReleasePath::LostWindow));
++	expect("native up after window loss cannot release again",
++	       !releases.takeNative(packet(window, SDL_BUTTON_LEFT, first, 550).button));
++
++	reset(first);
++	const auto modal = releases.takeSdl(up, 600, true, timer);
++	expect("native or server move takes priority over release waiting",
++	       modal && modal->path == RailCocoaReleasePath::Modal && !timer &&
++	           !releases.takeNative(packet(window, SDL_BUTTON_LEFT, first, 601).button));
++	reset(first);
+ 	expect("unresolved SDL up waits before a subsequent press",
+-	       !releases.takeSdl(up, 201, false, timer) && timer);
+-	expect("new down ends the previous pair before any new press is sent",
+-	       atAnchor(releases.beforeDown(down.button)));
+-	expect("unmatched SDL releases for non-Cocoa input retain existing behavior",
+-	       releases.takeSdl(up, 202, false, timer).has_value() && !timer);
++	       !releases.takeSdl(up, 620, false, timer) && timer);
++	expect("a fresh down completes the previous release before the new press is sent",
++	       atAnchor(releases.beforeDown(down.button), RailCocoaReleasePath::TimeoutFallback));
++	releases.press(down.button, anchor, second);
++	expect("a delayed previous native up does not finish the next click",
++	       !releases.takeNative(packet(window, SDL_BUTTON_LEFT, first, 621).button));
++	const auto last = releases.takeNative(packet(window, SDL_BUTTON_LEFT, second, 622).button);
++	expect("the rapid next click still releases once at its native position",
++	       last && last->native && last->path == RailCocoaReleasePath::NativeFirst &&
++	           last->deltaMs() == -1 && !releases.takeSdl(up, 623, false, timer));
++
++	expect("without a native press SDL retains its release behavior",
++	       !releases.beforeDown(down.button));
++	const auto unpaired = releases.takeSdl(up, 624, false, timer);
++	expect("an unpaired SDL release is labeled and sent once",
++	       unpaired && unpaired->path == RailCocoaReleasePath::Unpaired && !timer &&
++	           !releases.takeSdl(up, 625, false, timer));
++	SDL_Quit();
+ }
+ 
+ int main()

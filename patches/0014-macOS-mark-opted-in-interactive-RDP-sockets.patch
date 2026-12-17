@@ -1,0 +1,88 @@
+From 9133293e6d4c6cea6a3cb4fea9973099bf0cae23 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:55:06 +0800
+Subject: [PATCH 014/100] macOS: mark opted-in interactive RDP sockets
+
+---
+ libfreerdp/core/soleil_tcp_qos.h | 38 ++++++++++++++++++++++++++++++++
+ libfreerdp/core/tcp.c            | 15 +++++++++++++
+ 2 files changed, 53 insertions(+)
+ create mode 100644 libfreerdp/core/soleil_tcp_qos.h
+
+diff --git a/libfreerdp/core/soleil_tcp_qos.h b/libfreerdp/core/soleil_tcp_qos.h
+new file mode 100644
+index 000000000000..4c75c9cd13ad
+--- /dev/null
++++ b/libfreerdp/core/soleil_tcp_qos.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <netinet/in.h>
++#include <stdbool.h>
++#include <sys/socket.h>
++
++static inline bool soleil_is_remote_ip(const struct sockaddr_storage* peer, socklen_t length)
++{
++	if (peer->ss_family == AF_INET && length >= sizeof(struct sockaddr_in))
++	{
++		const struct sockaddr_in* v4 = (const struct sockaddr_in*)peer;
++		return (ntohl(v4->sin_addr.s_addr) >> 24) != 127;
++	}
++	if (peer->ss_family == AF_INET6 && length >= sizeof(struct sockaddr_in6))
++	{
++		const struct sockaddr_in6* v6 = (const struct sockaddr_in6*)peer;
++		return !IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr) &&
++		       !(IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr) && v6->sin6_addr.s6_addr[12] == 127);
++	}
++	return false;
++}
++
++static inline void soleil_mark_tcp_socket(int fd, sa_family_t family)
++{
++	const int service = NET_SERVICE_TYPE_RV;
++	(void)setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service, sizeof(service));
++
++	const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
++	const int option = family == AF_INET ? IP_TOS : IPV6_TCLASS;
++	const int af41 = 34 << 2;
++	int previous = 0;
++	socklen_t size = sizeof(previous);
++	if (getsockopt(fd, level, option, &previous, &size) != 0)
++		previous = 0;
++	const int value = af41 | (previous & 0x03); // Keep the socket's ECN bits.
++	(void)setsockopt(fd, level, option, &value, sizeof(value));
++}
+diff --git a/libfreerdp/core/tcp.c b/libfreerdp/core/tcp.c
+index 1f1c707c2ab5..60cb84ad8344 100644
+--- a/libfreerdp/core/tcp.c
++++ b/libfreerdp/core/tcp.c
+@@ -83,6 +83,9 @@
+ #include <winpr/stream.h>
+ 
+ #include "tcp.h"
++#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
++#include "soleil_tcp_qos.h"
++#endif
+ #include "../crypto/opensslcompat.h"
+ 
+ #if defined(HAVE_AF_VSOCK_H)
+@@ -1417,6 +1420,18 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
+ 		return -1;
+ 	}
+ 
++#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
++	const char* interactive = getenv("SOLEIL_RDP_INTERACTIVE_QOS");
++	if (interactive && strcmp(interactive, "1") == 0)
++	{
++		struct sockaddr_storage peer = WINPR_C_ARRAY_INIT;
++		socklen_t length = sizeof(peer);
++		if (getpeername(sockfd, (struct sockaddr*)&peer, &length) == 0 &&
++		    soleil_is_remote_ip(&peer, length))
++			soleil_mark_tcp_socket(sockfd, peer.ss_family);
++	}
++#endif
++
+ 	return sockfd;
+ }
+ 

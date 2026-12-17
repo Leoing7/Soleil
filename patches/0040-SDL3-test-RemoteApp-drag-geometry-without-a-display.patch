@@ -1,0 +1,362 @@
+From 8ae3c71308adb4cf75697b7c002460f1698d21cd Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:12:46 +0800
+Subject: [PATCH 040/100] SDL3: test RemoteApp drag geometry without a display
+
+(cherry picked from commit 73377c05d295d572a1daa067fa42ecd319b6fefa)
+---
+ client/SDL/SDL3/CMakeLists.txt                |  4 +
+ client/SDL/SDL3/sdl_rail.cpp                  |  1 +
+ client/SDL/SDL3/sdl_rail_platform.cpp         | 74 +--------------
+ client/SDL/SDL3/sdl_rail_platform.hpp         | 18 ----
+ .../SDL/SDL3/sdl_rail_platform_geometry.hpp   | 93 +++++++++++++++++++
+ .../SDL3/test/TestSoleilRailDragGeometry.cpp  | 80 ++++++++++++++++
+ 6 files changed, 179 insertions(+), 91 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 10f5a9f0ee75..2b1102a7cdd2 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -62,6 +62,7 @@ set(SRCS
+     sdl_rail.cpp
+     sdl_rail_platform.hpp
+     sdl_rail_platform.cpp
++    sdl_rail_platform_geometry.hpp
+     sdl_rail_window.hpp
+     sdl_rail_window.cpp
+     sdl_rail_window_style.hpp
+@@ -237,4 +238,7 @@ if(BUILD_TESTING)
+   add_test(NAME TestSoleilScroll COMMAND TestSoleilScroll)
+   add_executable(TestSoleilTray test/TestSoleilTray.cpp soleil_rail_icon.cpp)
+   add_test(NAME TestSoleilTray COMMAND TestSoleilTray)
++  add_executable(TestSoleilRailDragGeometry test/TestSoleilRailDragGeometry.cpp)
++  target_link_libraries(TestSoleilRailDragGeometry PRIVATE SDL3::Headers)
++  add_test(NAME TestSoleilRailDragGeometry COMMAND TestSoleilRailDragGeometry)
+ endif()
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 5b1332da29e4..522211a80643 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -39,6 +39,7 @@
+ #include "sdl_rail.hpp"
+ #include "sdl_context.hpp"
+ #include "sdl_rail_platform.hpp"
++#include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_types.hpp"
+ #if defined(WITH_SOLEIL_RAIL_CLICKTHROUGH)
+ #include "soleil_rail_clickthrough_mac.hpp"
+diff --git a/client/SDL/SDL3/sdl_rail_platform.cpp b/client/SDL/SDL3/sdl_rail_platform.cpp
+index 24469cec14b7..93a16d080a2e 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.cpp
++++ b/client/SDL/SDL3/sdl_rail_platform.cpp
+@@ -17,15 +17,14 @@
+  * limitations under the License.
+  */
+ #include "sdl_rail_platform.hpp"
++#include "sdl_rail_platform_geometry.hpp"
+ #include "sdl_utils.hpp"
+ #include "sdl_wayland.hpp"
+ #include "sdl_win32.hpp"
+ #include "sdl_x11.hpp"
+ 
+-#include <algorithm>
+ #include <cmath>
+ #include <cstring>
+-#include <limits>
+ #include <tuple>
+ 
+ #include <freerdp/log.h>
+@@ -176,77 +175,6 @@ static constexpr struct
+ 	return 0;
+ }
+ 
+-RailEdges railEdges(uint16_t moveType)
+-{
+-	return { (moveType == RAIL_WMSZ_TOPLEFT) || (moveType == RAIL_WMSZ_LEFT) ||
+-		         (moveType == RAIL_WMSZ_BOTTOMLEFT),
+-		     (moveType == RAIL_WMSZ_TOPRIGHT) || (moveType == RAIL_WMSZ_RIGHT) ||
+-		         (moveType == RAIL_WMSZ_BOTTOMRIGHT),
+-		     (moveType == RAIL_WMSZ_TOPLEFT) || (moveType == RAIL_WMSZ_TOP) ||
+-		         (moveType == RAIL_WMSZ_TOPRIGHT),
+-		     (moveType == RAIL_WMSZ_BOTTOMLEFT) || (moveType == RAIL_WMSZ_BOTTOM) ||
+-		         (moveType == RAIL_WMSZ_BOTTOMRIGHT) };
+-}
+-
+-SDL_Rect railTrackedDragRect(SDL_Rect start, SDL_Point delta, uint16_t moveType, SDL_Point minimum,
+-                             SDL_Point maximum, int top)
+-{
+-	if (moveType == RAIL_WMSZ_MOVE)
+-		return { start.x + delta.x, std::max(start.y + delta.y, top), start.w, start.h };
+-
+-	const RailEdges edges = railEdges(moveType);
+-	const auto limit = [](int value, int min, int max)
+-	{
+-		min = std::max(1, min);
+-		return std::clamp(value, min,
+-		                  max > 0 ? std::max(max, min) : std::numeric_limits<int>::max());
+-	};
+-	SDL_Rect result = start;
+-	if (edges.left || edges.right)
+-		result.w = limit(start.w + (edges.left ? -delta.x : delta.x), minimum.x, maximum.x);
+-	if (edges.left)
+-		result.x = start.x + start.w - result.w;
+-	if (edges.top || edges.bottom)
+-		result.h = limit(start.h + (edges.top ? -delta.y : delta.y), minimum.y, maximum.y);
+-	if (edges.top)
+-	{
+-		const int bottom = start.y + start.h;
+-		/* Preserve the bottom edge and the reported minimum height when they conflict with top. */
+-		const int available = std::max(bottom - top, std::max(1, minimum.y));
+-		result.h = std::min(result.h, available);
+-		result.y = bottom - result.h;
+-	}
+-	return result;
+-}
+-
+-SDL_Point railTrackedDragRelease(SDL_Point anchor, const SDL_Rect& change, uint16_t moveType,
+-                                 const SDL_Rect& desktop)
+-{
+-	const RailEdges edges = railEdges(moveType);
+-	const bool move = moveType == RAIL_WMSZ_MOVE;
+-	if (move || edges.left)
+-		anchor.x += change.x;
+-	else if (edges.right)
+-		anchor.x += change.x + change.w;
+-	if (move || edges.top)
+-		anchor.y += change.y;
+-	else if (edges.bottom)
+-		anchor.y += change.y + change.h;
+-	return { std::clamp(anchor.x, desktop.x, desktop.x + std::max(0, desktop.w - 1)),
+-		     std::clamp(anchor.y, desktop.y, desktop.y + std::max(0, desktop.h - 1)) };
+-}
+-
+-SDL_Point railSafeDragRelease(SDL_Point requested, const SDL_Rect& area)
+-{
+-	constexpr int margin = 96; /* server pixels */
+-	const int insetX = std::clamp((area.w - 1) / 2, 0, margin);
+-	const int insetY = std::clamp((area.h - 1) / 2, 0, margin);
+-	return {
+-		std::clamp(requested.x, area.x + insetX, area.x + std::max(insetX, area.w - 1 - insetX)),
+-		std::clamp(requested.y, area.y + insetY, area.y + std::max(insetY, area.h - 1 - insetY))
+-	};
+-}
+-
+ void railPlatformPrepareWindow(SDL_Window* window)
+ {
+ 	switch (railPlatformCaps().kind)
+diff --git a/client/SDL/SDL3/sdl_rail_platform.hpp b/client/SDL/SDL3/sdl_rail_platform.hpp
+index df610b529eb4..4a46967ef07e 100644
+--- a/client/SDL/SDL3/sdl_rail_platform.hpp
++++ b/client/SDL/SDL3/sdl_rail_platform.hpp
+@@ -81,24 +81,6 @@ struct RailPlatformCaps
+ /* A window's position and size in server pixels. */
+ [[nodiscard]] SDL_Rect railWindowGeometry(SDL_Window* window);
+ 
+-/* Active drag edges for RAIL_WMSZ_*. */
+-struct RailEdges
+-{
+-	bool left = false;
+-	bool right = false;
+-	bool top = false;
+-	bool bottom = false;
+-};
+-[[nodiscard]] RailEdges railEdges(uint16_t moveType);
+-
+-/* Work in SDL logical points so neither Retina scaling nor a negative display origin is lost. */
+-[[nodiscard]] SDL_Rect railTrackedDragRect(SDL_Rect start, SDL_Point delta, uint16_t moveType,
+-                                           SDL_Point minimum, SDL_Point maximum, int top);
+-[[nodiscard]] SDL_Point railTrackedDragRelease(SDL_Point anchor, const SDL_Rect& change,
+-                                               uint16_t moveType, const SDL_Rect& desktop);
+-/* Closest release point with room on all sides before a Windows monitor edge. */
+-[[nodiscard]] SDL_Point railSafeDragRelease(SDL_Point requested, const SDL_Rect& area);
+-
+ /* Per-window setup before the first drag (Wayland: bind the seat for the press serial). */
+ void railPlatformPrepareWindow(SDL_Window* window);
+ 
+diff --git a/client/SDL/SDL3/sdl_rail_platform_geometry.hpp b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+new file mode 100644
+index 000000000000..29e6e0a3310f
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_rail_platform_geometry.hpp
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++
++#include <SDL3/SDL_rect.h>
++#include <freerdp/rail.h>
++
++/* Active drag edges for RAIL_WMSZ_*. */
++struct RailEdges
++{
++	bool left = false;
++	bool right = false;
++	bool top = false;
++	bool bottom = false;
++};
++
++[[nodiscard]] inline RailEdges railEdges(uint16_t moveType)
++{
++	return { (moveType == RAIL_WMSZ_TOPLEFT) || (moveType == RAIL_WMSZ_LEFT) ||
++		         (moveType == RAIL_WMSZ_BOTTOMLEFT),
++		     (moveType == RAIL_WMSZ_TOPRIGHT) || (moveType == RAIL_WMSZ_RIGHT) ||
++		         (moveType == RAIL_WMSZ_BOTTOMRIGHT),
++		     (moveType == RAIL_WMSZ_TOPLEFT) || (moveType == RAIL_WMSZ_TOP) ||
++		         (moveType == RAIL_WMSZ_TOPRIGHT),
++		     (moveType == RAIL_WMSZ_BOTTOMLEFT) || (moveType == RAIL_WMSZ_BOTTOM) ||
++		         (moveType == RAIL_WMSZ_BOTTOMRIGHT) };
++}
++
++/* Move and resize in SDL logical points, including displays with negative origins. */
++[[nodiscard]] inline SDL_Rect railTrackedDragRect(SDL_Rect start, SDL_Point delta,
++                                                  uint16_t moveType, SDL_Point minimum,
++                                                  SDL_Point maximum, int top)
++{
++	if (moveType == RAIL_WMSZ_MOVE)
++		return { start.x + delta.x, std::max(start.y + delta.y, top), start.w, start.h };
++
++	const RailEdges edges = railEdges(moveType);
++	const auto limit = [](int value, int min, int max)
++	{
++		min = std::max(1, min);
++		return std::clamp(value, min,
++		                  max > 0 ? std::max(max, min) : std::numeric_limits<int>::max());
++	};
++	SDL_Rect result = start;
++	if (edges.left || edges.right)
++		result.w = limit(start.w + (edges.left ? -delta.x : delta.x), minimum.x, maximum.x);
++	if (edges.left)
++		result.x = start.x + start.w - result.w;
++	if (edges.top || edges.bottom)
++		result.h = limit(start.h + (edges.top ? -delta.y : delta.y), minimum.y, maximum.y);
++	if (edges.top)
++	{
++		const int bottom = start.y + start.h;
++		/* Preserve the bottom edge and the reported minimum height when they conflict with top. */
++		const int available = std::max(bottom - top, std::max(1, minimum.y));
++		result.h = std::min(result.h, available);
++		result.y = bottom - result.h;
++	}
++	return result;
++}
++
++/* Apply the settled edge displacement to the original client mouse press. */
++[[nodiscard]] inline SDL_Point railTrackedDragRelease(SDL_Point anchor, const SDL_Rect& change,
++                                                      uint16_t moveType, const SDL_Rect& desktop)
++{
++	const RailEdges edges = railEdges(moveType);
++	const bool move = moveType == RAIL_WMSZ_MOVE;
++	if (move || edges.left)
++		anchor.x += change.x;
++	else if (edges.right)
++		anchor.x += change.x + change.w;
++	if (move || edges.top)
++		anchor.y += change.y;
++	else if (edges.bottom)
++		anchor.y += change.y + change.h;
++	return { std::clamp(anchor.x, desktop.x, desktop.x + std::max(0, desktop.w - 1)),
++		     std::clamp(anchor.y, desktop.y, desktop.y + std::max(0, desktop.h - 1)) };
++}
++
++/* Keep the release inside the monitor and away from Windows snap edges. */
++[[nodiscard]] inline SDL_Point railSafeDragRelease(SDL_Point requested, const SDL_Rect& area)
++{
++	constexpr int margin = 96; /* server pixels */
++	const int insetX = std::clamp((area.w - 1) / 2, 0, margin);
++	const int insetY = std::clamp((area.h - 1) / 2, 0, margin);
++	return {
++		std::clamp(requested.x, area.x + insetX, area.x + std::max(insetX, area.w - 1 - insetX)),
++		std::clamp(requested.y, area.y + insetY, area.y + std::max(insetY, area.h - 1 - insetY))
++	};
++}
+diff --git a/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+new file mode 100644
+index 000000000000..3e835293a6ac
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSoleilRailDragGeometry.cpp
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "../sdl_rail_platform_geometry.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++static void expect(const char* label, SDL_Rect actual, SDL_Rect expected)
++{
++	if (actual.x == expected.x && actual.y == expected.y && actual.w == expected.w &&
++	    actual.h == expected.h)
++		return;
++	std::fprintf(stderr, "%s: got %d,%d %dx%d, expected %d,%d %dx%d\n", label, actual.x, actual.y,
++	             actual.w, actual.h, expected.x, expected.y, expected.w, expected.h);
++	std::exit(EXIT_FAILURE);
++}
++
++static void expect(const char* label, SDL_Point actual, SDL_Point expected)
++{
++	if (actual.x == expected.x && actual.y == expected.y)
++		return;
++	std::fprintf(stderr, "%s: got %d,%d, expected %d,%d\n", label, actual.x, actual.y, expected.x,
++	             expected.y);
++	std::exit(EXIT_FAILURE);
++}
++
++int main()
++{
++	const SDL_Rect start{ 200, 100, 300, 200 };
++	const auto resize = [&](uint16_t type)
++	{ return railTrackedDragRect(start, { 25, 30 }, type, {}, {}, 0); };
++	expect("left", resize(RAIL_WMSZ_LEFT), { 225, 100, 275, 200 });
++	expect("right", resize(RAIL_WMSZ_RIGHT), { 200, 100, 325, 200 });
++	expect("top", resize(RAIL_WMSZ_TOP), { 200, 130, 300, 170 });
++	expect("bottom", resize(RAIL_WMSZ_BOTTOM), { 200, 100, 300, 230 });
++	expect("top left", resize(RAIL_WMSZ_TOPLEFT), { 225, 130, 275, 170 });
++	expect("top right", resize(RAIL_WMSZ_TOPRIGHT), { 200, 130, 325, 170 });
++	expect("bottom left", resize(RAIL_WMSZ_BOTTOMLEFT), { 225, 100, 275, 230 });
++	expect("bottom right", resize(RAIL_WMSZ_BOTTOMRIGHT), { 200, 100, 325, 230 });
++	expect("move to menu bar",
++	       railTrackedDragRect(start, { -250, -160 }, RAIL_WMSZ_MOVE, {}, {}, 24),
++	       { -50, 24, 300, 200 });
++	expect("move onto upper display",
++	       railTrackedDragRect(start, { -250, -160 }, RAIL_WMSZ_MOVE, {}, {}, -1272),
++	       { -50, -60, 300, 200 });
++	expect("resize to menu bar", railTrackedDragRect(start, { 0, -140 }, RAIL_WMSZ_TOP, {}, {}, 24),
++	       { 200, 24, 300, 276 });
++	expect("minimum size",
++	       railTrackedDragRect(start, { 400, 400 }, RAIL_WMSZ_TOPLEFT, { 150, 120 }, {}, 24),
++	       { 350, 180, 150, 120 });
++	expect("maximum size",
++	       railTrackedDragRect(start, { -400, -400 }, RAIL_WMSZ_TOPLEFT, {}, { 360, 250 }, -50),
++	       { 140, 50, 360, 250 });
++
++	const SDL_Point anchor{ 1020, 900 };
++	const SDL_Rect desktop{ 0, 0, 3840, 3000 };
++	const SDL_Rect change{ -200, -150, 100, 50 };
++	expect("move release", railTrackedDragRelease(anchor, change, RAIL_WMSZ_MOVE, desktop),
++	       { 820, 750 });
++	expect("top-left release", railTrackedDragRelease(anchor, change, RAIL_WMSZ_TOPLEFT, desktop),
++	       { 820, 750 });
++	expect("bottom-right release",
++	       railTrackedDragRelease(anchor, change, RAIL_WMSZ_BOTTOMRIGHT, desktop), { 920, 800 });
++	expect("release before desktop origin",
++	       railTrackedDragRelease({ 50, 90 }, change, RAIL_WMSZ_MOVE, desktop), { 0, 0 });
++	expect("release beyond desktop extent",
++	       railTrackedDragRelease({ 3800, 2980 }, { 400, 100, 0, 0 }, RAIL_WMSZ_MOVE, desktop),
++	       { 3839, 2999 });
++
++	const SDL_Rect primary{ 960, 1080, 1920, 1080 };
++	const SDL_Rect above{ 0, 0, 3840, 1080 };
++	expect("safe top", railSafeDragRelease({ 1600, 1080 }, primary), { 1600, 1176 });
++	expect("safe left", railSafeDragRelease({ 960, 1580 }, primary), { 1056, 1580 });
++	expect("safe right", railSafeDragRelease({ 2879, 1580 }, primary), { 2783, 1580 });
++	expect("safe top on upper display", railSafeDragRelease({ 2000, 0 }, above), { 2000, 96 });
++	expect("safe bottom-left on upper display", railSafeDragRelease({ 0, 1079 }, above),
++	       { 96, 983 });
++	expect("safe release in tiny area", railSafeDragRelease({ 100, 50 }, { 20, 10, 1, 2 }),
++	       { 20, 11 });
++	return EXIT_SUCCESS;
++}

@@ -1,0 +1,677 @@
+From 9b5c51e7cfbac9af64e1b0f014257eacba175d90 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:48:58 +0800
+Subject: [PATCH 091/100] Report paste downloads of server files and let the
+ host cancel one
+
+Each paste of server files into a Mac app is now a job with an id. The
+client reports it when it starts, at most four times a second while it
+reads and once when it ends (done, failed or cancelled), as a
+clip-transfer event. The control command cancel-clip-transfer stops the
+job: the pending range request is abandoned at once, its late reply is
+ignored and the partial file is removed.
+
+TestClientCliprdrFileAppleDownload pastes through a scripted channel:
+a cancel while the server is silent ends the wait at once, and the next
+paste runs to the end with ordered progress.
+---
+ client/SDL/SDL3/sdl_clip.cpp                  |  40 +++
+ client/SDL/SDL3/sdl_clip.hpp                  |   7 +
+ client/SDL/SDL3/sdl_context.cpp               |   2 +-
+ client/SDL/SDL3/sdl_context.hpp               |   1 +
+ client/SDL/SDL3/soleil_control.cpp            |  15 +-
+ client/common/client_cliprdr_file.c           | 120 ++++++++-
+ client/common/client_cliprdr_file_apple.h     |   7 +
+ client/common/test/CMakeLists.txt             |  10 +
+ .../test/TestClientCliprdrFileAppleDownload.c | 232 ++++++++++++++++++
+ include/freerdp/client/client_cliprdr_file.h  |  29 +++
+ 10 files changed, 458 insertions(+), 5 deletions(-)
+ create mode 100644 client/common/test/TestClientCliprdrFileAppleDownload.c
+
+diff --git a/client/SDL/SDL3/sdl_clip.cpp b/client/SDL/SDL3/sdl_clip.cpp
+index b48ca68086f1..78e5aa4d4fe6 100644
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -244,6 +244,46 @@ sdlClip::sdlClip(SdlContext* sdl)
+ 	_mime_uuid = ss.str();
+ 
+ 	std::ignore = cliprdr_file_context_set_locally_available(_file, TRUE);
++#if defined(__APPLE__)
++	std::ignore = cliprdr_file_context_set_apple_progress(_file, sdlClip::fileProgress, this);
++#endif
++}
++
++#if defined(__APPLE__)
++/* Soleil: a paste of server files into a Mac app, for the host's progress panel */
++void sdlClip::fileProgress([[maybe_unused]] void* userdata, UINT32 job, CliprdrAppleJobState state,
++                           UINT64 bytes, UINT64 total, const char* name)
++{
++	const char* text = "running";
++	switch (state)
++	{
++		case CLIPRDR_APPLE_JOB_DONE:
++			text = "done";
++			break;
++		case CLIPRDR_APPLE_JOB_FAILED:
++			text = "failed";
++			break;
++		case CLIPRDR_APPLE_JOB_CANCELLED:
++			text = "cancelled";
++			break;
++		default:
++			break;
++	}
++	soleil::emit("\"type\":\"clip-transfer\",\"job\":" + std::to_string(job) + ",\"state\":\"" +
++	             text + "\",\"bytes\":" + std::to_string(bytes) +
++	             ",\"total\":" + std::to_string(total) + ",\"name\":\"" +
++	             soleil::jsonEscape(name ? name : "") + "\"");
++}
++#endif
++
++bool sdlClip::cancelFileTransfer(uint32_t job)
++{
++#if defined(__APPLE__)
++	return cliprdr_file_context_apple_cancel_job(_file, job);
++#else
++	WINPR_UNUSED(job);
++	return false;
++#endif
+ }
+ 
+ sdlClip::~sdlClip()
+diff --git a/client/SDL/SDL3/sdl_clip.hpp b/client/SDL/SDL3/sdl_clip.hpp
+index 73e5e71a6d50..550b44e4ec68 100644
+--- a/client/SDL/SDL3/sdl_clip.hpp
++++ b/client/SDL/SDL3/sdl_clip.hpp
+@@ -91,9 +91,16 @@ class sdlClip
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_ClipboardEvent& ev);
+ 
++	/* Soleil: stops a paste of server files; false if job is not running */
++	[[nodiscard]] bool cancelFileTransfer(uint32_t job);
++
+ 	/* Answers the queued server CB_FORMAT_DATA_REQUESTs. Runs on the SDL main thread: the SDL
+ 	 * clipboard API is main-thread only, and ReceiveFormatDataRequest only queues them. */
+ 	void handleDataRequests();
++#if defined(__APPLE__)
++	static void fileProgress(void* userdata, UINT32 job, CliprdrAppleJobState state, UINT64 bytes,
++	                         UINT64 total, const char* name);
++#endif
+ #if defined(__EMSCRIPTEN__)
+ 	/* SDL3 has no clipboard driver for the browser: the page exchanges text with the
+ 	 * browser clipboard and these functions connect it to the cliprdr channel. */
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 054a5a4cffea..a5925f4898f9 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -114,7 +114,7 @@ namespace soleil
+ 		return enabled;
+ 	}
+ 
+-	[[nodiscard]] static std::string jsonEscape(const std::string& value)
++	std::string jsonEscape(const std::string& value)
+ 	{
+ 		std::string out;
+ 		out.reserve(value.size() + 8);
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index dbe1d107a89c..e772c6b311f7 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -55,6 +55,7 @@ namespace soleil
+ {
+ 	[[nodiscard]] bool eventsEnabled();
+ 	void emit(const std::string& fields);
++	[[nodiscard]] std::string jsonEscape(const std::string& value);
+ } // namespace soleil
+ 
+ class SdlContext
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 3c9319a1a95f..a4b02d8c9f72 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -34,6 +34,8 @@
+ #include "sdl_private_input.hpp"
+ #include "sdl_input.hpp"
+ #include "sdl_rail.hpp"
++#include "sdl_context.hpp"
++#include "sdl_types.hpp"
+ #include "soleil_drive.hpp"
+ 
+ #if __has_include("soleil_stats.hpp")
+@@ -354,7 +356,7 @@ namespace soleil
+ 		    name != "pixel-align" && name != "keyboard-mode" && name != "rail-exec" &&
+ 		    name != "drive-add" && name != "drive-remove" && name != "crop-windows" &&
+ 		    name != "rail-activate-app" && name != "rail-activate-window" && name != "rail-dock-managed" &&
+-		    name != "rail-tray-groups")
++		    name != "rail-tray-groups" && name != "cancel-clip-transfer")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -438,6 +440,17 @@ namespace soleil
+ 		}
+ 		else if (name == "crop-windows")
+ 			error = soleil::crop::set(body.get());
++		else if (name == "cancel-clip-transfer")
++		{
++			const auto* value = json_object_get(body.get(), "job");
++			const auto job = json_integer_value(value);
++			auto* sdl = get_context(context);
++			if (!json_is_integer(value) || job <= 0 || job > UINT32_MAX)
++				error = "invalid-argument";
++			else if (!sdl || !sdl->getClipboardChannelContext().cancelFileTransfer(
++			                     static_cast<uint32_t>(job)))
++				error = "operation-failed";
++		}
+ 		else if (name == "drive-add")
+ 			error = addSessionDrive(context, _directory, _directoryPrefix,
+ 			                        json_string_value(json_object_get(body.get(), "name")),
+diff --git a/client/common/client_cliprdr_file.c b/client/common/client_cliprdr_file.c
+index 73c2f6ee21ca..a645ffff248f 100644
+--- a/client/common/client_cliprdr_file.c
++++ b/client/common/client_cliprdr_file.c
+@@ -46,6 +46,7 @@
+ #include <winpr/stream.h>
+ #include <winpr/clipboard.h>
+ #include <winpr/path.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <freerdp/utils/helpers.h>
+ #include <freerdp/utils/signal.h>
+@@ -216,6 +217,18 @@ struct cliprdr_file_context
+ 	BOOL apple_contents_success;
+ 	BYTE* apple_contents_data;
+ 	UINT32 apple_contents_size;
++
++	/* The running paste download (0 = none) and its cancel flag, under apple_lock. The byte
++	 * counts belong to the download thread. */
++	cliprdr_file_apple_progress_fn apple_progress;
++	void* apple_progress_userdata;
++	UINT32 apple_job;
++	UINT32 apple_next_job;
++	BOOL apple_job_cancel;
++	UINT64 apple_job_bytes;
++	UINT64 apple_job_total;
++	UINT64 apple_job_reported;
++	const char* apple_job_name;
+ #endif
+ 
+ 	/* File clipping */
+@@ -1561,7 +1574,7 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 clipDat
+ 	/* Checked together with the reset: uninit() sets the flag and the event under this lock,
+ 	 * so a cancel is either seen here or ends the wait below. */
+ 	EnterCriticalSection(&file->apple_lock);
+-	const BOOL cancelled = file->apple_cancel;
++	const BOOL cancelled = file->apple_cancel || file->apple_job_cancel;
+ 	request.streamId = ++file->apple_stream_id;
+ 	file->apple_contents_success = FALSE;
+ 	free(file->apple_contents_data);
+@@ -1588,7 +1601,8 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 clipDat
+ 	}
+ 
+ 	EnterCriticalSection(&file->apple_lock);
+-	const BOOL rc = file->apple_contents_success && !file->apple_cancel;
++	const BOOL rc =
++	    file->apple_contents_success && !file->apple_cancel && !file->apple_job_cancel;
+ 	if (rc)
+ 	{
+ 		*pdata = file->apple_contents_data;
+@@ -1640,6 +1654,23 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
+ 	return CHANNEL_RC_OK;
+ }
+ 
++static void apple_job_report(CliprdrFileContext* file, CliprdrAppleJobState state)
++{
++	if (!file->apple_progress || (file->apple_job == 0))
++		return;
++	file->apple_job_reported = GetTickCount64();
++	file->apple_progress(file->apple_progress_userdata, file->apple_job, state,
++	                     file->apple_job_bytes, file->apple_job_total,
++	                     file->apple_job_name ? file->apple_job_name : "");
++}
++
++static void apple_job_advance(CliprdrFileContext* file, UINT64 bytes)
++{
++	file->apple_job_bytes += bytes;
++	if (GetTickCount64() - file->apple_job_reported >= 250)
++		apple_job_report(file, CLIPRDR_APPLE_JOB_RUNNING);
++}
++
+ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 clipDataId, UINT32 listIndex,
+                                 const FILEDESCRIPTORW* descriptor, const char* path)
+ {
+@@ -1685,6 +1716,7 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 clipDataId, UIN
+ 		}
+ 		free(data);
+ 		offset += len;
++		apple_job_advance(file, len);
+ 	}
+ 
+ 	if (fclose(fp) != 0)
+@@ -1809,8 +1841,30 @@ static char* apple_provide_file(void* userdata, size_t index)
+ 	ok = done;
+ 	if (!ok)
+ 	{
+-		ok = TRUE;
+ 		const size_t toplen = strlen(top);
++		UINT64 total = 0;
++		for (UINT32 x = 0; x < download.count; x++)
++		{
++			char* name = apple_descriptor_name(&download.files[x]);
++			const FILEDESCRIPTORW* d = &download.files[x];
++			if (name && (strncmp(name, top, toplen) == 0) &&
++			    ((name[toplen] == '\0') || (name[toplen] == '\\')) && (d->dwFlags & FD_FILESIZE))
++				total += ((UINT64)d->nFileSizeHigh << 32) | d->nFileSizeLow;
++			free(name);
++		}
++
++		EnterCriticalSection(&file->apple_lock);
++		if (++file->apple_next_job == 0)
++			++file->apple_next_job;
++		file->apple_job = file->apple_next_job;
++		file->apple_job_cancel = FALSE;
++		LeaveCriticalSection(&file->apple_lock);
++		file->apple_job_bytes = 0;
++		file->apple_job_total = total;
++		file->apple_job_name = top;
++		apple_job_report(file, CLIPRDR_APPLE_JOB_RUNNING);
++
++		ok = TRUE;
+ 		for (UINT32 x = 0; ok && (x < download.count); x++)
+ 		{
+ 			char* name = apple_descriptor_name(&download.files[x]);
+@@ -1821,6 +1875,18 @@ static char* apple_provide_file(void* userdata, size_t index)
+ 			ok = !below || apple_download_entry(file, &download, x, name);
+ 			free(name);
+ 		}
++
++		EnterCriticalSection(&file->apple_lock);
++		const BOOL cancelled = file->apple_job_cancel && !file->apple_cancel;
++		LeaveCriticalSection(&file->apple_lock);
++		apple_job_report(file, ok          ? CLIPRDR_APPLE_JOB_DONE
++		                       : cancelled ? CLIPRDR_APPLE_JOB_CANCELLED
++		                                   : CLIPRDR_APPLE_JOB_FAILED);
++		EnterCriticalSection(&file->apple_lock);
++		file->apple_job = 0;
++		file->apple_job_cancel = FALSE;
++		LeaveCriticalSection(&file->apple_lock);
++		file->apple_job_name = nullptr;
+ 	}
+ 
+ fail:
+@@ -1905,6 +1971,14 @@ static BOOL apple_set_server_files(CliprdrFileContext* file, const void* data, s
+ 	LeaveCriticalSection(&file->apple_lock);
+ 	return TRUE;
+ }
++
++char* cliprdr_file_context_apple_paste_for_testing(CliprdrFileContext* file, const void* data,
++                                                   size_t size, size_t index)
++{
++	if (!apple_set_server_files(file, data, size))
++		return nullptr;
++	return apple_provide_file(file, index);
++}
+ #endif
+ 
+ static UINT cliprdr_file_context_send_file_contents_failure(
+@@ -3242,6 +3316,46 @@ BOOL cliprdr_file_context_set_locally_available(CliprdrFileContext* file, BOOL a
+ 	return TRUE;
+ }
+ 
++#if defined(__APPLE__)
++BOOL cliprdr_file_context_set_apple_progress(CliprdrFileContext* file,
++                                             cliprdr_file_apple_progress_fn fn, void* userdata)
++{
++	WINPR_ASSERT(file);
++#if defined(WITH_CLIPRDR_FILE_APPLE)
++	EnterCriticalSection(&file->apple_lock);
++	file->apple_progress = fn;
++	file->apple_progress_userdata = userdata;
++	LeaveCriticalSection(&file->apple_lock);
++	return TRUE;
++#else
++	WINPR_UNUSED(fn);
++	WINPR_UNUSED(userdata);
++	return FALSE;
++#endif
++}
++
++BOOL cliprdr_file_context_apple_cancel_job(CliprdrFileContext* file, UINT32 job)
++{
++	WINPR_ASSERT(file);
++#if defined(WITH_CLIPRDR_FILE_APPLE)
++	EnterCriticalSection(&file->apple_lock);
++	const BOOL running = (job != 0) && (file->apple_job == job);
++	if (running)
++	{
++		/* The reply to the pending request, if it still comes, is now stale */
++		file->apple_job_cancel = TRUE;
++		++file->apple_stream_id;
++		(void)SetEvent(file->apple_contents_event);
++	}
++	LeaveCriticalSection(&file->apple_lock);
++	return running;
++#else
++	WINPR_UNUSED(job);
++	return FALSE;
++#endif
++}
++#endif
++
+ BOOL cliprdr_file_context_remote_set_flags(CliprdrFileContext* file, UINT32 flags)
+ {
+ 	WINPR_ASSERT(file);
+diff --git a/client/common/client_cliprdr_file_apple.h b/client/common/client_cliprdr_file_apple.h
+index 3db4804a4f0a..18471e52c116 100644
+--- a/client/common/client_cliprdr_file_apple.h
++++ b/client/common/client_cliprdr_file_apple.h
+@@ -62,6 +62,13 @@ extern "C"
+ 	unsigned cliprdr_file_apple_prune_downloads_for_testing(const char* root, unsigned keepFrom,
+ 	                                                        double nowSinceReferenceDate);
+ 
++	/** Testing: sets the server file list \a data (a CF_FILEGROUPDESCRIPTORW body) the way an
++	 *  offer does and pastes top level item \a index. \return the local path, or nullptr.
++	 *  Defined in client_cliprdr_file.c. */
++	char* cliprdr_file_context_apple_paste_for_testing(struct cliprdr_file_context* file,
++	                                                   const void* data, size_t size,
++	                                                   size_t index);
++
+ 	/** Stop answering for offered items and remove all downloaded files. */
+ 	void cliprdr_file_apple_detach(void);
+ 
+diff --git a/client/common/test/CMakeLists.txt b/client/common/test/CMakeLists.txt
+index 47d65c2203d7..49e1bd458532 100644
+--- a/client/common/test/CMakeLists.txt
++++ b/client/common/test/CMakeLists.txt
+@@ -44,4 +44,14 @@ if(WITH_CLIPRDR_FILE_APPLE)
+   set_target_properties(TestClientCliprdrFileApple PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+   set_property(TARGET TestClientCliprdrFileApple PROPERTY FOLDER "FreeRDP/Client/Test")
+   add_test(NAME TestClientCliprdrFileApple COMMAND TestClientCliprdrFileApple)
++
++  # Paste download progress and cancel against a scripted channel
++  add_executable(TestClientCliprdrFileAppleDownload TestClientCliprdrFileAppleDownload.c
++                 ../client_cliprdr_file.c ../client_cliprdr_file_apple.m)
++  set_source_files_properties(../client_cliprdr_file_apple.m TARGET_DIRECTORY TestClientCliprdrFileAppleDownload
++                              PROPERTIES COMPILE_OPTIONS -fobjc-arc)
++  target_link_libraries(TestClientCliprdrFileAppleDownload PRIVATE freerdp winpr ${APPKIT_FRAMEWORK} ${UTI_FRAMEWORK})
++  set_target_properties(TestClientCliprdrFileAppleDownload PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++  set_property(TARGET TestClientCliprdrFileAppleDownload PROPERTY FOLDER "FreeRDP/Client/Test")
++  add_test(NAME TestClientCliprdrFileAppleDownload COMMAND TestClientCliprdrFileAppleDownload)
+ endif()
+diff --git a/client/common/test/TestClientCliprdrFileAppleDownload.c b/client/common/test/TestClientCliprdrFileAppleDownload.c
+new file mode 100644
+index 000000000000..2a61b7e7d6cf
+--- /dev/null
++++ b/client/common/test/TestClientCliprdrFileAppleDownload.c
+@@ -0,0 +1,232 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Clipboard file transfer, macOS paste download progress and cancel test
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/* Pastes a server file through a scripted channel: the server answers every range at once,
++ * or stops answering so the paste can be cancelled while it waits. */
++
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <winpr/sysinfo.h>
++#include <winpr/string.h>
++#include <freerdp/freerdp.h>
++#include <freerdp/settings.h>
++#include <freerdp/client/cliprdr.h>
++#include <freerdp/client/client_cliprdr_file.h>
++#include <freerdp/utils/cliprdr_utils.h>
++
++#include "../client_cliprdr_file_apple.h"
++
++#define CHECK(x)                                                         \
++	do                                                                   \
++	{                                                                    \
++		if (!(x))                                                        \
++		{                                                                \
++			(void)fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #x); \
++			exit(1);                                                     \
++		}                                                                \
++	} while (0)
++
++static const UINT64 kSize = 3ull * 1024 * 1024 + 5;
++
++static CliprdrFileContext* s_file;
++static atomic_int s_stall_after = 0; /* 0 = always answer */
++static atomic_int s_requests = 0;
++static atomic_uint s_last_stream = 0;
++
++typedef struct
++{
++	UINT32 job;
++	CliprdrAppleJobState state;
++	UINT64 bytes;
++	UINT64 total;
++	char name[64];
++} Report;
++static Report s_reports[256];
++static atomic_int s_report_count = 0;
++
++static void progress(void* userdata, UINT32 job, CliprdrAppleJobState state, UINT64 bytes,
++                     UINT64 total, const char* name)
++{
++	CHECK(userdata == &s_file);
++	const int n = atomic_fetch_add(&s_report_count, 1);
++	CHECK(n < 256);
++	s_reports[n] = (Report){ job, state, bytes, total, { 0 } };
++	(void)strncpy(s_reports[n].name, name, sizeof(s_reports[n].name) - 1);
++}
++
++static BYTE pattern(UINT64 offset)
++{
++	return (BYTE)('a' + (offset % 23));
++}
++
++static UINT request(CliprdrClientContext* context, const CLIPRDR_FILE_CONTENTS_REQUEST* req)
++{
++	const int n = atomic_fetch_add(&s_requests, 1) + 1;
++	atomic_store(&s_last_stream, req->streamId);
++	const int stall = atomic_load(&s_stall_after);
++	if ((stall > 0) && (n > stall))
++		return CHANNEL_RC_OK;
++
++	CHECK(req->dwFlags == FILECONTENTS_RANGE);
++	const UINT64 offset = ((UINT64)req->nPositionHigh << 32) | req->nPositionLow;
++	BYTE* data = malloc(req->cbRequested);
++	CHECK(data);
++	for (UINT32 x = 0; x < req->cbRequested; x++)
++		data[x] = pattern(offset + x);
++	CLIPRDR_FILE_CONTENTS_RESPONSE response = { 0 };
++	response.common.msgType = CB_FILECONTENTS_RESPONSE;
++	response.common.msgFlags = CB_RESPONSE_OK;
++	response.streamId = req->streamId;
++	response.cbRequested = req->cbRequested;
++	response.requestedData = data;
++	CHECK(context->ServerFileContentsResponse(context, &response) == CHANNEL_RC_OK);
++	free(data);
++	return CHANNEL_RC_OK;
++}
++
++static void* cancel_later(void* arg)
++{
++	(void)arg;
++	while (atomic_load(&s_requests) <= atomic_load(&s_stall_after))
++		usleep(1000);
++	usleep(100 * 1000);
++	int count = atomic_load(&s_report_count);
++	CHECK(count > 0);
++	const UINT32 job = s_reports[count - 1].job;
++	CHECK(!cliprdr_file_context_apple_cancel_job(s_file, job + 1));
++	CHECK(cliprdr_file_context_apple_cancel_job(s_file, job));
++	return nullptr;
++}
++
++static BYTE* file_list(size_t* size)
++{
++	FILEDESCRIPTORW d = { 0 };
++	d.dwFlags = FD_FILESIZE | FD_ATTRIBUTES;
++	d.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
++	d.nFileSizeHigh = (UINT32)(kSize >> 32);
++	d.nFileSizeLow = (UINT32)(kSize & 0xFFFFFFFF);
++	CHECK(ConvertUtf8ToWChar("big.bin", d.cFileName, ARRAYSIZE(d.cFileName)) > 0);
++	BYTE* data = nullptr;
++	UINT32 len = 0;
++	CHECK(cliprdr_serialize_file_list(&d, 1, &data, &len) == CHANNEL_RC_OK);
++	*size = len;
++	return data;
++}
++
++static BOOL file_matches(const char* path)
++{
++	FILE* fp = fopen(path, "rb");
++	if (!fp)
++		return FALSE;
++	UINT64 offset = 0;
++	int c = 0;
++	BOOL ok = TRUE;
++	while ((c = fgetc(fp)) != EOF)
++		ok = ok && ((BYTE)c == pattern(offset++));
++	(void)fclose(fp);
++	return ok && (offset == kSize);
++}
++
++int main(void)
++{
++	freerdp* instance = freerdp_new();
++	CHECK(instance);
++	instance->ContextSize = sizeof(rdpContext);
++	CHECK(freerdp_context_new(instance));
++	CHECK(freerdp_settings_set_uint32(instance->context->settings, FreeRDP_TcpAckTimeout, 5000));
++
++	CliprdrClientContext cliprdr = { 0 };
++	cliprdr.rdpcontext = instance->context;
++	cliprdr.ClientFileContentsRequest = request;
++	s_file = cliprdr_file_context_new(&cliprdr);
++	CHECK(s_file);
++	CHECK(cliprdr_file_context_init(s_file, &cliprdr));
++	CHECK(cliprdr_file_context_set_apple_progress(s_file, progress, &s_file));
++
++	size_t size = 0;
++	BYTE* list = file_list(&size);
++
++	/* 1. The server stops answering after the first range; cancel ends the wait at once */
++	atomic_store(&s_stall_after, 1);
++	pthread_t thread = { 0 };
++	CHECK(pthread_create(&thread, nullptr, cancel_later, nullptr) == 0);
++	const UINT64 start = GetTickCount64();
++	char* path = cliprdr_file_context_apple_paste_for_testing(s_file, list, size, 0);
++	const UINT64 waited = GetTickCount64() - start;
++	CHECK(pthread_join(thread, nullptr) == 0);
++	CHECK(!path);
++	CHECK(waited < 2000);
++	int count = atomic_load(&s_report_count);
++	CHECK(count >= 2);
++	CHECK(s_reports[0].state == CLIPRDR_APPLE_JOB_RUNNING);
++	CHECK(s_reports[0].bytes == 0);
++	CHECK(s_reports[0].total == kSize);
++	CHECK(strcmp(s_reports[0].name, "big.bin") == 0);
++	CHECK(s_reports[count - 1].state == CLIPRDR_APPLE_JOB_CANCELLED);
++	CHECK(s_reports[count - 1].job == s_reports[0].job);
++	CHECK(s_reports[count - 1].bytes == 1024 * 1024);
++	CHECK(!cliprdr_file_context_apple_cancel_job(s_file, s_reports[0].job));
++
++	/* The late reply to the cancelled request is stale and changes nothing */
++	{
++		BYTE late[4] = { 0 };
++		CLIPRDR_FILE_CONTENTS_RESPONSE response = { 0 };
++		response.common.msgType = CB_FILECONTENTS_RESPONSE;
++		response.common.msgFlags = CB_RESPONSE_OK;
++		response.streamId = atomic_load(&s_last_stream);
++		response.cbRequested = sizeof(late);
++		response.requestedData = late;
++		CHECK(cliprdr.ServerFileContentsResponse(&cliprdr, &response) == CHANNEL_RC_OK);
++	}
++
++	/* 2. The next paste is a new job and runs to the end */
++	const UINT32 cancelled_job = s_reports[0].job;
++	atomic_store(&s_stall_after, 0);
++	atomic_store(&s_report_count, 0);
++	path = cliprdr_file_context_apple_paste_for_testing(s_file, list, size, 0);
++	CHECK(path);
++	CHECK(file_matches(path));
++	count = atomic_load(&s_report_count);
++	CHECK(count >= 2);
++	CHECK(s_reports[0].job != cancelled_job);
++	CHECK(s_reports[0].state == CLIPRDR_APPLE_JOB_RUNNING);
++	CHECK(s_reports[count - 1].state == CLIPRDR_APPLE_JOB_DONE);
++	CHECK(s_reports[count - 1].bytes == kSize);
++	for (int x = 1; x < count - 1; x++)
++		CHECK(s_reports[x].state == CLIPRDR_APPLE_JOB_RUNNING &&
++		      s_reports[x].bytes >= s_reports[x - 1].bytes);
++	free(path);
++
++	/* 3. Nothing runs now */
++	CHECK(!cliprdr_file_context_apple_cancel_job(s_file, s_reports[0].job));
++
++	free(list);
++	CHECK(cliprdr_file_context_uninit(s_file, &cliprdr));
++	cliprdr_file_context_free(s_file);
++	freerdp_context_free(instance);
++	freerdp_free(instance);
++	(void)printf("TestClientCliprdrFileAppleDownload: passed, cancel ended the wait after %" PRIu64
++	             " ms\n",
++	             waited);
++	return 0;
++}
+diff --git a/include/freerdp/client/client_cliprdr_file.h b/include/freerdp/client/client_cliprdr_file.h
+index a36d7419f8f8..aebab9ba8695 100644
+--- a/include/freerdp/client/client_cliprdr_file.h
++++ b/include/freerdp/client/client_cliprdr_file.h
+@@ -182,6 +182,35 @@ extern "C"
+ 	 * \return the process exit code; -1 if the library has no macOS file clipboard support
+ 	 */
+ 	FREERDP_API int cliprdr_file_context_apple_agent_main(int fd);
++
++	/** \brief State of a paste download of server files on macOS */
++	typedef enum
++	{
++		CLIPRDR_APPLE_JOB_RUNNING,
++		CLIPRDR_APPLE_JOB_DONE,
++		CLIPRDR_APPLE_JOB_FAILED,
++		CLIPRDR_APPLE_JOB_CANCELLED
++	} CliprdrAppleJobState;
++
++	/** \brief Reports a paste download: once RUNNING with 0 bytes when it starts, RUNNING
++	 * at most four times a second while it reads, and once with its final state. Called on
++	 * the thread that downloads; it may call cliprdr_file_context_apple_cancel_job().
++	 *
++	 * \param name the pasted top level item, UTF-8
++	 * \param total the sum of the sizes the server announced, 0 if unknown
++	 */
++	typedef void (*cliprdr_file_apple_progress_fn)(void* userdata, UINT32 job,
++	                                               CliprdrAppleJobState state, UINT64 bytes,
++	                                               UINT64 total, const char* name);
++
++	/** \brief Sets the paste download observer; call before files are offered. */
++	FREERDP_API BOOL cliprdr_file_context_set_apple_progress(CliprdrFileContext* file,
++	                                                         cliprdr_file_apple_progress_fn fn,
++	                                                         void* userdata);
++
++	/** \brief Stops paste download job; the pasting application gets an error.
++	 * \return FALSE if job is not running */
++	FREERDP_API BOOL cliprdr_file_context_apple_cancel_job(CliprdrFileContext* file, UINT32 job);
+ #endif
+ 
+ #ifdef __cplusplus

@@ -1,0 +1,787 @@
+From 364080ee726970bfb3eb294156b425f7cfd06a9c Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:53:12 +0800
+Subject: [PATCH 009/100] SDL3: support local IME and private Unicode commits
+
+Negotiate and report the Soleil keyboard mode, route native composition and shortcuts on the SDL thread, and synchronize or release forwarded keys when switching modes or leaving the session window.
+---
+ client/SDL/SDL3/CMakeLists.txt        |   2 +
+ client/SDL/SDL3/sdl_context.cpp       |  40 ++++
+ client/SDL/SDL3/sdl_input.cpp         |  34 ++-
+ client/SDL/SDL3/sdl_input.hpp         |  27 +++
+ client/SDL/SDL3/sdl_private_input.hpp |  23 ++
+ client/SDL/SDL3/sdl_text_input.cpp    | 307 ++++++++++++++++++++++++++
+ client/SDL/SDL3/sdl_utils.cpp         |   2 +
+ client/SDL/SDL3/sdl_utils.hpp         |   2 +
+ client/SDL/SDL3/soleil_control.cpp    |  36 +--
+ include/freerdp/input.h               |   4 +-
+ libfreerdp/core/input.c               |  11 +
+ 11 files changed, 468 insertions(+), 20 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_private_input.hpp
+ create mode 100644 client/SDL/SDL3/sdl_text_input.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 02fd22b36647..cd1a35135860 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -28,6 +28,8 @@ set(SRCS
+     sdl_utils.cpp
+     sdl_utils.hpp
+     sdl_input.cpp
++    sdl_text_input.cpp
++    sdl_private_input.hpp
+     sdl_input.hpp
+     sdl_touch.cpp
+     sdl_touch.hpp
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index ac0c172765f1..396a7ca48c13 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -227,6 +227,7 @@ int SdlContext::join()
+ 
+ void SdlContext::cleanup()
+ {
++	_input.keyboardModeReady(-1);
+ 	std::unique_lock lock(_critical);
+ 	_windows.clear();
+ 	_dialog.destroy();
+@@ -282,6 +283,9 @@ BOOL SdlContext::preConnect(freerdp* instance)
+ 	if (sdl->_control.active() && !freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
+ 		sdl->_control.closeChannel();
+ #endif
++	if (sdlInput::keyboardModeManaged() &&
++	    !freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
++		return FALSE;
+ 
+ 	if (!freerdp_settings_set_bool(settings, FreeRDP_CertificateCallbackPreferPEM, TRUE))
+ 		return FALSE;
+@@ -424,6 +428,17 @@ BOOL SdlContext::preConnect(freerdp* instance)
+  * If required, register pointer callbacks to change the local mouse cursor
+  * when hovering over the RDP window
+  */
++static void enqueueKeyboardCapability(const rdpSettings* settings)
++{
++	if (!sdlInput::keyboardModeManaged())
++		return;
++	SDL_Event event{};
++	event.type = SDL_EVENT_USER_SOLEIL_KEYBOARD_READY;
++	event.user.code = !settings ? -1 :
++	                  (freerdp_settings_get_bool(settings, FreeRDP_UnicodeInput) ? 1 : 0);
++	std::ignore = SDL_PushEvent(&event);
++}
++
+ BOOL SdlContext::postConnect(freerdp* instance)
+ {
+ 	WINPR_ASSERT(instance);
+@@ -484,6 +499,7 @@ BOOL SdlContext::postConnect(freerdp* instance)
+ 	    std::to_string(freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth)) +
+ 	    ",\"height\":" +
+ 	    std::to_string(freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight)));
++	enqueueKeyboardCapability(context->settings);
+ 	return TRUE;
+ }
+ 
+@@ -1005,6 +1021,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ #endif
+ 		if (!freerdp_check_event_handles(context()))
+ 		{
++			enqueueKeyboardCapability(nullptr);
+ #if defined(WITH_SOLEIL_CONTROL)
+ 			_control.cancelTyping("not-connected");
+ 			_control.cancelPixelAlignment("not-connected");
+@@ -1018,6 +1035,7 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 			if (reconnected)
+ 			{
+ 				soleil::emit("\"type\":\"reconnected\"");
++				enqueueKeyboardCapability(context()->settings);
+ 				// Retry was successful, discard dialog
+ 				getDialog().show(false);
+ 				continue;
+@@ -1500,6 +1518,12 @@ bool SdlContext::handleEvent(const SDL_MouseWheelEvent& ev)
+ 
+ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ {
++	if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
++		_input.keyboardFocusGained(ev.windowID);
++	else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST &&
++	         (getWindowForId(ev.windowID) || _rail.ownsWindow(ev.windowID)))
++		_input.keyboardFocusLost();
++
+ 	if (!getDisplayChannelContext().handleEvent(ev))
+ 		return false;
+ 
+@@ -1682,6 +1706,8 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
+ 
+ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
+ {
++	if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
++		_input.updateTextInputArea(ev.windowID);
+ 	SDL_Event copy = {};
+ 	copy.button = ev;
+ 	if (_rail.enabled())
+@@ -1902,6 +1928,11 @@ SDL_FRect SdlContext::pixelToScreen(SDL_WindowID id, const SDL_FRect& pos, bool
+ 
+ bool SdlContext::handleEvent(const SDL_Event& ev)
+ {
++	if (ev.type == SDL_EVENT_USER_SOLEIL_KEYBOARD_READY)
++	{
++		_input.keyboardModeReady(ev.user.code);
++		return true;
++	}
+ 	if ((ev.type >= SDL_EVENT_DISPLAY_FIRST) && (ev.type <= SDL_EVENT_DISPLAY_LAST))
+ 	{
+ 		const auto& dev = ev.display;
+@@ -1928,6 +1959,9 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 	switch (ev.type)
+ 	{
+ #if defined(WITH_SOLEIL_CONTROL)
++		case SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE:
++			_input.selectKeyboardMode(ev.user.code != 0);
++			return true;
+ 		case SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN:
+ 			if (_control.pixelAlignmentPending(ev.user.code))
+ 				_control.finishPixelAlignment(ev.user.code, alignPixels());
+@@ -1976,6 +2010,12 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 			const auto& cev = ev.key;
+ 			return getInputChannelContext().handleEvent(cev);
+ 		}
++		case SDL_EVENT_TEXT_EDITING:
++			_input.handleTextEditing(ev.edit);
++			return true;
++		case SDL_EVENT_TEXT_INPUT:
++			_input.handleTextInput(ev.text);
++			return true;
+ 		default:
+ 			return true;
+ 	}
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 66c47b5affac..0106acde8659 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -575,6 +575,7 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
+ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ {
+ 	const char* name = nullptr;
++	bool toggleKeyboard = false;
+ 	switch (ev.scancode)
+ 	{
+ 		case SDL_SCANCODE_M:
+@@ -586,6 +587,11 @@ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ 		case SDL_SCANCODE_BACKSPACE:
+ 			name = "cad";
+ 			break;
++		case SDL_SCANCODE_K:
++			if (!keyboardModeManaged())
++				return false;
++			toggleKeyboard = true;
++			break;
+ 		default:
+ 			return false;
+ 	}
+@@ -598,12 +604,22 @@ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ 	}
+ 	_controlKeys.reset(ev.scancode);
+ 	const auto mods = ev.mod;
+-	if (!_sdl->controlEventsEnabled() || ev.type != SDL_EVENT_KEY_DOWN || ev.repeat ||
++	if ((!toggleKeyboard && !_sdl->controlEventsEnabled()) || ev.type != SDL_EVENT_KEY_DOWN || ev.repeat ||
+ 	    !(mods & SDL_KMOD_CTRL) || !(mods & SDL_KMOD_ALT) || !(mods & SDL_KMOD_GUI) ||
+ 	    (mods & SDL_KMOD_SHIFT))
+ 		return false;
+ 
+ 	_controlKeys.set(ev.scancode);
++	if (keyboardModeManaged())
++		releaseKeyboardKeys();
++
++	if (toggleKeyboard)
++	{
++		selectKeyboardMode(!textMode());
++		_suppressCommit = textMode();
++		return true;
++	}
++
+ 	/* The modifier presses have already been delivered individually. Release them before the
+ 	 * controller runs a local action, particularly before it sends a separate Ctrl+Alt+Del. */
+ 	constexpr std::pair<SDL_Keymod, SDL_Scancode> modifiers[] = {
+@@ -611,14 +627,19 @@ bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
+ 		{ SDL_KMOD_LALT, SDL_SCANCODE_LALT },   { SDL_KMOD_RALT, SDL_SCANCODE_RALT },
+ 		{ SDL_KMOD_LCTRL, SDL_SCANCODE_LCTRL }, { SDL_KMOD_RCTRL, SDL_SCANCODE_RCTRL }
+ 	};
+-	for (const auto& [mod, scan] : modifiers)
++	if (!keyboardModeManaged())
+ 	{
+-		if (mods & mod)
++		for (const auto& [mod, scan] : modifiers)
+ 		{
+-			const UINT32 key = freerdp_keyboard_remap_key(_remapTable, scancode_to_rdp(scan));
+-			std::ignore = freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, key);
++			if (mods & mod)
++			{
++				const UINT32 key = freerdp_keyboard_remap_key(_remapTable, scancode_to_rdp(scan));
++				std::ignore = freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE,
++				                                                   FALSE, key);
++			}
+ 		}
+ 	}
++	_suppressCommit = textMode();
+ 	soleil::emit(std::string("\"type\":\"hotkey\",\"name\":\"") + name + "\"");
+ 	return true;
+ }
+@@ -692,6 +713,9 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 		}
+ 	}
+ 
++	if (keyboardModeManaged())
++		return handleManagedKey(ev, freerdp_keyboard_remap_key(_remapTable, rdp_scancode));
++
+ #if defined(WITH_DEBUG_KBD)
+ 	{
+ 		const BOOL ex = RDP_SCANCODE_EXTENDED(rdp_scancode);
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index a8f7c403d9eb..739ed38ed4dc 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -23,6 +23,7 @@
+ #include <map>
+ #include <list>
+ #include <atomic>
++#include <array>
+ #if defined(WITH_SOLEIL_CONTROL)
+ #include <bitset>
+ #endif
+@@ -49,8 +50,17 @@ class sdlInput
+ 
+ 	[[nodiscard]] bool keyboard_sync_state();
+ 	[[nodiscard]] bool keyboard_focus_in();
++	void keyboardFocusGained(SDL_WindowID id);
++	void keyboardFocusLost();
++	void updateTextInputArea(SDL_WindowID id);
++	[[nodiscard]] static bool keyboardModeManaged();
++	[[nodiscard]] bool textMode() const;
++	void keyboardModeReady(int unicodeCapability);
++	void selectKeyboardMode(bool text);
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
++	void handleTextEditing(const SDL_TextEditingEvent& ev);
++	void handleTextInput(const SDL_TextInputEvent& ev);
+ 
+ 	[[nodiscard]] bool keyboard_grab(Uint32 windowID, bool enable);
+ 	[[nodiscard]] bool mouse_focus(Uint32 windowID);
+@@ -71,6 +81,12 @@ class sdlInput
+ 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
+ 
+ 	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
++	[[nodiscard]] bool handleManagedKey(const SDL_KeyboardEvent& ev, UINT32 scancode);
++	void releaseKeyboardKeys();
++	void stopTextInput();
++	void applyKeyboardMode();
++	void announceKeyboardMode();
++	[[nodiscard]] bool ownsKeyboardWindow(SDL_WindowID id) const;
+ #if defined(WITH_SOLEIL_CONTROL)
+ 	[[nodiscard]] bool handleControlHotkey(const SDL_KeyboardEvent& ev);
+ 	std::bitset<SDL_SCANCODE_COUNT> _controlKeys;
+@@ -88,4 +104,15 @@ class sdlInput
+ 	uint32_t _hotkeyDisconnect = 0;
+ 	uint32_t _hotkeyMinimize = 0;
+ 	FREERDP_REMAP_TABLE* _remapTable = nullptr;
++
++	std::array<UINT32, SDL_SCANCODE_COUNT> _keyboardKeys{};
++	SDL_WindowID _textWindow = 0;
++	int _announcedKeyboardState = -1;
++	bool _keyboardReady = false;
++	bool _serverUnicode = false;
++	bool _requestedText = false;
++	bool _initialKeyboardModeRead = false;
++	bool _textMode = false;
++	bool _composing = false;
++	bool _suppressCommit = false;
+ };
+diff --git a/client/SDL/SDL3/sdl_private_input.hpp b/client/SDL/SDL3/sdl_private_input.hpp
+new file mode 100644
+index 000000000000..18332a83df73
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_private_input.hpp
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++
++#include <freerdp/input.h>
++
++namespace sdl
++{
++	[[nodiscard]] inline bool highSurrogate(WCHAR unit)
++	{
++		return (unit >= 0xd800) && (unit <= 0xdbff);
++	}
++
++	[[nodiscard]] inline bool sendPrivateUnicodeScalar(rdpInput* input, WCHAR first, WCHAR second = 0)
++	{
++		bool ok = freerdp_input_send_private_unicode_keyboard_event(input, 0, first);
++		if (ok && second)
++			ok = freerdp_input_send_private_unicode_keyboard_event(input, 0, second);
++		ok = freerdp_input_send_private_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, first) && ok;
++		if (second)
++			ok = freerdp_input_send_private_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, second) && ok;
++		return ok;
++	}
++} // namespace sdl
+diff --git a/client/SDL/SDL3/sdl_text_input.cpp b/client/SDL/SDL3/sdl_text_input.cpp
+new file mode 100644
+index 000000000000..76956e4f68d6
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_text_input.cpp
+@@ -0,0 +1,307 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#include <freerdp/scancode.h>
++#include <freerdp/log.h>
++#include <winpr/crt.h>
++#include <winpr/string.h>
++#include <scoped_guard.hpp>
++
++#include "sdl_context.hpp"
++#include "sdl_input.hpp"
++#include "sdl_private_input.hpp"
++
++namespace
++{
++	const char* defaultKeyboardMode()
++	{
++		static const char* mode = std::getenv("SOLEIL_KEYBOARD_MODE");
++		return mode;
++	}
++
++	bool modifier(SDL_Scancode scan)
++	{
++		return scan == SDL_SCANCODE_CAPSLOCK ||
++		       (scan >= SDL_SCANCODE_LCTRL && scan <= SDL_SCANCODE_RGUI);
++	}
++
++	bool navigation(SDL_Scancode scan)
++	{
++		if ((scan >= SDL_SCANCODE_F1 && scan <= SDL_SCANCODE_F12) ||
++		    (scan >= SDL_SCANCODE_F13 && scan <= SDL_SCANCODE_F24))
++			return true;
++		switch (scan)
++		{
++			case SDL_SCANCODE_RETURN:
++			case SDL_SCANCODE_RETURN2:
++			case SDL_SCANCODE_KP_ENTER:
++			case SDL_SCANCODE_TAB:
++			case SDL_SCANCODE_BACKSPACE:
++			case SDL_SCANCODE_ESCAPE:
++			case SDL_SCANCODE_LEFT:
++			case SDL_SCANCODE_RIGHT:
++			case SDL_SCANCODE_UP:
++			case SDL_SCANCODE_DOWN:
++			case SDL_SCANCODE_HOME:
++			case SDL_SCANCODE_END:
++			case SDL_SCANCODE_PAGEUP:
++			case SDL_SCANCODE_PAGEDOWN:
++			case SDL_SCANCODE_DELETE:
++			case SDL_SCANCODE_INSERT:
++				return true;
++			default:
++				return false;
++		}
++	}
++
++	bool nativeInputMethodShortcut(const SDL_KeyboardEvent& ev)
++	{
++		return ev.scancode == SDL_SCANCODE_MODE ||
++		       (ev.scancode == SDL_SCANCODE_SPACE && (ev.mod & SDL_KMOD_CTRL) &&
++		        !(ev.mod & (SDL_KMOD_GUI | SDL_KMOD_SHIFT)));
++	}
++}
++
++bool sdlInput::keyboardModeManaged()
++{
++	const auto* mode = defaultKeyboardMode();
++	return soleil::eventsEnabled() && mode &&
++	       (strcmp(mode, "scancode") == 0 || strcmp(mode, "text") == 0);
++}
++
++bool sdlInput::textMode() const
++{
++	return _textMode;
++}
++
++bool sdlInput::ownsKeyboardWindow(SDL_WindowID id) const
++{
++	return _sdl->getWindowForId(id) || _sdl->getRailChannelContext().ownsWindow(id);
++}
++
++void sdlInput::announceKeyboardMode()
++{
++	const int reported = !_serverUnicode ? 0 : (_textMode ? 2 : 1);
++	if (_announcedKeyboardState == reported)
++		return;
++	_announcedKeyboardState = reported;
++	if (!_serverUnicode)
++		soleil::emit("\"type\":\"keyboard-mode\",\"mode\":\"scancode\",\"reason\":\"server-no-unicode\"");
++	else if (_textMode)
++		soleil::emit("\"type\":\"keyboard-mode\",\"mode\":\"text\"");
++	else
++		soleil::emit("\"type\":\"keyboard-mode\",\"mode\":\"scancode\"");
++}
++
++void sdlInput::keyboardModeReady(int unicodeCapability)
++{
++	if (!keyboardModeManaged())
++		return;
++	_keyboardReady = unicodeCapability >= 0;
++	if (!_keyboardReady)
++	{
++		// This runs after a transport failure. The old peer can no longer receive key-up events.
++		_keyboardKeys.fill(0);
++		_textMode = false;
++		stopTextInput();
++		return;
++	}
++	if (!_initialKeyboardModeRead)
++	{
++		_requestedText = strcmp(defaultKeyboardMode(), "text") == 0;
++		_initialKeyboardModeRead = true;
++	}
++	_serverUnicode = unicodeCapability > 0;
++	applyKeyboardMode();
++}
++
++void sdlInput::selectKeyboardMode(bool text)
++{
++	if (!keyboardModeManaged())
++		return;
++	_initialKeyboardModeRead = true;
++	_requestedText = text;
++	if (_keyboardReady)
++		applyKeyboardMode();
++}
++
++void sdlInput::applyKeyboardMode()
++{
++	const bool text = _requestedText && _serverUnicode;
++	if (_textMode != text)
++	{
++		releaseKeyboardKeys();
++		std::ignore = keyboard_sync_state();
++		_textMode = text;
++		if (_textMode)
++		{
++			if (auto* focused = SDL_GetKeyboardFocus())
++				keyboardFocusGained(SDL_GetWindowID(focused));
++		}
++		else
++			stopTextInput();
++	}
++	announceKeyboardMode();
++}
++
++void sdlInput::releaseKeyboardKeys()
++{
++	auto* input = _sdl->context()->input;
++	for (auto& pressed : _keyboardKeys)
++	{
++		if (pressed != 0)
++			std::ignore = freerdp_input_send_private_keyboard_event_ex(input, FALSE, pressed);
++		pressed = 0;
++	}
++}
++
++void sdlInput::stopTextInput()
++{
++	_composing = false;
++	_suppressCommit = false;
++	if (_textWindow != 0)
++	{
++		if (auto* window = SDL_GetWindowFromID(_textWindow))
++			std::ignore = SDL_StopTextInput(window);
++		_textWindow = 0;
++	}
++}
++
++void sdlInput::keyboardFocusGained(SDL_WindowID id)
++{
++	if (!_textMode || id == _textWindow || !ownsKeyboardWindow(id))
++		return;
++	stopTextInput();
++	auto* window = SDL_GetWindowFromID(id);
++	if (!window || !SDL_StartTextInput(window))
++	{
++		_textMode = false;
++		WLog_WARN(CLIENT_TAG("sdl.input"), "Local text input could not start");
++		announceKeyboardMode();
++		return;
++	}
++	_textWindow = id;
++	updateTextInputArea(id);
++}
++
++void sdlInput::keyboardFocusLost()
++{
++	if (!keyboardModeManaged())
++		return;
++	if (_keyboardReady)
++		releaseKeyboardKeys();
++	stopTextInput();
++}
++
++void sdlInput::updateTextInputArea(SDL_WindowID id)
++{
++	if (!_textMode || id != _textWindow)
++		return;
++	auto* window = SDL_GetWindowFromID(id);
++	int width = 0;
++	int height = 0;
++	if (!window || !SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0)
++		return;
++	float x = static_cast<float>(width / 2);
++	float y = static_cast<float>(height / 2);
++	if (SDL_GetMouseFocus() == window)
++		SDL_GetMouseState(&x, &y);
++	if (!std::isfinite(x) || !std::isfinite(y))
++		return;
++	const SDL_Rect area{ static_cast<int>(std::clamp(x, 0.0f, static_cast<float>(width - 1))),
++		                   static_cast<int>(std::clamp(y, 0.0f, static_cast<float>(height - 1))),
++		                   1, 1 };
++	std::ignore = SDL_SetTextInputArea(window, &area, 0);
++}
++
++bool sdlInput::handleManagedKey(const SDL_KeyboardEvent& ev, UINT32 scancode)
++{
++	if (!_keyboardReady || ev.scancode <= SDL_SCANCODE_UNKNOWN || ev.scancode >= SDL_SCANCODE_COUNT)
++		return true;
++
++	const bool isModifier = modifier(ev.scancode);
++	auto& pressed = _keyboardKeys[ev.scancode];
++	auto* input = _sdl->context()->input;
++	if (ev.type == SDL_EVENT_KEY_UP)
++	{
++		if (!isModifier)
++			_suppressCommit = false;
++		if (pressed)
++		{
++			const auto sent = std::exchange(pressed, 0);
++			std::ignore = freerdp_input_send_private_keyboard_event_ex(input, FALSE, sent);
++		}
++		return true;
++	}
++
++	if (_textMode && !isModifier)
++	{
++		_suppressCommit = false;
++		if (nativeInputMethodShortcut(ev))
++		{
++			_suppressCommit = true;
++			return true;
++		}
++		const bool shortcut = (ev.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
++		if (_composing || (!shortcut && !navigation(ev.scancode)))
++			return true;
++		_suppressCommit = true;
++	}
++
++	if (scancode == RDP_SCANCODE_UNKNOWN || (ev.repeat && !pressed))
++		return true;
++	const auto code = pressed ? pressed : scancode;
++	UINT16 flags = RDP_SCANCODE_EXTENDED(code) ? KBD_FLAGS_EXTENDED : 0;
++	if (ev.repeat)
++		flags |= KBD_FLAGS_DOWN;
++	if (freerdp_input_send_private_keyboard_event(input, flags, RDP_SCANCODE_CODE(code)))
++		pressed = code;
++	return true;
++}
++
++void sdlInput::handleTextEditing(const SDL_TextEditingEvent& ev)
++{
++	if (!_textMode || ev.windowID != _textWindow)
++		return;
++	_composing = ev.text && *ev.text;
++	// Cocoa can emit an empty edit immediately before a composed commit, with no key down.
++	_suppressCommit = false;
++	updateTextInputArea(ev.windowID);
++}
++
++void sdlInput::handleTextInput(const SDL_TextInputEvent& ev)
++{
++	if (!_keyboardReady || !_textMode || ev.windowID != _textWindow || !ev.text)
++		return;
++	_composing = false;
++	if (_suppressCommit)
++		return;
++
++	constexpr size_t maxCommitBytes = 64 * 1024;
++	const auto bytes = strnlen(ev.text, maxCommitBytes + 1);
++	if (bytes == 0 || bytes > maxCommitBytes)
++		return;
++	std::vector<WCHAR> units(bytes + 1);
++	ScopeGuard clear([&]() { SecureZeroMemory(units.data(), units.size() * sizeof(WCHAR)); });
++	const auto length = ConvertUtf8ToWChar(ev.text, units.data(), units.size());
++	if (length <= 0)
++		return;
++
++	auto* input = _sdl->context()->input;
++	size_t scalars = 0;
++	for (size_t i = 0; i < static_cast<size_t>(length) && units[i] != 0; ++i)
++	{
++		const WCHAR first = units[i];
++		const WCHAR second = sdl::highSurrogate(first) && i + 1 < static_cast<size_t>(length) ?
++		                          units[++i] : 0;
++		if (!sdl::sendPrivateUnicodeScalar(input, first, second))
++			break;
++		++scalars;
++	}
++	WLog_DBG(CLIENT_TAG("sdl.input"), "Local text commit: %" PRIuz " characters", scalars);
++}
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index 03455bcdc1ba..8449918dc5a5 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -409,6 +409,8 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_FULLSCREEN);
+ 			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_FULLSCREEN);
+ 			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN);
++			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_KEYBOARD_READY);
++			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_MINIMIZE);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_NULL);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_DEFAULT);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index 822621ed154a..c6b0f448ef57 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -53,6 +53,8 @@ enum
+ 	SDL_EVENT_USER_SCARD_DIALOG,
+ 	SDL_EVENT_USER_SOLEIL_FULLSCREEN,
+ 	SDL_EVENT_USER_SOLEIL_PIXEL_ALIGN,
++	SDL_EVENT_USER_SOLEIL_KEYBOARD_READY,
++	SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE,
+ 	SDL_EVENT_USER_RETRY_DIALOG,
+ 
+ 	SDL_EVENT_USER_CERT_RESULT,
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+index 4cf95c01e14b..d8b0b1ae1a78 100644
+--- a/client/SDL/SDL3/soleil_control.cpp
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -29,6 +29,8 @@
+ #include <scoped_guard.hpp>
+ 
+ #include "sdl_utils.hpp"
++#include "sdl_private_input.hpp"
++#include "sdl_input.hpp"
+ 
+ #if __has_include("soleil_stats.hpp")
+ #include "soleil_stats.hpp"
+@@ -60,11 +62,6 @@ namespace
+ 		return ok;
+ 	}
+ 
+-	bool highSurrogate(WCHAR unit)
+-	{
+-		return (unit >= 0xd800) && (unit <= 0xdbff);
+-	}
+-
+ 	bool saveBMP(SDL_Surface* surface, int fd)
+ 	{
+ 		SDL_IOStreamInterface io;
+@@ -272,7 +269,7 @@ namespace soleil
+ 		const std::string_view name(command);
+ 		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
+ 		    name != "screenshot" && name != "disconnect" && name != "stats-interval" &&
+-		    name != "pixel-align")
++		    name != "pixel-align" && name != "keyboard-mode")
+ 		{
+ 			reply(id, "unknown-command");
+ 			return;
+@@ -322,6 +319,22 @@ namespace soleil
+ 		}
+ 		else if (name == "screenshot")
+ 			error = saveScreenshot(surface, json_string_value(json_object_get(body.get(), "path")));
++		else if (name == "keyboard-mode")
++		{
++			const char* value = json_string_value(json_object_get(body.get(), "mode"));
++			if (!value || (strcmp(value, "scancode") != 0 && strcmp(value, "text") != 0))
++				error = "invalid-argument";
++			else if (!sdlInput::keyboardModeManaged())
++				error = "unsupported";
++			else
++			{
++				SDL_Event event{};
++				event.type = SDL_EVENT_USER_SOLEIL_KEYBOARD_MODE;
++				event.user.code = strcmp(value, "text") == 0 ? 1 : 0;
++				if (!SDL_PushEvent(&event))
++					error = "operation-failed";
++			}
++		}
+ 		else if (name == "pixel-align")
+ 		{
+ 			error = startPixelAlignment(id);
+@@ -473,7 +486,7 @@ namespace soleil
+ 		size_t scalars = 0;
+ 		for (SSIZE_T i = 0; i < length && units[static_cast<size_t>(i)] != 0; ++i)
+ 		{
+-			if (highSurrogate(units[static_cast<size_t>(i)]))
++			if (sdl::highSurrogate(units[static_cast<size_t>(i)]))
+ 				++i;
+ 			++scalars;
+ 		}
+@@ -511,14 +524,9 @@ namespace soleil
+ 		}
+ 		else
+ 		{
+-			const bool pair = highSurrogate(unit) && text.offset < text.units.size();
++			const bool pair = sdl::highSurrogate(unit) && text.offset < text.units.size();
+ 			const WCHAR low = pair ? text.units[text.offset++] : 0;
+-			ok = freerdp_input_send_private_unicode_keyboard_event(input, 0, unit);
+-			if (ok && pair)
+-				ok = freerdp_input_send_private_unicode_keyboard_event(input, 0, low);
+-			ok = freerdp_input_send_private_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, unit) && ok;
+-			if (pair)
+-				ok = freerdp_input_send_private_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, low) && ok;
++			ok = sdl::sendPrivateUnicodeScalar(input, unit, low);
+ 		}
+ 		if (!ok || text.offset == text.units.size())
+ 		{
+diff --git a/include/freerdp/input.h b/include/freerdp/input.h
+index 2a06ad2ec315..21ae6f68c3f1 100644
+--- a/include/freerdp/input.h
++++ b/include/freerdp/input.h
+@@ -115,9 +115,11 @@ extern "C"
+ 	FREERDP_API BOOL freerdp_input_send_unicode_keyboard_event(rdpInput* input, UINT16 flags,
+ 	                                                           UINT16 code);
+ 
+-	/* Send control-channel text without dumping its outbound packet payload. */
++	/* Send input without dumping its outbound packet payload. */
+ 	FREERDP_API BOOL freerdp_input_send_private_unicode_keyboard_event(rdpInput* input,
+ 	                                                                   UINT16 flags, UINT16 code);
++	FREERDP_API BOOL freerdp_input_send_private_keyboard_event(rdpInput* input, UINT16 flags,
++	                                                           UINT8 code);
+ 	FREERDP_API BOOL freerdp_input_send_private_keyboard_event_ex(rdpInput* input, BOOL down,
+ 	                                                              UINT32 rdp_scancode);
+ 
+diff --git a/libfreerdp/core/input.c b/libfreerdp/core/input.c
+index a22cc7e9ab69..ae3acf4f4b61 100644
+--- a/libfreerdp/core/input.c
++++ b/libfreerdp/core/input.c
+@@ -1129,6 +1129,17 @@ BOOL freerdp_input_send_private_keyboard_event_ex(rdpInput* input, BOOL down, UI
+ 	return status;
+ }
+ 
++BOOL freerdp_input_send_private_keyboard_event(rdpInput* input, UINT16 flags, UINT8 code)
++{
++	if (!input || !input->context || !input->context->rdp || !input->context->rdp->transport)
++		return FALSE;
++	rdpTransport* transport = input->context->rdp->transport;
++	const BOOL previous = transport_begin_private_input(transport);
++	const BOOL status = freerdp_input_send_keyboard_event(input, flags, code);
++	transport_end_private_input(transport, previous);
++	return status;
++}
++
+ BOOL freerdp_input_send_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
+ {
+ 	if (!input || !input->context)

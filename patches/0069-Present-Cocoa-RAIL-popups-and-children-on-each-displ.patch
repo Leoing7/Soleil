@@ -1,0 +1,116 @@
+From 812d8ca97978513b5d11dc23898faceb995671ea Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:18:38 +0800
+Subject: [PATCH 069/100] Present Cocoa RAIL popups and children on each
+ display tick
+
+---
+ client/SDL/SDL3/sdl_rail_present.hpp          | 11 +++++--
+ client/SDL/SDL3/sdl_rail_window.cpp           | 12 ++++++--
+ .../SDL/SDL3/test/TestSoleilRailPresent.cpp   | 30 +++++++++++++------
+ 3 files changed, 40 insertions(+), 13 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail_present.hpp b/client/SDL/SDL3/sdl_rail_present.hpp
+index 9e7388c9ee2b..d43da50e3684 100644
+--- a/client/SDL/SDL3/sdl_rail_present.hpp
++++ b/client/SDL/SDL3/sdl_rail_present.hpp
+@@ -39,8 +39,15 @@ namespace soleil
+ 	class RailPresentCadence
+ 	{
+ 	public:
++		struct Activity
++		{
++			bool focused = false;
++			bool popup = false;
++			bool parentFocused = false;
++		};
++
+ 		[[nodiscard]] bool permits(RailPaintPass pass, bool first, bool resizing,
+-		                           bool foreground, uint64_t now) const
++		                           Activity activity, uint64_t now) const
+ 		{
+ 			if (pass == RailPaintPass::Unpaced || first || resizing)
+ 				return true;
+@@ -48,7 +55,7 @@ namespace soleil
+ 				return false;
+ 			/* One submission every two 60 Hz ticks. At 50 and 40 Hz this is 25 and 20 fps. */
+ 			constexpr uint64_t backgroundIntervalNs = 33'000'000;
+-			return foreground || _lastPresent == 0 ||
++			return activity.focused || activity.popup || activity.parentFocused || _lastPresent == 0 ||
+ 			       (now >= _lastPresent && now - _lastPresent >= backgroundIntervalNs);
+ 		}
+ 
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index f24cc92c8649..bad158a5977f 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -1861,8 +1861,16 @@ void SdlRailWindow::paintPending(SDL_PixelFormat format, soleil::RailPaintPass p
+ bool SdlRailWindow::permitPresent(soleil::RailPaintPass pass, uint64_t time, bool first,
+                                  bool resizing)
+ {
+-	const bool foreground = (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_INPUT_FOCUS) != 0;
+-	_presentPending = !_presentCadence.permits(pass, first, resizing, foreground, time);
++	auto* window = _win->window();
++	soleil::RailPresentCadence::Activity activity;
++	activity.focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
++	activity.popup = _isPopup || _overlay;
++	if (!activity.focused && !activity.popup)
++	{
++		if (auto* parent = SDL_GetWindowParent(window))
++			activity.parentFocused = (SDL_GetWindowFlags(parent) & SDL_WINDOW_INPUT_FOCUS) != 0;
++	}
++	_presentPending = !_presentCadence.permits(pass, first, resizing, activity, time);
+ 	return !_presentPending;
+ }
+ 
+diff --git a/client/SDL/SDL3/test/TestSoleilRailPresent.cpp b/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+index d2d7674dc367..ad4878da1045 100644
+--- a/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
++++ b/client/SDL/SDL3/test/TestSoleilRailPresent.cpp
+@@ -28,25 +28,37 @@ int main()
+ 	require(!event.queue(true, push) && pushed == 4, "coalesce the replacement event");
+ 
+ 	using Pass = soleil::RailPaintPass;
++	using Activity = soleil::RailPresentCadence::Activity;
+ 	soleil::RailPresentCadence cadence;
+-	require(!cadence.permits(Pass::Update, false, false, true, 1),
++	Activity focused;
++	focused.focused = true;
++	require(!cadence.permits(Pass::Update, false, false, focused, 1),
+ 	        "ordinary updates wait for a display tick");
+-	require(cadence.permits(Pass::Update, true, false, false, 1),
++	require(cadence.permits(Pass::Update, true, false, {}, 1),
+ 	        "the first frame is presented directly");
+-	require(cadence.permits(Pass::Update, false, true, false, 1),
++	require(cadence.permits(Pass::Update, false, true, {}, 1),
+ 	        "ongoing local resize is presented directly");
+-	require(cadence.permits(Pass::Unpaced, false, false, false, 1),
++	require(cadence.permits(Pass::Unpaced, false, false, {}, 1),
+ 	        "clients without a display clock may present immediately");
+ 	constexpr uint64_t start = 1'000'000'000;
+-	require(cadence.permits(Pass::Display, false, false, false, start),
++	require(cadence.permits(Pass::Display, false, false, {}, start),
+ 	        "a due background window consumes a display tick");
+ 	cadence.submitted(start);
+-	require(!cadence.permits(Pass::Display, false, false, false, start + 16'667'000),
++	constexpr uint64_t nextTick = start + 16'667'000;
++	require(!cadence.permits(Pass::Display, false, false, {}, nextTick),
+ 	        "the next beat is too soon for a background window");
+-	require(cadence.permits(Pass::Display, false, false, true, start + 16'667'000),
++	require(cadence.permits(Pass::Display, false, false, focused, nextTick),
+ 	        "the active window can render at each beat");
+-	require(cadence.permits(Pass::Display, false, false, false, start + 33'334'000),
++	Activity popup;
++	popup.popup = true;
++	require(cadence.permits(Pass::Display, false, false, popup, nextTick),
++	        "a popup or overlay can render at each beat without focus");
++	Activity owned;
++	owned.parentFocused = true;
++	require(cadence.permits(Pass::Display, false, false, owned, nextTick),
++	        "a window with a focused parent can render at each beat");
++	require(cadence.permits(Pass::Display, false, false, {}, start + 33'334'000),
+ 	        "the second beat is due for a background window");
+-	require(!cadence.permits(Pass::Display, false, false, false, start - 1),
++	require(!cadence.permits(Pass::Display, false, false, {}, start - 1),
+ 	        "an earlier queued tick cannot bypass the background interval");
+ }

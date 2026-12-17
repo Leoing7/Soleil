@@ -1,0 +1,1032 @@
+From e5c2b9776b0b02df81bafaa9856401245f110fc3 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:02:24 +0800
+Subject: [PATCH 007/100] SDL3: add Soleil local session control channel
+
+---
+ client/SDL/SDL3/CMakeLists.txt     |   7 +
+ client/SDL/SDL3/sdl_context.cpp    |  86 +++++-
+ client/SDL/SDL3/sdl_context.hpp    |  17 ++
+ client/SDL/SDL3/sdl_input.cpp      |  61 ++++
+ client/SDL/SDL3/sdl_input.hpp      |   7 +
+ client/SDL/SDL3/sdl_utils.cpp      |   1 +
+ client/SDL/SDL3/sdl_utils.hpp      |   1 +
+ client/SDL/SDL3/soleil_control.cpp | 468 +++++++++++++++++++++++++++++
+ client/SDL/SDL3/soleil_control.hpp |  60 ++++
+ include/freerdp/input.h            |   6 +
+ libfreerdp/core/input.c            |  23 ++
+ libfreerdp/core/transport.c        |  19 +-
+ libfreerdp/core/transport.h        |   2 +
+ winpr/libwinpr/CMakeLists.txt      |   5 +
+ 14 files changed, 761 insertions(+), 2 deletions(-)
+ create mode 100644 client/SDL/SDL3/soleil_control.cpp
+ create mode 100644 client/SDL/SDL3/soleil_control.hpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index a4c1502c9411..02fd22b36647 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -161,6 +161,13 @@ endif()
+ 
+ target_link_libraries(${MODULE_NAME} PRIVATE ${LIBS})
+ 
++if(APPLE AND TARGET jansson::jansson)
++  target_sources(${MODULE_NAME} PRIVATE soleil_control.cpp soleil_control.hpp)
++  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SOLEIL_CONTROL)
++  target_compile_definitions(sdl3-dialogs PRIVATE WITH_SOLEIL_CONTROL)
++  target_link_libraries(${MODULE_NAME} PRIVATE jansson::jansson)
++endif()
++
+ if(EMSCRIPTEN)
+   # JavaScript side of the browser clipboard in sdl_clip.cpp and of the page's monitors in
+   # sdl_context.cpp
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 00599f199f35..7ab488fc2703 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -245,6 +245,13 @@ BOOL SdlContext::preConnect(freerdp* instance)
+ 	WINPR_ASSERT(settings);
+ 
+ 	soleil::emit("\"type\":\"connecting\"");
++#if defined(WITH_SOLEIL_CONTROL)
++	sdl->_control.connectToParent();
++	sdl->_keyboardUnicodeRequested = freerdp_settings_get_bool(settings, FreeRDP_UnicodeInput);
++	// Negotiate Unicode for the explicit type-text command while keeping normal SDL key handling.
++	if (sdl->_control.active() && !freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE))
++		sdl->_control.closeChannel();
++#endif
+ 
+ 	if (!freerdp_settings_set_bool(settings, FreeRDP_CertificateCallbackPreferPEM, TRUE))
+ 		return FALSE;
+@@ -927,7 +934,17 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 			break;
+ 		}
+ 
+-		const DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, INFINITE);
++		DWORD waitCount = nCount;
++		DWORD timeout = INFINITE;
++#if defined(WITH_SOLEIL_CONTROL)
++		const HANDLE controlEvent = _control.event();
++		if (controlEvent && waitCount < ARRAYSIZE(handles))
++			handles[waitCount++] = controlEvent;
++		timeout = _control.waitTime();
++		if (controlEvent && waitCount == nCount)
++			timeout = std::min<DWORD>(timeout, 50U);
++#endif
++		const DWORD status = WaitForMultipleObjects(waitCount, handles, FALSE, timeout);
+ 
+ 		if (status == WAIT_FAILED)
+ 		{
+@@ -935,8 +952,18 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 			break;
+ 		}
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++		if (status == WAIT_TIMEOUT || (waitCount != nCount && status == WAIT_OBJECT_0 + nCount))
++		{
++			_control.pump(context(), _primary.get(), isConnected(), controlEvent != nullptr);
++			continue;
++		}
++#endif
+ 		if (!freerdp_check_event_handles(context()))
+ 		{
++#if defined(WITH_SOLEIL_CONTROL)
++			_control.cancelTyping("not-connected");
++#endif
+ 			if (soleil::eventsEnabled())
+ 				_reconnectAuth = ReconnectAuth::ReuseCredentials;
+ 			const BOOL reconnected = client_auto_reconnect(instance);
+@@ -972,6 +999,10 @@ int SdlContext::sdl_client_thread_run(std::string& error_msg)
+ 				WLog_Print(getWLog(), WLOG_ERROR, "Failed to check FreeRDP event handles");
+ 			break;
+ 		}
++#if defined(WITH_SOLEIL_CONTROL)
++		if (controlEvent && !freerdp_shall_disconnect_context(context()))
++			_control.pump(context(), _primary.get(), isConnected(), true);
++#endif
+ 	}
+ 
+ 	if (exit_code == sdl::error::SUCCESS)
+@@ -1033,6 +1064,9 @@ DWORD SdlContext::rdpThreadRun(SdlContext* sdl)
+ 	int exit_code = sdl->sdl_client_thread_connect(error_msg);
+ 	if (exit_code == sdl::error::SUCCESS)
+ 		exit_code = sdl->sdl_client_thread_run(error_msg);
++#if defined(WITH_SOLEIL_CONTROL)
++	sdl->_control.closeChannel();
++#endif
+ 	soleil::stopStats();
+ 	sdl->sdl_client_cleanup(exit_code, error_msg);
+ 
+@@ -1832,6 +1866,16 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 
+ 	switch (ev.type)
+ 	{
++#if defined(WITH_SOLEIL_CONTROL)
++		case SDL_EVENT_USER_SOLEIL_FULLSCREEN:
++			std::ignore = ev.user.code < 0 ? toggleFullscreen() : setFullscreen(ev.user.code != 0);
++			return true;
++		case SDL_EVENT_DROP_BEGIN:
++		case SDL_EVENT_DROP_FILE:
++		case SDL_EVENT_DROP_COMPLETE:
++			handleDrop(ev.drop);
++			return true;
++#endif
+ 		case SDL_EVENT_FINGER_DOWN:
+ 		case SDL_EVENT_FINGER_UP:
+ 		case SDL_EVENT_FINGER_MOTION:
+@@ -1872,6 +1916,46 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
+ 	}
+ }
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++bool SdlContext::controlEventsEnabled() const
++{
++	return soleil::eventsEnabled() && _control.active();
++}
++
++bool SdlContext::keyboardUsesUnicode() const
++{
++	return _keyboardUnicodeRequested && freerdp_settings_get_bool(context()->settings, FreeRDP_UnicodeInput);
++}
++
++void SdlContext::handleDrop(const SDL_DropEvent& ev)
++{
++	if (ev.type == SDL_EVENT_DROP_BEGIN)
++		_dropPaths.clear();
++	if (!controlEventsEnabled() || (!getWindowForId(ev.windowID) && !_rail.ownsWindow(ev.windowID)))
++		return;
++	if (ev.type == SDL_EVENT_DROP_COMPLETE)
++		emitDrop();
++	if (ev.type != SDL_EVENT_DROP_FILE || !ev.data || ev.data[0] != '/' ||
++	    strnlen(ev.data, 4097) > 4096)
++		return;
++
++	const auto escaped = soleil::jsonEscape(ev.data);
++	if (_dropPaths.size() + escaped.size() + 3 > 48 * 1024)
++		emitDrop();
++	if (!_dropPaths.empty())
++		_dropPaths += ',';
++	_dropPaths += '"' + escaped + '"';
++}
++
++void SdlContext::emitDrop()
++{
++	if (_dropPaths.empty())
++		return;
++	soleil::emit("\"type\":\"drop\",\"paths\":[" + _dropPaths + "]");
++	_dropPaths.clear();
++}
++#endif
++
+ COMMAND_LINE_ARGUMENT_A* SdlContext::args()
+ {
+ 	return _args.data();
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index da282b806661..26f427e777e1 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -43,6 +43,10 @@
+ 
+ #include "dialogs/sdl_connection_dialog_wrapper.hpp"
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++#include "soleil_control.hpp"
++#endif
++
+ namespace soleil
+ {
+ 	[[nodiscard]] bool eventsEnabled();
+@@ -73,6 +77,10 @@ class SdlContext
+ 	[[nodiscard]] bool isConnected() const;
+ 	[[nodiscard]] bool abortConnect() const;
+ 	void cleanup();
++#if defined(WITH_SOLEIL_CONTROL)
++	[[nodiscard]] bool controlEventsEnabled() const;
++	[[nodiscard]] bool keyboardUsesUnicode() const;
++#endif
+ 
+ 	[[nodiscard]] bool resizeable() const;
+ 	[[nodiscard]] bool toggleResizeable();
+@@ -199,6 +207,10 @@ class SdlContext
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseMotionEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_MouseWheelEvent& ev);
+ 	[[nodiscard]] bool handleEvent(const SDL_TouchFingerEvent& ev);
++#if defined(WITH_SOLEIL_CONTROL)
++	void handleDrop(const SDL_DropEvent& ev);
++	void emitDrop();
++#endif
+ 
+ 	void addOrUpdateDisplay(SDL_DisplayID id);
+ 	void deleteDisplay(SDL_DisplayID id);
+@@ -287,4 +299,9 @@ class SdlContext
+ 		MissingCredentials
+ 	};
+ 	ReconnectAuth _reconnectAuth = ReconnectAuth::Inactive;
++#if defined(WITH_SOLEIL_CONTROL)
++	soleil::Control _control;
++	bool _keyboardUnicodeRequested = false;
++	std::string _dropPaths;
++#endif
+ };
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 7be29cd0cfa1..66c47b5affac 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -571,8 +571,65 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
+ 	return freerdp_extract_key_value(token.c_str(), &key, &value);
+ }
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++bool sdlInput::handleControlHotkey(const SDL_KeyboardEvent& ev)
++{
++	const char* name = nullptr;
++	switch (ev.scancode)
++	{
++		case SDL_SCANCODE_M:
++			name = "mark";
++			break;
++		case SDL_SCANCODE_P:
++			name = "hud";
++			break;
++		case SDL_SCANCODE_BACKSPACE:
++			name = "cad";
++			break;
++		default:
++			return false;
++	}
++
++	if (_controlKeys.test(ev.scancode) && (ev.type == SDL_EVENT_KEY_UP || ev.repeat))
++	{
++		if (ev.type == SDL_EVENT_KEY_UP)
++			_controlKeys.reset(ev.scancode);
++		return true;
++	}
++	_controlKeys.reset(ev.scancode);
++	const auto mods = ev.mod;
++	if (!_sdl->controlEventsEnabled() || ev.type != SDL_EVENT_KEY_DOWN || ev.repeat ||
++	    !(mods & SDL_KMOD_CTRL) || !(mods & SDL_KMOD_ALT) || !(mods & SDL_KMOD_GUI) ||
++	    (mods & SDL_KMOD_SHIFT))
++		return false;
++
++	_controlKeys.set(ev.scancode);
++	/* The modifier presses have already been delivered individually. Release them before the
++	 * controller runs a local action, particularly before it sends a separate Ctrl+Alt+Del. */
++	constexpr std::pair<SDL_Keymod, SDL_Scancode> modifiers[] = {
++		{ SDL_KMOD_LGUI, SDL_SCANCODE_LGUI },   { SDL_KMOD_RGUI, SDL_SCANCODE_RGUI },
++		{ SDL_KMOD_LALT, SDL_SCANCODE_LALT },   { SDL_KMOD_RALT, SDL_SCANCODE_RALT },
++		{ SDL_KMOD_LCTRL, SDL_SCANCODE_LCTRL }, { SDL_KMOD_RCTRL, SDL_SCANCODE_RCTRL }
++	};
++	for (const auto& [mod, scan] : modifiers)
++	{
++		if (mods & mod)
++		{
++			const UINT32 key = freerdp_keyboard_remap_key(_remapTable, scancode_to_rdp(scan));
++			std::ignore = freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, key);
++		}
++	}
++	soleil::emit(std::string("\"type\":\"hotkey\",\"name\":\"") + name + "\"");
++	return true;
++}
++#endif
++
+ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ {
++#if defined(WITH_SOLEIL_CONTROL)
++	if (handleControlHotkey(ev))
++		return true;
++#endif
+ 	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
+ #if defined(_WIN32)
+ 	/* CJK IMEs on Windows may set the extended bit for Right Shift, producing
+@@ -656,7 +713,11 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 		           ev.scancode, scancode, sc, ex ? " extended" : "");
+ 	}
+ #endif
++#if defined(WITH_SOLEIL_CONTROL)
++	if (_sdl->keyboardUsesUnicode())
++#else
+ 	if (freerdp_settings_get_bool(_sdl->context()->settings, FreeRDP_UnicodeInput))
++#endif
+ 	{
+ 		/* With key_event false the keycode follows the layout, also for non-Latin ones, where key
+ 		 * events carry the QWERTY letter (SDL_HINT_KEYCODE_OPTIONS). */
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index d1fdadbfd197..a8f7c403d9eb 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -23,6 +23,9 @@
+ #include <map>
+ #include <list>
+ #include <atomic>
++#if defined(WITH_SOLEIL_CONTROL)
++#include <bitset>
++#endif
+ 
+ #include <winpr/wtypes.h>
+ #include <freerdp/freerdp.h>
+@@ -68,6 +71,10 @@ class sdlInput
+ 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
+ 
+ 	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
++#if defined(WITH_SOLEIL_CONTROL)
++	[[nodiscard]] bool handleControlHotkey(const SDL_KeyboardEvent& ev);
++	std::bitset<SDL_SCANCODE_COUNT> _controlKeys;
++#endif
+ 
+ 	SdlContext* _sdl = nullptr;
+ 	Uint32 _lastWindowID = 0;
+diff --git a/client/SDL/SDL3/sdl_utils.cpp b/client/SDL/SDL3/sdl_utils.cpp
+index ec8267a50c58..884351c113b4 100644
+--- a/client/SDL/SDL3/sdl_utils.cpp
++++ b/client/SDL/SDL3/sdl_utils.cpp
+@@ -407,6 +407,7 @@ namespace sdl::utils
+ 			EV_CASE_STR(SDL_EVENT_USER_CREATE_WINDOWS);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_RESIZEABLE);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_FULLSCREEN);
++			EV_CASE_STR(SDL_EVENT_USER_SOLEIL_FULLSCREEN);
+ 			EV_CASE_STR(SDL_EVENT_USER_WINDOW_MINIMIZE);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_NULL);
+ 			EV_CASE_STR(SDL_EVENT_USER_POINTER_DEFAULT);
+diff --git a/client/SDL/SDL3/sdl_utils.hpp b/client/SDL/SDL3/sdl_utils.hpp
+index e9a776860383..bef0a6e024df 100644
+--- a/client/SDL/SDL3/sdl_utils.hpp
++++ b/client/SDL/SDL3/sdl_utils.hpp
+@@ -51,6 +51,7 @@ enum
+ 	SDL_EVENT_USER_SHOW_DIALOG,
+ 	SDL_EVENT_USER_AUTH_DIALOG,
+ 	SDL_EVENT_USER_SCARD_DIALOG,
++	SDL_EVENT_USER_SOLEIL_FULLSCREEN,
+ 	SDL_EVENT_USER_RETRY_DIALOG,
+ 
+ 	SDL_EVENT_USER_CERT_RESULT,
+diff --git a/client/SDL/SDL3/soleil_control.cpp b/client/SDL/SDL3/soleil_control.cpp
+new file mode 100644
+index 000000000000..880d18085d16
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_control.cpp
+@@ -0,0 +1,468 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "soleil_control.hpp"
++
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string_view>
++
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <jansson.h>
++
++#include <freerdp/input.h>
++#include <freerdp/scancode.h>
++#include <winpr/crt.h>
++#include <winpr/handle.h>
++#include <winpr/string.h>
++#include <winpr/synch.h>
++
++#include <scoped_guard.hpp>
++
++#include "sdl_utils.hpp"
++
++#if __has_include("soleil_stats.hpp")
++#include "soleil_stats.hpp"
++#define SOLEIL_CONTROL_STATS
++#endif
++
++namespace
++{
++	constexpr size_t MaxLine = 64 * 1024;
++	constexpr size_t MaxScalars = 4096;
++	constexpr Uint64 ScalarIntervalMs = 8;
++
++	bool sendKey(rdpInput* input, UINT32 scan, bool down)
++	{
++		return freerdp_input_send_keyboard_event_ex(input, down, FALSE, scan);
++	}
++
++	bool sendCtrlAltDel(rdpInput* input)
++	{
++		constexpr std::array<UINT32, 3> keys{ RDP_SCANCODE_LCONTROL, RDP_SCANCODE_LMENU,
++			                                  RDP_SCANCODE_DELETE };
++		size_t pressed = 0;
++		while (pressed < keys.size() && sendKey(input, keys[pressed], true))
++			++pressed;
++
++		bool ok = pressed == keys.size();
++		while (pressed > 0)
++			ok = sendKey(input, keys[--pressed], false) && ok;
++		return ok;
++	}
++
++	bool highSurrogate(WCHAR unit)
++	{
++		return (unit >= 0xd800) && (unit <= 0xdbff);
++	}
++
++	bool saveBMP(SDL_Surface* surface, int fd)
++	{
++		SDL_IOStreamInterface io;
++		SDL_INIT_INTERFACE(&io);
++		io.seek = [](void* userdata, Sint64 offset, SDL_IOWhence whence) -> Sint64
++		{
++			const auto origin = whence == SDL_IO_SEEK_SET ? SEEK_SET
++			                    : whence == SDL_IO_SEEK_CUR ? SEEK_CUR
++			                                                : SEEK_END;
++			return lseek(*static_cast<int*>(userdata), offset, origin);
++		};
++		io.write = [](void* userdata, const void* data, size_t len, SDL_IOStatus* status) -> size_t
++		{
++			const int file = *static_cast<int*>(userdata);
++			const auto* bytes = static_cast<const char*>(data);
++			size_t written = 0;
++			while (written < len)
++			{
++				const auto count = write(file, bytes + written, len - written);
++				if (count < 0 && errno == EINTR)
++					continue;
++				if (count <= 0)
++				{
++					*status = SDL_IO_STATUS_ERROR;
++					break;
++				}
++				written += static_cast<size_t>(count);
++			}
++			return written;
++		};
++		auto* stream = SDL_OpenIO(&io, &fd);
++		return stream && SDL_SaveBMP_IO(surface, stream, true);
++	}
++} // namespace
++
++namespace soleil
++{
++	Control::~Control()
++	{
++		closeChannel();
++	}
++
++	void Control::connectToParent()
++	{
++		if (active())
++			return;
++
++		const char* path = getenv("SOLEIL_CONTROL_SOCKET");
++		sockaddr_un address{};
++		if (!path || path[0] != '/' || strlen(path) >= sizeof(address.sun_path))
++			return;
++
++		const std::string fullPath(path);
++		const auto slash = fullPath.rfind('/');
++		if (slash == 0 || slash + 1 == fullPath.size())
++			return;
++		const auto directory = fullPath.substr(0, slash);
++		const int dir = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++		if (dir < 0)
++			return;
++		ScopeGuard closeDir([dir]() { close(dir); });
++
++		struct stat info{};
++		const uid_t uid = geteuid();
++		if ((fstat(dir, &info) != 0) || (info.st_uid != uid) || ((info.st_mode & 0777) != 0700))
++			return;
++		const auto* basename = fullPath.c_str() + slash + 1;
++		if ((fstatat(dir, basename, &info, AT_SYMLINK_NOFOLLOW) != 0) || !S_ISSOCK(info.st_mode) ||
++		    (info.st_uid != uid) || ((info.st_mode & 0777) != 0600))
++			return;
++
++		const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++		if (fd < 0)
++			return;
++		ScopeGuard closeSocket([fd]() { close(fd); });
++		int on = 1;
++		if ((fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) || (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) ||
++		    (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0))
++			return;
++
++		address.sun_family = AF_UNIX;
++		strlcpy(address.sun_path, path, sizeof(address.sun_path));
++		const auto length = static_cast<socklen_t>(SUN_LEN(&address));
++		address.sun_len = static_cast<uint8_t>(length);
++		if (connect(fd, reinterpret_cast<const sockaddr*>(&address), length) != 0)
++			return;
++
++		uid_t peerUid = 0;
++		gid_t peerGid = 0;
++		pid_t peerPid = 0;
++		socklen_t size = sizeof(peerPid);
++		if ((getpeereid(fd, &peerUid, &peerGid) != 0) || (peerUid != uid) ||
++		    (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &size) != 0) ||
++		    (size != sizeof(peerPid)) || peerPid <= 1 || peerPid != getppid())
++			return;
++
++		_readEvent = CreateFileDescriptorEvent(nullptr, TRUE, FALSE, fd, WINPR_FD_READ);
++		if (!_readEvent)
++			return;
++		_directoryPrefix = directory + '/';
++		_socket = fd;
++		_directory = dir;
++		closeSocket.dismiss();
++		closeDir.dismiss();
++		_active = true;
++	}
++
++	void Control::closeChannel()
++	{
++		_active = false;
++		if (_readEvent)
++			CloseHandle(_readEvent);
++		_readEvent = nullptr;
++		if (_socket >= 0)
++			close(_socket);
++		_socket = -1;
++		if (_directory >= 0)
++			close(_directory);
++		_directory = -1;
++		SecureZeroMemory(_line.data(), _line.size());
++		_line.clear();
++		_discardLine = false;
++		cancelTyping(nullptr);
++	}
++
++	bool Control::active() const
++	{
++		return _active;
++	}
++
++	HANDLE Control::event() const
++	{
++		return _readEvent;
++	}
++
++	DWORD Control::waitTime() const
++	{
++		if (!_typing)
++			return INFINITE;
++		const auto now = SDL_GetTicks();
++		return (now < _typing->nextTick) ? static_cast<DWORD>(_typing->nextTick - now) : 0;
++	}
++
++	void Control::pump(rdpContext* context, SDL_Surface* surface, bool connected, bool readable)
++	{
++		if (readable)
++			readCommands(context, surface, connected);
++		if (_typing && waitTime() == 0)
++			sendNextScalar(context, connected);
++	}
++
++	void Control::readCommands(rdpContext* context, SDL_Surface* surface, bool connected)
++	{
++		std::array<char, 4096> bytes{};
++		ScopeGuard clearBytes([&]() { SecureZeroMemory(bytes.data(), bytes.size()); });
++		const auto count = recv(_socket, bytes.data(), bytes.size(), 0);
++		if ((count < 0) && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
++			return;
++		if (count <= 0)
++		{
++			closeChannel();
++			return;
++		}
++
++		for (ssize_t index = 0; index < count && active(); ++index)
++		{
++			const char byte = bytes[static_cast<size_t>(index)];
++			if (byte == '\n')
++			{
++				if (_discardLine)
++					reply(0, "invalid-request");
++				else
++					handleLine(context, surface, connected);
++				SecureZeroMemory(_line.data(), _line.size());
++				_line.clear();
++				_discardLine = false;
++				if (freerdp_shall_disconnect_context(context))
++					break;
++			}
++			else if (_line.size() < MaxLine && !_discardLine)
++				_line += byte;
++			else
++				_discardLine = true;
++		}
++	}
++
++	void Control::handleLine(rdpContext* context, SDL_Surface* surface, bool connected)
++	{
++		const std::unique_ptr<json_t, decltype(&json_decref)> body(
++		    json_loadb(_line.data(), _line.size(), JSON_REJECT_DUPLICATES, nullptr), json_decref);
++		const auto* identifier = json_object_get(body.get(), "id");
++		const int64_t id = json_integer_value(identifier);
++		const char* command = json_string_value(json_object_get(body.get(), "cmd"));
++		if (!json_is_integer(identifier) || id < 0 || !command)
++		{
++			reply(id > 0 ? id : 0, "invalid-request");
++			return;
++		}
++
++		const std::string_view name(command);
++		if (name != "ctrl-alt-del" && name != "type-text" && name != "fullscreen" &&
++		    name != "screenshot" && name != "disconnect" && name != "stats-interval")
++		{
++			reply(id, "unknown-command");
++			return;
++		}
++		if (!connected || freerdp_shall_disconnect_context(context))
++		{
++			reply(id, "not-connected");
++			return;
++		}
++		if ((name == "ctrl-alt-del" || name == "type-text") &&
++		    (!freerdp_is_active_state(context) ||
++		     freerdp_settings_get_bool(context->settings, FreeRDP_SuspendInput)))
++		{
++			reply(id, "not-connected");
++			return;
++		}
++
++		const char* error = nullptr;
++		if (name == "ctrl-alt-del")
++		{
++			if (!sendCtrlAltDel(context->input))
++				error = "operation-failed";
++		}
++		else if (name == "type-text")
++		{
++			if (!freerdp_settings_get_bool(context->settings, FreeRDP_UnicodeInput))
++				error = "unsupported";
++			else
++				error = startTyping(id, json_string_value(json_object_get(body.get(), "text")));
++			if (!error)
++				return; // Reply after the final scalar has been sent.
++		}
++		else if (name == "fullscreen")
++		{
++			const auto* value = json_object_get(body.get(), "on");
++			const char* toggle = json_string_value(value);
++			if (!json_is_boolean(value) && (!toggle || strcmp(toggle, "toggle") != 0))
++				error = "invalid-argument";
++			else
++			{
++				SDL_Event fullscreen{};
++				fullscreen.type = SDL_EVENT_USER_SOLEIL_FULLSCREEN;
++				fullscreen.user.code = json_is_boolean(value) ? static_cast<Sint32>(json_is_true(value)) : -1;
++				if (!SDL_PushEvent(&fullscreen))
++					error = "operation-failed";
++			}
++		}
++		else if (name == "screenshot")
++			error = saveScreenshot(surface, json_string_value(json_object_get(body.get(), "path")));
++		else if (name == "disconnect")
++		{
++			cancelTyping("not-connected");
++			// freerdp_disconnect sends the MCS user-requested PDU for CONNECT_CANCELLED.
++			freerdp_set_last_error(context, FREERDP_ERROR_CONNECT_CANCELLED);
++			if (!freerdp_abort_connect_context(context))
++				error = "operation-failed";
++		}
++		else if (name == "stats-interval")
++		{
++			const auto* value = json_object_get(body.get(), "intervalMs");
++			const auto interval = json_integer_value(value);
++			if (!json_is_integer(value) || (interval != 0 && (interval < 100 || interval > 60000)))
++				error = "invalid-argument";
++#if defined(SOLEIL_CONTROL_STATS)
++			else if (!setStatsInterval(static_cast<uint32_t>(interval)))
++				error = "operation-failed";
++#else
++			else
++				error = "unsupported";
++#endif
++		}
++		reply(id, error);
++	}
++
++	void Control::reply(int64_t id, const char* error)
++	{
++		const std::string message = "{\"id\":" + std::to_string(id) +
++		    (error ? ",\"ok\":false,\"error\":\"" + std::string(error) + "\"}\n" : ",\"ok\":true}\n");
++		size_t written = 0;
++		while (written < message.size())
++		{
++			const auto count = send(_socket, message.data() + written, message.size() - written, 0);
++			if (count < 0 && errno == EINTR)
++				continue;
++			if (count <= 0)
++			{
++				// A blocked or gone controller is optional. Keep the RDP session running.
++				closeChannel();
++				return;
++			}
++			written += static_cast<size_t>(count);
++		}
++	}
++
++	const char* Control::saveScreenshot(SDL_Surface* surface, const char* path)
++	{
++		if (!path || strncmp(path, _directoryPrefix.c_str(), _directoryPrefix.size()) != 0)
++			return "invalid-argument";
++		const std::string_view name(path + _directoryPrefix.size());
++		if (name.empty() || name.size() > 255 || name.front() == '.' ||
++		    name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") !=
++		        std::string_view::npos)
++			return "invalid-argument";
++		if (!surface || surface->w <= 0 || surface->h <= 0 ||
++		    static_cast<uint64_t>(surface->w) * static_cast<uint64_t>(surface->h) > 64 * 1024 * 1024)
++			return "operation-failed";
++
++		const int fd = openat(_directory, name.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++		if (fd < 0)
++			return errno == EEXIST || errno == ELOOP ? "invalid-argument" : "operation-failed";
++		const bool saved = saveBMP(surface, fd);
++		const int closed = close(fd);
++		if (saved && closed == 0)
++			return nullptr;
++
++		unlinkat(_directory, name.data(), 0);
++		return "operation-failed";
++	}
++
++	const char* Control::startTyping(int64_t id, const char* text)
++	{
++		if (_typing)
++			return "busy";
++		if (!text || !*text || strlen(text) > MaxScalars * 4)
++			return "invalid-argument";
++		std::vector<WCHAR> units(MaxScalars * 2 + 1);
++		ScopeGuard clearUnits([&]() { SecureZeroMemory(units.data(), units.size() * sizeof(WCHAR)); });
++		const auto length = ConvertUtf8ToWChar(text, units.data(), units.size());
++		if (length <= 0)
++			return "invalid-argument";
++
++		size_t scalars = 0;
++		for (SSIZE_T i = 0; i < length && units[static_cast<size_t>(i)] != 0; ++i)
++		{
++			if (highSurrogate(units[static_cast<size_t>(i)]))
++				++i;
++			++scalars;
++		}
++		if (scalars > MaxScalars)
++			return "invalid-argument";
++
++		units.resize(static_cast<size_t>(length));
++		if (units.back() == 0)
++			units.pop_back();
++		_typing.emplace(Typing{ id, std::move(units), 0, SDL_GetTicks() });
++		return nullptr;
++	}
++
++	void Control::sendNextScalar(rdpContext* context, bool connected)
++	{
++		if (!connected || freerdp_shall_disconnect_context(context) ||
++		    !freerdp_is_active_state(context) ||
++		    freerdp_settings_get_bool(context->settings, FreeRDP_SuspendInput))
++		{
++			cancelTyping("not-connected");
++			return;
++		}
++
++		auto& text = *_typing;
++		auto* input = context->input;
++		const auto unit = text.units[text.offset++];
++		bool ok = true;
++		if (unit == '\n' || unit == '\r' || unit == '\t')
++		{
++			if (unit == '\r' && text.offset < text.units.size() && text.units[text.offset] == '\n')
++				++text.offset;
++			const UINT32 key = unit == '\t' ? RDP_SCANCODE_TAB : RDP_SCANCODE_RETURN;
++			ok = freerdp_input_send_private_keyboard_event_ex(input, TRUE, key) &&
++			     freerdp_input_send_private_keyboard_event_ex(input, FALSE, key);
++		}
++		else
++		{
++			const bool pair = highSurrogate(unit) && text.offset < text.units.size();
++			const WCHAR low = pair ? text.units[text.offset++] : 0;
++			ok = freerdp_input_send_private_unicode_keyboard_event(input, 0, unit);
++			if (ok && pair)
++				ok = freerdp_input_send_private_unicode_keyboard_event(input, 0, low);
++			ok = freerdp_input_send_private_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, unit) && ok;
++			if (pair)
++				ok = freerdp_input_send_private_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, low) && ok;
++		}
++		if (!ok || text.offset == text.units.size())
++		{
++			const auto id = text.id;
++			cancelTyping(nullptr);
++			reply(id, ok ? nullptr : "operation-failed");
++			return;
++		}
++		text.nextTick = SDL_GetTicks() + ScalarIntervalMs;
++	}
++
++	void Control::cancelTyping(const char* error)
++	{
++		if (!_typing)
++			return;
++		const auto id = _typing->id;
++		SecureZeroMemory(_typing->units.data(), _typing->units.size() * sizeof(WCHAR));
++		_typing.reset();
++		if (error)
++			reply(id, error);
++	}
++} // namespace soleil
+diff --git a/client/SDL/SDL3/soleil_control.hpp b/client/SDL/SDL3/soleil_control.hpp
+new file mode 100644
+index 000000000000..cc77412dfc6d
+--- /dev/null
++++ b/client/SDL/SDL3/soleil_control.hpp
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef SDL3_SOLEIL_CONTROL_HPP
++#define SDL3_SOLEIL_CONTROL_HPP
++
++#include <atomic>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <SDL3/SDL.h>
++#include <freerdp/freerdp.h>
++#include <winpr/wtypes.h>
++
++namespace soleil
++{
++	class Control
++	{
++	  public:
++		Control() = default;
++		Control(const Control&) = delete;
++		Control& operator=(const Control&) = delete;
++		~Control();
++
++		void connectToParent();
++		void closeChannel();
++		[[nodiscard]] bool active() const;
++		[[nodiscard]] HANDLE event() const;
++		[[nodiscard]] DWORD waitTime() const;
++		void pump(rdpContext* context, SDL_Surface* surface, bool connected, bool readable);
++		void cancelTyping(const char* error);
++
++	  private:
++		void readCommands(rdpContext* context, SDL_Surface* surface, bool connected);
++		void handleLine(rdpContext* context, SDL_Surface* surface, bool connected);
++		void reply(int64_t id, const char* error);
++		[[nodiscard]] const char* saveScreenshot(SDL_Surface* surface, const char* path);
++		[[nodiscard]] const char* startTyping(int64_t id, const char* text);
++		void sendNextScalar(rdpContext* context, bool connected);
++
++		struct Typing
++		{
++			int64_t id = 0;
++			std::vector<WCHAR> units;
++			size_t offset = 0;
++			Uint64 nextTick = 0;
++		};
++
++		std::atomic<bool> _active{ false };
++		int _socket = -1;
++		int _directory = -1;
++		HANDLE _readEvent = nullptr;
++		std::string _directoryPrefix;
++		std::string _line;
++		bool _discardLine = false;
++		std::optional<Typing> _typing;
++	};
++} // namespace soleil
++
++#endif
+diff --git a/include/freerdp/input.h b/include/freerdp/input.h
+index f8779ce23e11..2a06ad2ec315 100644
+--- a/include/freerdp/input.h
++++ b/include/freerdp/input.h
+@@ -115,6 +115,12 @@ extern "C"
+ 	FREERDP_API BOOL freerdp_input_send_unicode_keyboard_event(rdpInput* input, UINT16 flags,
+ 	                                                           UINT16 code);
+ 
++	/* Send control-channel text without dumping its outbound packet payload. */
++	FREERDP_API BOOL freerdp_input_send_private_unicode_keyboard_event(rdpInput* input,
++	                                                                   UINT16 flags, UINT16 code);
++	FREERDP_API BOOL freerdp_input_send_private_keyboard_event_ex(rdpInput* input, BOOL down,
++	                                                              UINT32 rdp_scancode);
++
+ 	FREERDP_API BOOL freerdp_input_send_mouse_event(rdpInput* input, UINT16 flags, UINT16 x,
+ 	                                                UINT16 y);
+ 
+diff --git a/libfreerdp/core/input.c b/libfreerdp/core/input.c
+index f4d68ab2ada7..a22cc7e9ab69 100644
+--- a/libfreerdp/core/input.c
++++ b/libfreerdp/core/input.c
+@@ -29,6 +29,7 @@
+ #include "message.h"
+ 
+ #include "input.h"
++#include "transport.h"
+ 
+ #define TAG FREERDP_TAG("core")
+ 
+@@ -1106,6 +1107,28 @@ BOOL freerdp_input_send_unicode_keyboard_event(rdpInput* input, UINT16 flags, UI
+ 	                            IFCALLRESULT(TRUE, input->UnicodeKeyboardEvent, input, flags, code));
+ }
+ 
++BOOL freerdp_input_send_private_unicode_keyboard_event(rdpInput* input, UINT16 flags, UINT16 code)
++{
++	if (!input || !input->context || !input->context->rdp || !input->context->rdp->transport)
++		return FALSE;
++	rdpTransport* transport = input->context->rdp->transport;
++	const BOOL previous = transport_begin_private_input(transport);
++	const BOOL status = freerdp_input_send_unicode_keyboard_event(input, flags, code);
++	transport_end_private_input(transport, previous);
++	return status;
++}
++
++BOOL freerdp_input_send_private_keyboard_event_ex(rdpInput* input, BOOL down, UINT32 rdp_scancode)
++{
++	if (!input || !input->context || !input->context->rdp || !input->context->rdp->transport)
++		return FALSE;
++	rdpTransport* transport = input->context->rdp->transport;
++	const BOOL previous = transport_begin_private_input(transport);
++	const BOOL status = freerdp_input_send_keyboard_event_ex(input, down, FALSE, rdp_scancode);
++	transport_end_private_input(transport, previous);
++	return status;
++}
++
+ BOOL freerdp_input_send_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
+ {
+ 	if (!input || !input->context)
+diff --git a/libfreerdp/core/transport.c b/libfreerdp/core/transport.c
+index a6afc48a55f7..0a938f11eb67 100644
+--- a/libfreerdp/core/transport.c
++++ b/libfreerdp/core/transport.c
+@@ -89,6 +89,7 @@ struct rdp_transport
+ 	CRITICAL_SECTION ReadLock;
+ 	BOOL haveWriteLock;
+ 	CRITICAL_SECTION WriteLock;
++	BOOL privateInput;
+ 	UINT64 written;
+ 	HANDLE rereadEvent;
+ 	BOOL haveMoreBytesToRead;
+@@ -1205,6 +1206,21 @@ int transport_write(rdpTransport* transport, wStream* s)
+ 	return IFCALLRESULT(-1, transport->io.WritePdu, transport, s);
+ }
+ 
++BOOL transport_begin_private_input(rdpTransport* transport)
++{
++	/* A recursive critical section keeps other writers traceable. */
++	EnterCriticalSection(&transport->WriteLock);
++	const BOOL previous = transport->privateInput;
++	transport->privateInput = TRUE;
++	return previous;
++}
++
++void transport_end_private_input(rdpTransport* transport, BOOL previous)
++{
++	transport->privateInput = previous;
++	LeaveCriticalSection(&transport->WriteLock);
++}
++
+ static int transport_default_write(rdpTransport* transport, wStream* s)
+ {
+ 	int status = -1;
+@@ -1234,7 +1250,8 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
+ 		if (length > 0)
+ 		{
+ 			rdp->outBytes += length;
+-			WLog_Packet(transport->log, WLOG_TRACE, Stream_Buffer(s), length, WLOG_PACKET_OUTBOUND);
++			if (!transport->privateInput)
++				WLog_Packet(transport->log, WLOG_TRACE, Stream_Buffer(s), length, WLOG_PACKET_OUTBOUND);
+ 		}
+ 
+ 		while (length > 0)
+diff --git a/libfreerdp/core/transport.h b/libfreerdp/core/transport.h
+index 469e237b60cf..9a995800955c 100644
+--- a/libfreerdp/core/transport.h
++++ b/libfreerdp/core/transport.h
+@@ -133,6 +133,8 @@ FREERDP_LOCAL int transport_read_pdu(rdpTransport* transport, wStream* s);
+ 
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL int transport_write(rdpTransport* transport, wStream* s);
++FREERDP_LOCAL BOOL transport_begin_private_input(rdpTransport* transport);
++FREERDP_LOCAL void transport_end_private_input(rdpTransport* transport, BOOL previous);
+ 
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL transport_get_public_key(rdpTransport* transport, const BYTE** data,
+diff --git a/winpr/libwinpr/CMakeLists.txt b/winpr/libwinpr/CMakeLists.txt
+index 89ca4dd7ef86..28d9c0df81c4 100644
+--- a/winpr/libwinpr/CMakeLists.txt
++++ b/winpr/libwinpr/CMakeLists.txt
+@@ -19,6 +19,11 @@ include(CheckFunctionExists)
+ include(JsonDetect)
+ include(PackageConfigDependencies)
+ 
++# The macOS SDL3 control channel uses the same JSON backend as WinPR.
++if(APPLE AND TARGET jansson::jansson)
++  set_property(TARGET jansson::jansson PROPERTY IMPORTED_GLOBAL TRUE)
++endif()
++
+ set(WINPR_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+ set(WINPR_SRCS "")
+ set(WINPR_LIBS_PRIVATE "")

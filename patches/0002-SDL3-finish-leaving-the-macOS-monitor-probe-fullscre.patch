@@ -1,0 +1,51 @@
+From 804acad474bdc56b627a550ebb404047843707dd Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 13:18:09 +0800
+Subject: [PATCH 002/100] SDL3: finish leaving the macOS monitor probe
+ fullscreen Space
+
+---
+ client/SDL/SDL3/sdl_window.cpp | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index c6260e73f34e..490fc3573326 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -857,12 +857,26 @@ static SDL_Window* createDummy(SDL_DisplayID id)
+ 	return window;
+ }
+ 
++static void destroyDummy(SDL_Window* window)
++{
++#if defined(SDL_PLATFORM_MACOS)
++	/* Let Cocoa finish leaving the probe's fullscreen Space before the session
++	 * window requests fullscreen. Destroying the probe skips that wait in SDL. */
++	if ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0)
++	{
++		std::ignore = SDL_SetWindowFullscreen(window, false);
++		std::ignore = SDL_SyncWindow(window);
++	}
++#endif
++	SDL_DestroyWindow(window);
++}
++
+ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ {
+ 	if (sdl::utils::isWaylandDriver() || sdl::utils::isX11Driver())
+ 		return queryDisplay(id, forceAsPrimary);
+ 
+-	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), SDL_DestroyWindow);
++	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), destroyDummy);
+ 	if (!window)
+ 		return {};
+ 
+@@ -881,7 +895,7 @@ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ 
+ SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
+ {
+-	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), SDL_DestroyWindow);
++	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), destroyDummy);
+ 	if (!window)
+ 		return {};
+ 

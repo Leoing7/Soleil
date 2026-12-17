@@ -1,0 +1,298 @@
+From 63d3088187b30831e0a7c82e9f019cbc96bbad51 Mon Sep 17 00:00:00 2001
+From: Leoing7 <134664566+Leoing7@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:17:04 +0800
+Subject: [PATCH 028/100] Report bounded RemoteApp window state and AppID
+
+---
+ client/SDL/SDL3/sdl_rail.cpp        | 128 +++++++++++++++++++++++++++-
+ client/SDL/SDL3/sdl_rail.hpp        |  14 +++
+ client/SDL/SDL3/sdl_rail_window.cpp |  41 +++++++++
+ client/SDL/SDL3/sdl_rail_window.hpp |   9 ++
+ 4 files changed, 189 insertions(+), 3 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_rail.cpp b/client/SDL/SDL3/sdl_rail.cpp
+index 53f8dfda7a63..21eceef30e90 100644
+--- a/client/SDL/SDL3/sdl_rail.cpp
++++ b/client/SDL/SDL3/sdl_rail.cpp
+@@ -43,6 +43,10 @@
+ #endif
+ #include "sdl_utils.hpp"
+ #include "soleil_rail.hpp"
++#if defined(WITH_SOLEIL_CONTROL)
++#include <jansson.h>
++#include "soleil_control.hpp"
++#endif
+ 
+ #define TAG CLIENT_TAG("sdl.rail")
+ 
+@@ -453,6 +457,9 @@ SdlRailWindow* SdlRail::addWindow(uint64_t id, const SDL_Rect& rect)
+ 	{
+ 		WLog_DBG(TAG, "window recreate id=0x%08" PRIx32 " reused a deleted entry",
+ 		         static_cast<uint32_t>(id));
++#if defined(WITH_SOLEIL_CONTROL)
++		closeDockWindow(id);
++#endif
+ 		_deadWindows.insert(_windows.extract(it));
+ 	}
+ 	/* emplace is a no-op if the id already exists; either way first->second is the window. */
+@@ -604,7 +611,20 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
+ 
+ 	/* Erase deleted windows; their SDL windows are gone already. */
+ 	for (auto it = _windows.begin(); it != _windows.end();)
+-		it = it->second.isDeleted() ? _windows.erase(it) : std::next(it);
++	{
++		if (it->second.isDeleted())
++		{
++#if defined(WITH_SOLEIL_CONTROL)
++			closeDockWindow(it->first);
++#endif
++			it = _windows.erase(it);
++		}
++		else
++			++it;
++	}
++#if defined(WITH_SOLEIL_CONTROL)
++	publishDockWindows();
++#endif
+ 	/* Windows displaced by a same-id recreate (addWindow) also die here, on the main thread. */
+ 	_deadWindows.clear();
+ 
+@@ -1016,7 +1036,12 @@ bool SdlRail::executeStartProgram()
+ 	    freerdp_settings_get_string(settings, FreeRDP_ShellWorkingDirectory);
+ 	WLog_DBG(TAG, "opening '%s'", exec.RemoteApplicationProgram ? exec.RemoteApplicationProgram : "");
+ 	if (_rail && _rail->ClientExecute && (_rail->ClientExecute(_rail, &exec) == CHANNEL_RC_OK))
++	{
++#if defined(WITH_SOLEIL_CONTROL)
++		soleil::emit("\"type\":\"rail-launch-sent\"");
++#endif
+ 		return true;
++	}
+ 	WLog_ERR(TAG, "RemoteApp exec could not be sent");
+ 	freerdp_abort_connect_context(_context->context());
+ 	return false;
+@@ -1052,6 +1077,9 @@ bool SdlRail::init(RailClientContext* rail)
+ 	rail->custom = this;
+ 	rail->ServerExecuteResult = SdlRail::server_execute_result;
+ 	rail->ServerGetAppIdResponse = SdlRail::server_app_id;
++#if defined(WITH_SOLEIL_CONTROL)
++	rail->ServerGetAppidResponseExtended = SdlRail::server_app_id_extended;
++#endif
+ 	/* ServerSystemParam not implemented: the server only sends screensaver state here. */
+ 	rail->ServerLocalMoveSize = SdlRail::server_local_move_size;
+ 	rail->ServerMinMaxInfo = SdlRail::server_min_max_info;
+@@ -1146,8 +1174,13 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
+ 	/* Mark windows for main-thread teardown. */
+ 	WLog_DBG(TAG, "RAIL channel uninit, marking %zu windows for main-thread teardown",
+ 	         _windows.size());
+-	for (auto& kv : _windows)
+-		kv.second.markDeleted();
++	for (auto& [id, window] : _windows)
++	{
++		window.markDeleted();
++#if defined(WITH_SOLEIL_CONTROL)
++		closeDockWindow(id);
++#endif
++	}
+ 	_rail = nullptr;
+ 	_enabled = false;
+ 	/* The next connection logs on again: hold its logon desktop back too. */
+@@ -1213,6 +1246,95 @@ UINT SdlRail::server_app_id(RailClientContext* context, const RAIL_GET_APPID_RES
+ 	return CHANNEL_RC_OK;
+ }
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++UINT SdlRail::server_app_id_extended(RailClientContext* context, const RAIL_GET_APPID_RESP_EX* response)
++{
++	auto* rail = static_cast<SdlRail*>(context->custom);
++	if (!rail)
++		return CHANNEL_RC_OK;
++	std::unique_lock lock(rail->_windowsLock);
++	if (auto* window = rail->getWindow(response->windowID))
++	{
++		if (char* app = ConvertWCharToUtf8Alloc(response->applicationID, nullptr))
++		{
++			if (*app && window->appId().empty())
++				window->setAppId(app);
++			free(app);
++		}
++		if (char* image = ConvertWCharToUtf8Alloc(response->processImageName, nullptr))
++		{
++			window->setImageName(image);
++			free(image);
++		}
++	}
++	if (rail->_startPending && rail->takePendingStart(false))
++		std::ignore = rail->executeStartProgram();
++	(void)sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++	return CHANNEL_RC_OK;
++}
++
++void SdlRail::closeDockWindow(uint64_t id)
++{
++	if (_dockWindows.erase(id))
++		soleil::emit("\"type\":\"rail-window-closed\",\"id\":" + std::to_string(id));
++}
++
++void SdlRail::publishDockWindows()
++{
++	const auto now = SDL_GetTicks();
++	if (!soleil::eventsEnabled())
++		return;
++	if (now < _dockLastPublish + 100)
++	{
++		if (!_dockPublishPending)
++			_dockPublishPending = sdl_push_update_after(static_cast<Uint32>(_dockLastPublish + 100 - now));
++		return;
++	}
++	_dockPublishPending = false;
++	_dockLastPublish = now;
++	for (const auto& [id, window] : _windows)
++	{
++		if (window.isPopup() || !window.activatable())
++			continue;
++		if (_dockWindows.count(id) == 0 && _dockWindows.size() >= 128)
++			continue;
++		const auto title = window.title();
++		const auto app = window.appId();
++		const auto& image = window.imageName();
++		json_t* event = json_pack("{s:s,s:I,s:I,s:s,s:s,s:s,s:b}",
++		                         "type", "rail-window", "id", static_cast<json_int_t>(id),
++		                         "owner", static_cast<json_int_t>(window.owner()),
++		                         "appID", app.size() <= 1024 ? app.c_str() : "",
++		                         "image", image.size() <= 1024 ? image.c_str() : "",
++		                         "title", title.size() <= 2048 ? title.c_str() : "",
++		                         "visible", window.visible());
++		if (!event)
++			continue;
++		char* json = json_dumps(event, JSON_COMPACT);
++		json_decref(event);
++		if (!json)
++			continue;
++		const std::string state(json + 1, std::strlen(json) - 2);
++		free(json);
++		auto& sent = _dockWindows[id];
++		if (sent.lastState != state)
++		{
++			sent.lastState = state;
++			soleil::emit(state);
++		}
++		if (!sent.sentIcon)
++		{
++			const auto icon = window.dockIcon();
++			if (!icon.empty())
++			{
++				sent.sentIcon = true;
++				soleil::emit("\"type\":\"rail-window-icon\",\"id\":" + std::to_string(id) + "," + icon);
++			}
++		}
++	}
++}
++#endif
++
+ UINT SdlRail::server_execute_result(RailClientContext* context,
+                                     const RAIL_EXEC_RESULT_ORDER* execResult)
+ {
+diff --git a/client/SDL/SDL3/sdl_rail.hpp b/client/SDL/SDL3/sdl_rail.hpp
+index a831cb1609b1..2e0087304c24 100644
+--- a/client/SDL/SDL3/sdl_rail.hpp
++++ b/client/SDL/SDL3/sdl_rail.hpp
+@@ -191,6 +191,20 @@ class SdlRail
+ 	/* --- RAIL server callbacks (static, dispatched to the instance) --- */
+ 	/* Click-through probe (soleil_rail_clickthrough_mac): see SdlRailWindow::hitAt. */
+ 	static int hitProbe(void* userdata, SDL_WindowID id, float x, float y);
++#if defined(WITH_SOLEIL_CONTROL)
++	static UINT server_app_id_extended(RailClientContext* context, const RAIL_GET_APPID_RESP_EX* response);
++	void publishDockWindows();
++	void closeDockWindow(uint64_t id);
++	struct DockWindowEvent
++	{
++		std::string lastState;
++		bool sentIcon = false;
++	};
++	std::map<uint64_t, DockWindowEvent> _dockWindows;
++	Uint64 _dockLastPublish = 0;
++	bool _dockPublishPending = false;
++
++#endif
+ 	static UINT server_app_id(RailClientContext* context,
+ 	                          const RAIL_GET_APPID_RESP_ORDER* response);
+ 	static UINT server_execute_result(RailClientContext* context,
+diff --git a/client/SDL/SDL3/sdl_rail_window.cpp b/client/SDL/SDL3/sdl_rail_window.cpp
+index 5b43085e7b67..031078fea74d 100644
+--- a/client/SDL/SDL3/sdl_rail_window.cpp
++++ b/client/SDL/SDL3/sdl_rail_window.cpp
+@@ -688,6 +688,47 @@ void SdlRailWindow::setTitle(const std::string& title)
+ 	_titleDirty = true;
+ }
+ 
++#if defined(WITH_SOLEIL_CONTROL)
++std::string SdlRailWindow::title() const
++{
++	std::unique_lock lock(_gfxLock);
++	return _title;
++}
++
++void SdlRailWindow::setImageName(std::string imageName)
++{
++	_imageName = std::move(imageName);
++}
++
++std::string SdlRailWindow::dockIcon() const
++{
++	std::unique_lock lock(_gfxLock);
++	if (_icon.bgra.empty())
++		return {};
++	const int width = std::min<int>(_icon.w, 64);
++	const int height = std::min<int>(_icon.h, 64);
++	std::string result;
++	result.reserve(static_cast<size_t>(width * height * 8));
++	constexpr char digits[] = "0123456789abcdef";
++	for (int y = 0; y < height; ++y)
++	{
++		for (int x = 0; x < width; ++x)
++		{
++			const auto offset = static_cast<size_t>(y * _icon.h / height * _icon.w +
++			                                        x * _icon.w / width) * 4;
++			for (size_t channel = 0; channel < 4; ++channel)
++			{
++				const auto value = _icon.bgra[offset + channel];
++				result += digits[value >> 4];
++				result += digits[value & 15];
++			}
++		}
++	}
++	return "\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) +
++	       ",\"bgra\":\"" + result + "\"";
++}
++#endif
++
+ void SdlRailWindow::setAppId(const std::string& appId)
+ {
+ 	std::unique_lock lock(_gfxLock);
+diff --git a/client/SDL/SDL3/sdl_rail_window.hpp b/client/SDL/SDL3/sdl_rail_window.hpp
+index 320546ebf541..9f201f45e3b4 100644
+--- a/client/SDL/SDL3/sdl_rail_window.hpp
++++ b/client/SDL/SDL3/sdl_rail_window.hpp
+@@ -149,6 +149,12 @@ class SdlRailWindow
+ 
+ 	void setStyle(uint32_t style, uint32_t exStyle);
+ 	void setTitle(const std::string& title);
++#if defined(WITH_SOLEIL_CONTROL)
++	[[nodiscard]] std::string title() const;
++	void setImageName(std::string imageName);
++	[[nodiscard]] const std::string& imageName() const { return _imageName; }
++	[[nodiscard]] std::string dockIcon() const;
++#endif
+ 	/* Application ID reported by the server (RAIL Get AppID); used as the window's app_id. */
+ 	void setAppId(const std::string& appId);
+ 	[[nodiscard]] std::string appId() const; /* empty until the server answers */
+@@ -302,6 +308,9 @@ class SdlRailWindow
+ 	StateSync _maxState;           /* maximize sync */
+ 	StateSync _minState;           /* minimize sync */
+ 	std::string _title = "RdpRailWindow";
++#if defined(WITH_SOLEIL_CONTROL)
++	std::string _imageName; /* guarded by SdlRail's windows lock */
++#endif
+ 	SdlRailIcon _icon;
+ 	bool _iconDirty = false;
+ 	bool _visible = false;

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Apple macOS 824x824 continuous-curvature squircle (r=185) -->
+    <path id="squircle" d="M 382.80,100 L 641.20,100 C 722.63,100 763.34,100 800.06,112.12 C 855.03,128.72 895.28,168.97 911.88,223.94 C 924,260.66 924,301.37 924,382.80 L 924,641.20 C 924,722.63 924,763.34 911.88,800.06 C 895.28,855.03 855.03,895.28 800.06,911.88 C 763.34,924 722.63,924 641.20,924 L 382.80,924 C 301.37,924 260.66,924 223.94,911.88 C 168.97,895.28 128.72,855.03 112.12,800.06 C 100,763.34 100,722.63 100,641.20 L 100,382.80 C 100,301.37 100,260.66 112.12,223.94 C 128.72,168.97 168.97,128.72 223.94,112.12 C 260.66,100 301.37,100 382.80,100 Z"/>
+
+    <!-- Subtle macOS icon drop shadow inside 100px margin -->
+    <filter id="icon-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#050D1A" flood-opacity="0.30"/>
+    </filter>
+
+    <!-- Sky background gradient -->
+    <linearGradient id="sky-bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#2D72DE"/>
+      <stop offset="55%" stop-color="#1449A8"/>
+      <stop offset="100%" stop-color="#123A8A"/>
+    </linearGradient>
+
+    <!-- Below horizon inside window -->
+    <linearGradient id="below-horizon" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F2C5C"/>
+      <stop offset="100%" stop-color="#0B224A"/>
+    </linearGradient>
+
+    <!-- Sun disc gradient -->
+    <linearGradient id="sun-grad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFC857"/>
+      <stop offset="100%" stop-color="#FF9F1C"/>
+    </linearGradient>
+
+    <!-- Window interior clip -->
+    <clipPath id="window-clip">
+      <rect x="224" y="260" width="576" height="488" rx="68" ry="68"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base squircle with macOS shadow -->
+  <use href="#squircle" fill="url(#sky-bg)" filter="url(#icon-shadow)"/>
+
+  <!-- Window interior (no sun-glow for clean contrast) -->
+  <g clip-path="url(#window-clip)">
+    <rect x="224" y="260" width="576" height="360" fill="#2D72DE" fill-opacity="0.18"/>
+
+    <!-- Solid sun disc (r=154, rising ~2/3 above horizon at y=620) -->
+    <circle cx="512" cy="574" r="154" fill="url(#sun-grad)"/>
+
+    <!-- Below horizon -->
+    <rect x="224" y="620" width="576" height="128" fill="url(#below-horizon)"/>
+
+    <!-- Subtle horizon divider -->
+    <line x1="224" y1="620" x2="800" y2="620" stroke="#F4F7FB" stroke-opacity="0.32" stroke-width="6"/>
+  </g>
+
+  <!-- Solid macwindow titlebar + frame grouped at 0.92 opacity -->
+  <g opacity="0.92">
+    <g clip-path="url(#window-clip)">
+      <rect x="224" y="260" width="576" height="92" fill="#F4F7FB"/>
+      <circle cx="304" cy="316" r="11" fill="#1C54B5" fill-opacity="0.82"/>
+      <circle cx="344" cy="316" r="11" fill="#1C54B5" fill-opacity="0.82"/>
+      <circle cx="384" cy="316" r="11" fill="#1C54B5" fill-opacity="0.82"/>
+    </g>
+    <rect x="224" y="260" width="576" height="488" rx="68" ry="68"
+          fill="none" stroke="#F4F7FB" stroke-width="44"/>
+  </g>
+</svg>

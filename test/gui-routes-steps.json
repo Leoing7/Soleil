@@ -1,0 +1,21 @@
+[
+ {
+  "nav": "routes",
+  "shot": "routes-01-page",
+  "js": "const q = (s, r = document) => r.querySelector(s); const pause = (ms) => new Promise((r) => setTimeout(r, ms));\nconst until = async (f, m) => { for (let i = 0; i < 200; i++) { const v = await f(); if (v) return v; await pause(50); } throw new Error(m); };\ntry {\n  await until(() => q('.page-routes .route-t tbody tr'), '路由表未加载：' + (q('.page-routes .empty')?.textContent || ''));\n  const sub = q('.page-routes .page-sub').textContent;\n  if (!/本机 · (macOS|Windows|Linux)/.test(sub)) throw new Error('副标题不对：' + sub);\n  const rows = document.querySelectorAll('.page-routes .route-t tbody tr').length;\n  if (!q('.page-routes .route-t .badge.accent')) throw new Error('默认路由没有标记');\n  if (!q('.page-routes .nav-item, .nav-item[aria-current=\"page\"]')?.textContent.includes('路由') && !document.querySelector('.nav-item[aria-current=\"page\"]')?.textContent.includes('路由')) throw new Error('侧栏未选中路由');\n  return 'G 路由页读取本机路由表 ' + rows + ' 条（' + sub + '）'; } catch (e) { console.error('REGRESSION G 路由页: ' + e.message); }"
+ },
+ {
+  "shot": "routes-02-local-rows",
+  "js": "const q = (s, r = document) => r.querySelector(s); const pause = (ms) => new Promise((r) => setTimeout(r, ms));\ntry {\n  const count = () => document.querySelectorAll('.page-routes .route-t tbody tr').length;\n  const before = count();\n  const box = [...document.querySelectorAll('.page-routes .route-bar input[type=\"checkbox\"]')][0];\n  box.click();\n  await pause(150);\n  const all = count();\n  if (all < before) throw new Error('显示本地路由后行数变少 ' + before + ' -> ' + all);\n  const search = q('.page-routes .route-bar input[type=\"search\"]');\n  search.value = 'zzz-no-such-route';\n  search.dispatchEvent(new Event('input'));\n  await pause(100);\n  if (!q('.page-routes .route-empty')?.textContent.includes('没有匹配')) throw new Error('搜索无结果时没有提示');\n  search.value = '';\n  search.dispatchEvent(new Event('input'));\n  [...document.querySelectorAll('.page-routes .route-bar .seg button')].find((b) => b.textContent === 'IPv6').click();\n  await pause(100);\n  const v6 = [...document.querySelectorAll('.page-routes .route-t tbody tr td:first-child')].map((td) => td.textContent);\n  if (v6.some((t) => !t.includes(':'))) throw new Error('IPv6 筛选混入 IPv4');\n  [...document.querySelectorAll('.page-routes .route-bar .seg button')].find((b) => b.textContent === '全部').click();\n  return 'G 本地路由开关、搜索和 IPv6 筛选正常（' + before + ' -> ' + all + ' 条）'; } catch (e) { console.error('REGRESSION G 路由筛选: ' + e.message); }"
+ },
+ {
+  "shot": "routes-03-add-dialog",
+  "js": "const q = (s, r = document) => r.querySelector(s); const pause = (ms) => new Promise((r) => setTimeout(r, ms));\nconst until = async (f, m) => { for (let i = 0; i < 100; i++) { const v = await f(); if (v) return v; await pause(50); } throw new Error(m); };\nconst btnIn = (r, label) => [...r.querySelectorAll('button')].find((b) => b.textContent.trim() === label);\ntry {\n  btnIn(q('.page-routes'), '新增路由').click();\n  const box = await until(() => q('.modal'), '未打开新增路由');\n  const fw = box.querySelector('input[type=\"checkbox\"]');\n  const mac = window.deck.platform === 'darwin';\n  if (mac && !fw.disabled) throw new Error('macOS 上防火墙选项应不可用');\n  if (!mac && (fw.disabled || !fw.checked)) throw new Error('防火墙选项应默认勾选');\n  btnIn(box, '添加').click();\n  await pause(300);\n  if (!q('.modal')) throw new Error('空表单提交后弹窗关闭了');\n  return 'G 新增路由弹窗：防火墙选项按系统显示，空表单不提交'; } catch (e) { console.error('REGRESSION G 新增路由弹窗: ' + e.message); }"
+ },
+ {
+  "js": "const q = (s, r = document) => r.querySelector(s); const pause = (ms) => new Promise((r) => setTimeout(r, ms));\nconst btnIn = (r, label) => [...r.querySelectorAll('button')].find((b) => b.textContent.trim() === label);\ntry { btnIn(q('.modal'), '取消').click(); await pause(200); if (q('.modal')) throw new Error('弹窗未关闭'); return 'G 取消关闭弹窗'; } catch (e) { console.error('REGRESSION G 关闭弹窗: ' + e.message); }"
+ },
+ {
+  "quit": true
+ }
+]

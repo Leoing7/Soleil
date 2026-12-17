@@ -1,0 +1,24 @@
+.lock-body {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 16px;
+}
+.lock-card {
+  display: grid;
+  gap: 14px;
+  width: min(100%, 365px);
+  padding: 20px;
+}
+.lock-card h1 { margin: 0; font-size: 20px; }
+#lock-message { margin: 0; min-height: 1.2em; color: var(--red); }
+#lock-quit { justify-self: start; }
+
+.lock-card.lock-revealing { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .lock-card.lock-revealing { animation: lock-reveal 160ms var(--ease-spring) both; }
+}
+@keyframes lock-reveal {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(1.03); }
+}

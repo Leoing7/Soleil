@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'">
+  <title>Soleil 已锁定</title>
+  <script src="js/theme-init.js"></script>
+  <link rel="stylesheet" href="styles/base.css">
+  <link rel="stylesheet" href="styles/surfaces.css">
+  <link rel="stylesheet" href="styles/app-lock.css">
+  <link rel="stylesheet" href="styles/motion.css">
+  <link rel="stylesheet" href="styles/glass.css">
+</head>
+<body class="lock-body">
+  <main class="card lock-card">
+    <h1>Soleil 已锁定</h1>
+    <form class="form" id="unlock">
+      <label class="form" for="lock-password">解锁密码
+        <input class="input" type="password" id="lock-password" maxlength="1024" autocomplete="off" aria-describedby="lock-message" required autofocus>
+      </label>
+      <p class="err" role="status" id="lock-message"></p>
+      <div class="row">
+        <button class="btn primary" type="submit">解锁</button>
+        <button class="btn hidden" type="button" id="lock-touch">使用 Touch ID</button>
+      </div>
+    </form>
+    <button class="btn" type="button" id="lock-quit">退出 Soleil</button>
+  </main>
+  <script type="module" src="js/lock-screen.js"></script>
+</body>
+</html>

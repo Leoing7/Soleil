@@ -1,0 +1,16 @@
+/* Routes page: rule cards and the routing table */
+.route-rule .avatar { background: var(--bg-input); color: var(--accent); }
+.route-rule .item-title .muted { font-size: 12.5px; }
+.route-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.route-bar input[type="search"] { flex: 1 1 220px; min-width: 160px; }
+.route-bar .check { margin: 0; }
+.route-scroll { overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-card); }
+.route-t { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.route-t th { text-align: left; font-weight: 500; color: var(--text-3); padding: 6px 10px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg-card); font-size: 12px; white-space: nowrap; }
+.route-t td { padding: 5px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; user-select: text; white-space: nowrap; }
+.route-t tr:last-child td { border-bottom: 0; }
+.route-t td .badge { margin-left: 6px; }
+.route-t .num { text-align: right; font-variant-numeric: tabular-nums; }
+.route-t th:nth-child(4) { text-align: right; }
+.route-empty { padding: 16px 2px; }
+.route-error { margin-top: 12px; }

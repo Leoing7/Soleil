@@ -1,0 +1,8 @@
+node_modules/
+release/
+dist/
+gui-smoke-out/
+*.log
+.DS_Store
+gui-v4-out/
+

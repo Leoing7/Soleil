@@ -1,0 +1,143 @@
+.modal.wide.rdp-dialog { width: 900px; }
+.rdp-panel { display: grid; gap: 14px; }
+.rdp-panel [hidden] { display: none; }
+.rdp-header.card {
+  display: grid;
+  gap: 13px;
+  padding: 14px;
+  background: var(--bg-side);
+}
+.rdp-header-top, .rdp-host, .rdp-labels, .rdp-actions, .rdp-bridge,
+.rdp-toolbar, .rdp-app-title, .rdp-app-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rdp-header-top, .rdp-toolbar { justify-content: space-between; flex-wrap: wrap; }
+.rdp-host { align-items: flex-start; min-width: 0; }
+.rdp-host h3, .rdp-guide h3 { font-size: 15px; line-height: 1.4; margin: 0 0 6px; }
+.rdp-host h3 { overflow-wrap: anywhere; }
+.rdp-guide h3:only-child { margin-bottom: 0; }
+.rdp-host-icon, .rdp-initial {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  font-weight: 600;
+  font-size: 16px;
+}
+.rdp-labels, .rdp-actions, .rdp-app-title, .rdp-app-actions { flex-wrap: wrap; }
+.rdp-actions, .rdp-app-actions { justify-content: flex-end; }
+.rdp-status {
+  border-radius: var(--radius-sm);
+  background: var(--bg-active);
+  color: var(--text-2);
+  padding: 3px 7px;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.rdp-status.ready { background: var(--green-soft); color: var(--green); }
+.rdp-status.pending { background: var(--amber-soft); color: var(--warning-ink); }
+.rdp-port, .rdp-endpoint { font-family: var(--font-mono); font-size: 11px; color: var(--text-2); }
+.rdp-bridge {
+  flex-wrap: wrap;
+  min-height: 31px;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text-3);
+}
+.rdp-bridge-title { color: var(--text-2); font-weight: 600; }
+.rdp-bridge .btn { margin-left: auto; }
+.rdp-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.rdp-guide-text { min-width: 0; overflow-wrap: anywhere; }
+.rdp-guide ul, .rdp-change-list {
+  margin: 0;
+  padding-inline-start: 19px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.rdp-apps { display: grid; gap: 9px; }
+.rdp-toolbar input { flex: 1 1 220px; width: auto; min-width: 150px; }
+.rdp-list {
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  max-height: min(39vh, 470px);
+  overflow: auto;
+}
+.rdp-app {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 11px;
+  min-width: 0;
+}
+.rdp-app + .rdp-app { border-top: 1px solid var(--line); }
+.rdp-app-info { flex: 1 1 180px; min-width: 0; }
+.rdp-app-title { gap: 5px; overflow-wrap: anywhere; }
+.rdp-app-title strong { font-size: 13px; }
+.rdp-app-path, .rdp-note {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+.rdp-app-path, .rdp-app-info .rdp-note {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rdp-app-path { font-family: var(--font-mono); }
+.rdp-app-actions { gap: 3px; }
+.rdp-favorite { min-width: 28px; justify-content: center; font-size: 16px; }
+.rdp-favorite[aria-pressed="true"] { color: var(--accent-hover); }
+.rdp-empty { margin: 0; padding: 18px 12px; color: var(--text-3); }
+.rdp-details {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.rdp-details summary { cursor: pointer; color: var(--text-2); font-weight: 550; }
+.rdp-details p, .rdp-details .rdp-actions { margin: 9px 0 0; }
+.rdp-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.rdp-client-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  margin: 5px 0 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.rdp-form { display: grid; gap: 10px; }
+.rdp-preview { display: grid; gap: 6px; }
+.rdp-form p, .rdp-preview p { margin: 0; }
+.rdp-subheading { font-weight: 600; }
+.rdp-change-path { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.rdp-panel > .rdp-note:empty { display: none; }
+@media (max-width: 640px) {
+  .rdp-toolbar .seg { width: 100%; }
+  .rdp-app { flex-wrap: wrap; }
+  .rdp-app-actions { flex: 1 1 100%; }
+  .rdp-advanced-grid { grid-template-columns: 1fr; }
+}

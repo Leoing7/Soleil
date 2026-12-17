@@ -1,0 +1,26 @@
+[
+  {
+    "nav": "tunnels",
+    "wave5TrafficFixture": true,
+    "js": "const q = (selector, root = document) => root.querySelector(selector);\nconst wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst check = (condition, message) => { if (!condition) throw new Error('V5 T ' + message); };\nconst until = async (read, message) => {\n  for (let i = 0; i < 150; i++) {\n    const value = await read();\n    if (value) return value;\n    await wait(40);\n  }\n  throw new Error('V5 T ' + message);\n};\nconst card = () => q('.page-tunnels [data-tunnel-id=\"t1\"]');\nconst button = (root, label) => {\n  const result = [...root.querySelectorAll('button')].find((node) => node.textContent.trim() === label);\n  check(result && !result.disabled, '缺少可用按钮 ' + label);\n  return result;\n};\nconst theme = async (value) => {\n  await window.deck.invoke('cfg:setSettings', { ui: { theme: value } });\n  await until(() => document.documentElement.dataset.theme === value, '未应用主题 ' + value);\n};\nconst stats = () => q('.item-meta', card() || document)?.textContent || '';\nconst panel = () => q('.modal .tunnel-traffic-panel')?.closest('.modal');\nconst summary = (box) => q('.tunnel-traffic-panel > p', box);\nconst assertTotal = (box) => {\n  const text = summary(box)?.textContent || '';\n  check(text.includes('↑ 1.0 KB') && text.includes('↓ 1.0 KB'), '面板上下行合计应各为 1 KiB，实际 ' + text);\n  const canvas = q('canvas[aria-label=\"隧道上下行流量\"]', box);\n  check(canvas?.getClientRects().length > 0, '流量图未显示');\n};\nconst open = async () => {\n  button(card(), '流量').click();\n  const box = await until(panel, '未打开流量面板');\n  await until(() => summary(box)?.firstElementChild, '流量面板未读取历史');\n  return box;\n};\nconst close = async (box) => {\n  button(box, '关闭').click();\n  await until(() => !box.isConnected, '流量面板未关闭');\n};\nconst cfg = await window.deck.invoke('cfg:get');\nconst listener = cfg.tunnels.find((tunnel) => tunnel.id === 't1');\nconst host = cfg.hosts.find((entry) => entry.id === listener?.hostId);\ncheck(listener?.bindPort > 0 && listener.destHost === '127.0.0.1' && host?.host === '127.0.0.1', '流量夹具必须只用本机回环');\nawait theme('dark');\nawait until(() => card()?.classList.contains('is-running'), '回环隧道未启动');\nawait until(() => stats().includes('↑ 1.0 KB  ↓ 1.0 KB') && stats().includes('累计 1 次'), '卡片未显示回环样本的 1 KiB 双向流量');\nwindow.__v5Traffic = { q, check, until, card, button, stats, panel, summary, assertTotal, open, close, theme };\nreturn 'V5 T 卡片收到一次回环连接的 1 KiB 上下行流量';"
+  },
+  {
+    "shot": "v5t-01-dark-traffic-24h",
+    "js": "const a = window.__v5Traffic;\nconst box = await a.open();\na.assertTotal(box);\na.check(a.button(box, '最近 24 小时').classList.contains('on'), '流量面板默认显示最近 24 小时');\nreturn 'V5 T 24 小时流量合计与图表通过';"
+  },
+  {
+    "js": "const a = window.__v5Traffic;\nconst box = a.panel();\nfor (const label of ['最近 7 天', '最近 30 天', '最近 24 小时']) {\n  const previous = a.summary(box).firstElementChild;\n  const control = a.button(box, label);\n  control.click();\n  await a.until(() => {\n    const loaded = a.summary(box).firstElementChild;\n    return loaded && loaded !== previous;\n  }, label + '未重新读取');\n  a.check(a.button(box, label).classList.contains('on'), label + '没有成为当前范围');\n  a.assertTotal(box);\n}\nreturn 'V5 T 24 小时、7 天、30 天范围均保留相同的上下行合计';"
+  },
+  {
+    "shot": "v5t-02-light-display-zero",
+    "js": "const a = window.__v5Traffic;\nawait a.close(a.panel());\na.button(a.card(), '清零').click();\nawait a.until(() => a.stats().includes('↑ 0 B  ↓ 0 B') && a.stats().includes('累计 0 次'), '卡片流量和次数未同时清零');\na.check([...document.querySelectorAll('.toast.ok')].some((node) => node.textContent.includes('显示计数已清零，流量历史已保留')), '缺少清零结果');\nawait a.theme('light');\nreturn 'V5 T 卡片显示已清零';"
+  },
+  {
+    "shot": "v5t-03-light-traffic-retained",
+    "js": "const a = window.__v5Traffic;\nconst box = await a.open();\na.assertTotal(box);\na.check(a.stats().includes('↑ 0 B  ↓ 0 B') && a.stats().includes('累计 0 次'), '打开历史面板不能改变清零后的卡片值');\nreturn 'V5 T 重新打开面板后 1 KiB 双向历史仍在';"
+  },
+  {
+    "quit": true,
+    "js": "const a = window.__v5Traffic;\nawait a.close(a.panel());"
+  }
+]

@@ -1,0 +1,41 @@
+[
+  {
+    "remoteappFixture": true,
+    "nav": "hosts",
+    "size": [
+      1260,
+      880
+    ],
+    "js": "const check = (condition, message) => { if (!condition) throw new Error(message); };\nconst q = (selector, parent = document) => parent.querySelector(selector);\nconst button = (label, parent = document) => [...parent.querySelectorAll('button')].find((b) => b.textContent.trim() === label);\nconst until = async (read, message) => {\n  for (let i = 0; i < 200; i++) {\n    const result = read();\n    if (result) return result;\n    await new Promise((resolve) => setTimeout(resolve, 30));\n  }\n  throw new Error(message);\n};\nconst theme = async (value) => {\n  await window.deck.invoke('cfg:setSettings', { ui: { theme: value } });\n  await until(() => document.documentElement.dataset.theme === value, 'theme was not applied');\n};\nconst open = async (id, kind) => {\n  const previous = q('.rdp-dialog');\n  if (previous) button('关闭', previous).click();\n  const card = await until(() => q('[data-host-id=\"' + id + '\"]'), 'fixture host card unavailable');\n  q('button[title=\"更多\"]', card).click();\n  (await until(() => button('远程应用 (RDP)', q('.menu')), 'RemoteApp menu item missing')).click();\n  const panel = await until(() => q('.rdp-dialog'), 'RemoteApp panel unavailable');\n  const ready = () => q('.rdp-labels .rdp-status', panel)?.textContent === kind && q('.rdp-note[role=status]', panel)?.textContent === '';\n  await until(ready, 'expected state: ' + kind);\n  const host = await window.deck.invoke('cfg:get').then((cfg) => cfg.hosts.find((item) => item.id === id));\n  check(host.host === '127.0.0.1' && host.port > 1024, 'fixture must use loopback SSH');\n  check(panel.scrollWidth <= panel.clientWidth + 1, 'panel has horizontal overflow');\n  check(!panel.textContent.includes('null') && !panel.textContent.includes('undefined'), 'empty elements rendered as text');\n  return panel;\n};\nwindow.__rdpSmoke = { check, q, button, until, theme, open };\nawait theme('dark');\nreturn 'RemoteApp fixture using offscreen renderer';"
+  },
+  {
+    "shot": "rdp-dark-ready",
+    "js": "const a = window.__rdpSmoke;\nconst panel = await a.open('fake', '已就绪');\nawait a.until(() => panel.querySelectorAll('.rdp-app').length >= 4, 'applications did not load');\na.check(!a.button('打开完整桌面', panel).disabled, 'desktop launch disabled');\na.check(panel.textContent.includes('按需白名单') && panel.textContent.includes('已放行'), 'expected allowlist policy and app badge');\nreturn 'RemoteApp ready list and guarded launch controls';"
+  },
+  {
+    "js": "const a = window.__rdpSmoke;\nconst panel = a.q('.rdp-dialog');\nconst search = a.q('input[type=search]', panel);\nsearch.value = 'mspaint.exe';\nsearch.dispatchEvent(new Event('input'));\na.check(panel.querySelectorAll('.rdp-app').length === 1 && panel.textContent.includes('画图'), 'path search did not filter');\nsearch.value = '';\nsearch.dispatchEvent(new Event('input'));\na.button('运行中', panel).click();\na.check(panel.querySelectorAll('.rdp-app').length === 1 && panel.textContent.includes('工作笔记'), 'running segment did not select window');\nconst star = a.q('.rdp-favorite', panel);\nstar.click();\nawait a.until(() => a.q('.rdp-favorite', panel)?.getAttribute('aria-pressed') === 'true', 'favorite was not saved');\na.button('常用收藏', panel).click();\na.check(panel.querySelectorAll('.rdp-app').length === 1, 'favorite segment did not contain the saved app');\na.q('.rdp-favorite', panel).click();\nawait a.until(() => a.q('.rdp-empty', panel), 'favorite was not cleared');\na.button('全部应用', panel).click();\na.q('.rdp-advanced summary', panel).click();\na.check(a.q('.rdp-advanced details', panel).open && a.q('#rdp-client', panel) && a.q('#rdp-scale', panel), 'advanced connections incomplete');\na.q('.rdp-advanced summary', panel).click();\nreturn 'RemoteApp search, running windows, favorites and advanced controls verified';"
+  },
+  {
+    "shot": "rdp-dark-guide",
+    "js": "const a = window.__rdpSmoke;\nconst panel = await a.open('fake2', '未开启');\na.check(a.button('打开完整桌面', panel).disabled, 'desktop should be disabled');\na.check(panel.textContent.includes('TermService') && a.button('一键开启并配置', panel), 'guide not shown');\na.button('一键开启并配置', panel).click();\nconst config = await a.until(() => [...document.querySelectorAll('.modal')].find((el) => el.getAttribute('aria-label')?.startsWith('配置远程应用')), 'missing configuration preview');\na.check(config.textContent.includes('生产主机') && config.textContent.includes('fDenyTSConnections') &&\n  config.textContent.includes('fDisabledAllowList') && config.textContent.includes('保留现有防火墙规则'), 'unscoped change preview');\na.button('取消', config).click();\na.check(a.q('.rdp-labels .rdp-status', panel).textContent === '未开启', 'cancel changed the status');\nreturn 'RemoteApp configuration preview includes production warning and preserves state on cancel';"
+  },
+  {
+    "shot": "rdp-dark-home",
+    "js": "const a = window.__rdpSmoke;\nconst panel = await a.open('rdp-home', '不支持');\na.check(a.button('打开完整桌面', panel).disabled, 'Home desktop should be disabled');\na.check(!a.button('配置策略', panel) && a.q('.rdp-apps', panel).hidden, 'Home exposes configuration or application scan');\nreturn 'Windows Home does not expose RemoteApp configuration';"
+  },
+  {
+    "shot": "rdp-light-ready",
+    "js": "await window.__rdpSmoke.theme('light');\nconst a = window.__rdpSmoke;\nconst panel = await a.open('fake', '已就绪');\nawait a.until(() => panel.querySelectorAll('.rdp-app').length >= 4, 'applications did not load');\na.check(!a.button('打开完整桌面', panel).disabled, 'desktop launch disabled');\na.check(panel.textContent.includes('按需白名单') && panel.textContent.includes('已放行'), 'expected allowlist policy and app badge');\nreturn 'RemoteApp ready list and guarded launch controls';"
+  },
+  {
+    "shot": "rdp-light-guide",
+    "js": "const a = window.__rdpSmoke;\nconst panel = await a.open('fake2', '未开启');\na.check(a.button('打开完整桌面', panel).disabled, 'desktop should be disabled');\na.check(panel.textContent.includes('TermService') && a.button('一键开启并配置', panel), 'guide not shown');\na.button('一键开启并配置', panel).click();\nconst config = await a.until(() => [...document.querySelectorAll('.modal')].find((el) => el.getAttribute('aria-label')?.startsWith('配置远程应用')), 'missing configuration preview');\na.check(config.textContent.includes('生产主机') && config.textContent.includes('fDenyTSConnections') &&\n  config.textContent.includes('fDisabledAllowList') && config.textContent.includes('保留现有防火墙规则'), 'unscoped change preview');\na.button('取消', config).click();\na.check(a.q('.rdp-labels .rdp-status', panel).textContent === '未开启', 'cancel changed the status');\nreturn 'RemoteApp configuration preview includes production warning and preserves state on cancel';"
+  },
+  {
+    "shot": "rdp-light-home",
+    "js": "const a = window.__rdpSmoke;\nconst panel = await a.open('rdp-home', '不支持');\na.check(a.button('打开完整桌面', panel).disabled, 'Home desktop should be disabled');\na.check(!a.button('配置策略', panel) && a.q('.rdp-apps', panel).hidden, 'Home exposes configuration or application scan');\nreturn 'Windows Home does not expose RemoteApp configuration';"
+  },
+  {
+    "quit": true
+  }
+]

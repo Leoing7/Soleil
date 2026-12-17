@@ -1,0 +1,22 @@
+# Fixed parser / OpenSSH comparison fixture.
+Host alpha beta
+  HostName %h.internal
+  Port 2222
+  User operator
+  IdentityFile "keys/first key"
+Host a* !absent
+  ServerAliveInterval 34
+Host *
+  User fallback
+  IdentityFile ~/keys/second
+  Compression yes
+  ProxyJump none
+  IgnoreUnknown UseKeychain
+  UseKeychain yes
+  AddKeysToAgent yes
+  ServerAliveCountMax 4
+  ConnectTimeout 9
+  StrictHostKeyChecking accept-new
+  ForwardAgent no
+  SendEnv LANG
+  LogLevel ERROR

@@ -1,0 +1,191 @@
+[
+ {
+  "wait": 2000
+ },
+ {
+  "nav": "hosts",
+  "wait": 300,
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const row = [...document.querySelectorAll('.page-hosts .item')].find((r) => r.textContent.includes('本机测试 sshd')); row.querySelector('[title=\"编辑\"]').click(); await sl(400); [...document.querySelectorAll('.host-form-tabs [role=\"tab\"]')].find((t) => t.textContent.trim() === '终端').click(); const txt = document.querySelector('.modal').textContent; const tm = [...document.querySelectorAll('.modal label.check')].find((l) => l.textContent.includes('tmux')); tm.querySelector('input').click(); await sl(100); document.querySelector('.modal .host-form-panel:not(.hidden)').scrollTop = 99999; return 'HOSTFORM tmux=' + txt.includes('tmux 托管') + ' rec=' + txt.includes('记录终端输出') + ' nameShown=' + !document.querySelector('.modal .form.indent').classList.contains('hidden');",
+  "shot": "v4-01-host-form"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const name = document.querySelector('.modal .form.indent input'); name.value = 'bad name'; [...document.querySelectorAll('.modal button')].find((b) => b.textContent.trim() === '保存').click(); await sl(400); const stillOpen = !!document.querySelector('.modal'); name.value = 'smoke'; [...document.querySelectorAll('.modal label.check')].find((l) => l.textContent.includes('记录终端输出')).querySelector('input').click(); [...document.querySelectorAll('.modal button')].find((b) => b.textContent.trim() === '保存').click(); await sl(700); const c = await window.deck.invoke('cfg:get'); const h = c.hosts.find((x) => x.id === 'fake'); return 'HOSTSAVE badKept=' + stillOpen + ' tmux=' + h.tmux + ' name=' + h.tmuxName + ' rec=' + h.termLog + ' closed=' + !document.querySelector('.modal');",
+  "wait": 300,
+  "shot": "v4-02-hosts-badges"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const c = await window.deck.invoke('cfg:get'); const h = c.hosts.find((x) => x.id === 'fake'); await window.deck.invoke('cfg:saveHost', { ...h, tmux: undefined, tmuxName: undefined, hasPassword: undefined, hasPassphrase: undefined, suUsers: undefined }, {}); await sl(300); return 'TMUXOFF ' + !(await window.deck.invoke('cfg:get')).hosts.find((x) => x.id === 'fake').tmux;"
+ },
+ {
+  "nav": "settings",
+  "wait": 300,
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const row = [...document.querySelectorAll('.set-row')].find((r) => r.textContent.includes('关键词高亮')); row.scrollIntoView({ block: 'center' }); const has = (t) => [...document.querySelectorAll('.set-row')].some((r) => r.textContent.includes(t)); return 'SETTINGS hl=' + !!row + ' logdir=' + has('终端记录位置') + ' verify=' + has('传输后校验') + ' editor=' + has('本地编辑器');",
+  "shot": "v4-03-settings"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); [...document.querySelectorAll('.set-row button')].find((b) => b.textContent.includes('自定义规则')).click(); await sl(300); [...document.querySelectorAll('.modal button')].find((b) => b.textContent.includes('添加规则')).click(); await sl(100); const inp = document.querySelector('.modal .hl-rule input.input'); inp.value = 'loss'; inp.dispatchEvent(new Event('input')); return 'RULES rows=' + document.querySelectorAll('.modal .hl-rule').length;",
+  "wait": 200,
+  "shot": "v4-04-rules"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); [...document.querySelectorAll('.modal button')].find((b) => b.textContent.trim() === '保存').click(); await sl(600); const c = await window.deck.invoke('cfg:get'); return 'RULESAVED ' + JSON.stringify(c.settings.terminal.rules);"
+ },
+ {
+  "js": "window.__go('terminal', { hostId: 'fake' });",
+  "wait": 3000
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const st = await window.deck.core('state.get'); const t = st.terms.filter((x) => x.hostId === 'fake').pop(); await window.deck.core('term.write', { sid: t.sid, data: 'echo train loss 0.25 then ERROR and warning\\r' }); await sl(800); return 'TERMREC ' + t.termLog;"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const key = (k, shift) => { const mac = window.deck.platform === 'darwin'; const ta = document.querySelector('.page-terminal .term-tab:not(.hidden) .term-view.focus .xterm-helper-textarea') || document.querySelector('.page-terminal .term-tab:not(.hidden) .xterm-helper-textarea'); ta.dispatchEvent(new KeyboardEvent('keydown', { key: mac ? k : k.toUpperCase(), code: 'Key' + k.toUpperCase(), metaKey: mac, ctrlKey: !mac, shiftKey: !mac || !!shift, bubbles: true, cancelable: true })); }; key('d'); await sl(2500); return 'SPLIT panes=' + document.querySelectorAll('.page-terminal .term-tab:not(.hidden) .term-view').length + ' dividers=' + document.querySelectorAll('.page-terminal .term-tab:not(.hidden) .term-divider').length;",
+  "shot": "v4-05-split"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const key = (k, shift) => { const mac = window.deck.platform === 'darwin'; const ta = document.querySelector('.page-terminal .term-tab:not(.hidden) .term-view.focus .xterm-helper-textarea') || document.querySelector('.page-terminal .term-tab:not(.hidden) .xterm-helper-textarea'); ta.dispatchEvent(new KeyboardEvent('keydown', { key: mac ? k : k.toUpperCase(), code: 'Key' + k.toUpperCase(), metaKey: mac, ctrlKey: !mac, shiftKey: !mac || !!shift, bubbles: true, cancelable: true })); }; key('d', true); await sl(2500); return 'SPLIT2 panes=' + document.querySelectorAll('.page-terminal .term-tab:not(.hidden) .term-view').length;",
+  "shot": "v4-06-split3"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const key = (k, shift) => { const mac = window.deck.platform === 'darwin'; const ta = document.querySelector('.page-terminal .term-tab:not(.hidden) .term-view.focus .xterm-helper-textarea') || document.querySelector('.page-terminal .term-tab:not(.hidden) .xterm-helper-textarea'); ta.dispatchEvent(new KeyboardEvent('keydown', { key: mac ? k : k.toUpperCase(), code: 'Key' + k.toUpperCase(), metaKey: mac, ctrlKey: !mac, shiftKey: !mac || !!shift, bubbles: true, cancelable: true })); }; document.querySelector('.page-terminal .term-tab:not(.hidden) .term-view').dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); await sl(200); key('f'); await sl(300); const inp = document.querySelector('.term-search-in'); if (!inp) return 'SEARCH bar missing'; inp.value = 'loss'; inp.dispatchEvent(new Event('input')); await sl(500); return 'SEARCH n=' + document.querySelector('.term-search-n').textContent;",
+  "shot": "v4-07-search"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const dir = await window.deck.invoke('term:logDir'); return 'LOGDIR ' + (dir ? 'set' : 'none');"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const W = window.deck.platform === 'win32'; const a = await window.deck.core('jobs.start', { hostId: 'fake', cmd: W ? \"echo started& for /L %%i in (0,1,39) do @(echo epoch %%i loss 0.%%i& ping -n 2 127.0.0.1 >nul)\" : 'echo started; i=0; while [ $i -lt 40 ]; do echo \"epoch $i loss 0.$i\"; i=$((i+1)); sleep 1; done', name: '训练任务' }); const b = await window.deck.core('jobs.start', { hostId: 'fake', cmd: W ? \"(for %%i in (1 2 3 4 5) do @echo %TIME:~0,8% INFO step %%i)> app.log& >> app.log echo %TIME:~0,8% ERROR something failed& >> app.log echo %TIME:~0,8% WARNING disk 91%%& (echo name,loss,acc& echo run1,0.25,0.91& echo run2,0.21,0.93)> results.csv\" : 'for i in 1 2 3 4 5; do echo \"$(date +%T) INFO step $i\"; done > app.log; echo \"$(date +%T) ERROR something failed\" >> app.log; echo \"$(date +%T) WARNING disk 91%\" >> app.log; printf \"name,loss,acc\\nrun1,0.25,0.91\\nrun2,0.21,0.93\\n\" > results.csv', name: '准备日志' }); await sl(1500); const l = await window.deck.core('jobs.list', { hostId: 'fake' }); return 'JOBS ' + l.map((j) => j.name + ':' + (j.running ? 'run' : j.exit)).join(',');"
+ },
+ {
+  "auxWin": {
+   "kind": "monitor",
+   "target": "local",
+   "hostId": "fake"
+  },
+  "auxWait": 7000,
+  "in": "monitor",
+  "js": "return 'MON cards=' + document.querySelectorAll('.mon-card').length + ' charts=' + document.querySelectorAll('.mon-chart').length + ' status=' + (document.querySelector('.mon-head .dot') || {}).className;",
+  "shot": "v4-08-monitor"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); [...document.querySelectorAll('.mon-tabs button')].find((b) => b.textContent === '进程').click(); await sl(2500); return 'MONPROCS rows=' + document.querySelectorAll('.mon-t tbody tr').length;",
+  "shot": "v4-09-monitor-procs"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); [...document.querySelectorAll('.mon-tabs button')].find((b) => b.textContent === '系统').click(); await sl(3500); return 'MONINFO rows=' + document.querySelectorAll('.mon-info > div').length;",
+  "shot": "v4-10-monitor-info"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); [...document.querySelectorAll('.mon-tabs button')].find((b) => b.textContent === '后台任务').click(); await sl(3000); return 'MONJOBS rows=' + document.querySelectorAll('.mon-t tbody tr').length;",
+  "shot": "v4-11-monitor-jobs"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const row = [...document.querySelectorAll('.mon-card tbody tr')].find((r) => r.textContent.includes('训练任务')); [...row.querySelectorAll('button')].find((b) => b.textContent === '日志').click(); await sl(1500); const t = (document.querySelector('.mon-log') || {}).textContent || ''; return 'JOBLOG ' + /epoch/.test(t);",
+  "shot": "v4-12-job-log"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sl(200); [...document.querySelectorAll('.mon-tabs button')].find((b) => b.textContent === '磁盘占用').click(); await sl(4000); return 'MONDISK rows=' + document.querySelectorAll('.du-row').length;",
+  "shot": "v4-13-monitor-disk"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sl(200); [...document.querySelectorAll('.mon-tabs button')].find((b) => b.textContent === '容器').click(); await sl(4000); const b = document.querySelector('.mon-card .mon-body'); const bar = b.querySelector('.ctr-bar'); const msg = b.querySelector('.mon-msg'); const t = msg ? msg.textContent : ''; return (bar && (/Windows|Docker|Podman/.test(t) || t==='日志已结束（容器已停止或已删除）') ? 'CTRTAB ok' : 'CTRTAB REGRESSION') + ' bar=' + !!bar + ' segs=' + (bar ? bar.querySelectorAll('.seg button').length : 0) + ' msg=' + t.slice(0, 40);"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const m = await import('./js/containers.js'); const now = Date.now(); const A = 'a'.repeat(64); const B = 'b'.repeat(64); const C = 'c'.repeat(64); const base = { command: '', labels: {}, project: '', service: '', ports: [], restarts: 0, health: null, exitCode: null, oom: false, startedAt: 0, finishedAt: 0 }; const list = [ { ...base, id: A, short: A.slice(0, 12), name: 'shop-web-1', image: 'nginx:1.25', state: 'running', status: 'Up 2 hours (healthy)', ports: [{ ip: '0.0.0.0', host: 8080, hostEnd: null, port: 80, portEnd: null, proto: 'tcp' }, { ip: '', host: null, hostEnd: null, port: 443, portEnd: null, proto: 'tcp' }], labels: { 'com.docker.compose.project.working_dir': '/srv/shop' }, project: 'shop', service: 'web', restarts: 2, health: 'healthy', startedAt: now - 7200e3, cpu: 1.25, mem: 11010048, memLimit: 8e9, memPerc: 0.13 }, { ...base, id: B, short: B.slice(0, 12), name: 'shop-db-1', image: 'postgres:16', state: 'exited', status: 'Exited (137)', project: 'shop', service: 'db', exitCode: 137, oom: true, finishedAt: now - 3600e3 }, { ...base, id: C, short: C.slice(0, 12), name: 'trainer', image: 'pytorch/pytorch:2.3.0', state: 'running', status: 'Up 5 hours', startedAt: now - 18000e3, cpu: 312.5, mem: 6e9, memLimit: 6.4e10 } ]; const c = { target: 'local', hostId: 'fake', tab: 'containers', ctrSudo: false, saveCards() {}, s: { gpus: [{ index: 0, procs: [{ pid: 7, mem: 2147483648, ctr: C.slice(0, 12) }] }] }, ct: { list, err: null, busy: false, again: false, view: 'list', filter: '', images: null, engine: 'docker', version: '24.0.7', at: now } }; let box = document.getElementById('ctr-demo'); if (!box) { box = document.createElement('div'); box.id = 'ctr-demo'; box.className = 'card mon-card'; box.append(Object.assign(document.createElement('div'), { className: 'mon-body' })); document.querySelector('.mon-card').before(box); } const b = box.querySelector('.mon-body'); b.innerHTML = ''; m.renderContainers(c, b, () => {}); window.scrollTo(0, 0); const rows = b.querySelectorAll('tbody tr').length; const groups = b.querySelectorAll('tr.ctr-group').length; const ports = b.querySelectorAll('.ctr-port').length; const gpu = [...b.querySelectorAll('.badge')].some((x) => x.textContent.startsWith('GPU 0')); const oom = [...b.querySelectorAll('.badge')].some((x) => x.textContent === 'OOM'); return (rows === 5 && groups === 2 && ports === 2 && gpu && oom ? 'CTRDEMO ok' : 'CTRDEMO REGRESSION') + ' rows=' + rows + ' groups=' + groups + ' ports=' + ports + ' gpu=' + gpu + ' oom=' + oom;",
+  "shot": "v4-13b-containers"
+ },
+ {
+  "in": "monitor",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const m = await import('./js/containers.js'); const D = 'd'.repeat(64); const E = 'e'.repeat(64); const images = [{ id: D, short: D.slice(0, 12), repo: 'nginx', tag: '1.25', ref: 'nginx:1.25', size: 187e6, since: '2 weeks ago', created: Date.now() - 1209600e3, containers: ['shop-web-1'] }, { id: E, short: E.slice(0, 12), repo: '', tag: '', ref: '', size: 1.2e9, since: '3 months ago', created: 0, containers: [] }]; const df = [{ type: 'Images', total: 5, active: 2, size: 2.4e9, reclaimable: 1.2e9 }, { type: 'Build Cache', total: 3, active: 0, size: 5e8, reclaimable: 5e8 }]; const c = { target: 'local', hostId: 'fake', tab: 'containers', ctrSudo: false, saveCards() {}, s: null, ct: { list: [], err: null, busy: false, again: false, view: 'images', filter: '', images, df, imgErr: null, imgBusy: false, at: Date.now() } }; const b = document.querySelector('#ctr-demo .mon-body'); b.innerHTML = ''; m.renderContainers(c, b, () => {}); const rows = b.querySelectorAll('.ctr-images tbody tr').length; const kinds = b.querySelectorAll('.ctr-df > div').length; const none = b.querySelector('.ctr-images tbody tr:nth-child(2) td').textContent; const ago = b.querySelector('.ctr-images tbody tr td:nth-child(4)').textContent; return (rows === 2 && kinds === 2 && none === '<none>' && ago === '14 天 0 小时前' ? 'CTRIMG ok' : 'CTRIMG REGRESSION') + ' rows=' + rows + ' kinds=' + kinds + ' untagged=' + none + ' created=' + ago;",
+  "shot": "v4-13c-images"
+ },
+ {
+  "in": "monitor",
+  "js": "document.getElementById('ctr-demo')?.remove(); return 'CTRDEMO removed';"
+ },
+ {
+  "js": "window.deck.invoke('app:openWindow', 'monitor', { target: 'local', hostId: 'fake2', tab: 'overview' }); return 'MON2 asked';",
+  "wait": 6000
+ },
+ {
+  "in": "monitor",
+  "js": "window.scrollTo(0, 0); return 'MON2 cards=' + document.querySelectorAll('.mon-card').length + ' windows=1';",
+  "shot": "v4-14-monitor-two"
+ },
+ {
+  "auxWin": {
+   "kind": "logview",
+   "target": "local",
+   "hostId": "fake",
+   "path": "__FAKEHOME__/app.log"
+  },
+  "auxWait": 4000,
+  "in": "logview",
+  "js": "return 'LOGVIEW lines=' + document.querySelectorAll('.lv-line').length + ' status=' + document.querySelector('.lv-status').textContent + ' colored=' + document.querySelectorAll('.lv-line span[style]').length;",
+  "shot": "v4-15-logview"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const W = window.deck.platform === 'win32'; await window.deck.core('jobs.start', { hostId: 'fake', cmd: W ? \"for %%i in (6 7 8) do @(>> app.log echo %TIME:~0,8% INFO step %%i& ping -n 1 127.0.0.1 >nul)& >> app.log echo %TIME:~0,8% Traceback (most recent call last):\" : 'for i in 6 7 8; do echo \"$(date +%T) INFO step $i\" >> app.log; sleep 0.3; done; echo \"$(date +%T) Traceback (most recent call last):\" >> app.log', name: '追加日志' }); await sl(2500); return 'APPENDED';"
+ },
+ {
+  "in": "logview",
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const n = document.querySelectorAll('.lv-line').length; const f = document.querySelector('.lv-find input'); f.value = 'ERROR|Traceback'; document.querySelector('.lv-find button[title=\"正则表达式\"]').click(); await sl(600); return 'LOGFILTER before=' + n + ' shown=' + document.querySelectorAll('.lv-line').length + ' count=' + document.querySelector('.lv-count').textContent;",
+  "shot": "v4-16-logview-filter"
+ },
+ {
+  "auxWin": {
+   "kind": "logview",
+   "target": "local",
+   "hostId": "fake",
+   "container": "shop-web-1"
+  },
+  "auxWait": 4000,
+  "in": "logview",
+  "js": "const t = document.querySelector('.lv-status').textContent; const title = document.title; const ts = [...document.querySelectorAll('.lv-tools button')].find((b) => b.textContent === '时间戳'); return (/容器日志 — shop-web-1/.test(title) && ts && !ts.classList.contains('hidden') && (/Windows|Docker|Podman/.test(t) || t==='日志已结束（容器已停止或已删除）') ? 'CTRLOG ok' : 'CTRLOG REGRESSION') + ' title=' + title + ' status=' + t.slice(0, 50);"
+ },
+ {
+  "wait": 300,
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); window.__go('files', { hostId: 'fake', path: '/home/tester' }); await sl(2500); const P = document.querySelector('.page-files'); P.querySelector('[title=\"刷新\"]').click(); await sl(1500); const has = (sel) => !!P.querySelector(sel); P.querySelector('.files-bar [title=\"更多\"]').click(); const sync = [...document.querySelectorAll('.menu button')].some((b) => b.textContent.trim() === '文件夹同步…'); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 'FILESTOOLS star=' + has('.star-btn') + ' root=' + has('.root-btn') + ' sync=' + sync + ' rows=' + P.querySelectorAll('tbody tr:not(.file-spacer)').length;",
+  "shot": "v4-17-files"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const tr = [...document.querySelectorAll('.page-files tbody tr')].find((r) => r.textContent.includes('results.csv')); if (!tr) return 'CSV row missing'; tr.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 400, clientY: 300 })); await sl(300); const items = [...document.querySelectorAll('.menu button')].map((b) => b.textContent); return 'ROWMENU ' + items.join('|');",
+  "shot": "v4-18-row-menu"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('预览')).click(); await sl(1200); return 'CSV cells=' + document.querySelectorAll('.csv-t td').length;",
+  "shot": "v4-19-csv"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sl(200); const tr = [...document.querySelectorAll('.page-files tbody tr')].find((r) => r.textContent.includes('results.csv')); tr.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 400, clientY: 300 })); await sl(300); [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('修改权限')).click(); await sl(500); return 'CHMOD boxes=' + document.querySelectorAll('.perm-grid input').length;",
+  "shot": "v4-20-chmod"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sl(200); const P = document.querySelector('.page-files'); P.querySelector('.files-bar [title=\"更多\"]').click(); [...document.querySelectorAll('.menu button')].find((b) => b.textContent.trim() === '文件夹同步…').click(); await sl(600); return 'SYNCDLG ' + !!document.querySelector('.modal .sync-saved');",
+  "shot": "v4-21-sync"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sl(200); document.querySelector('.page-files .star-btn').click(); await sl(600); const c = await window.deck.invoke('cfg:get'); return 'STAR ' + JSON.stringify(c.hosts.find((x) => x.id === 'fake').bookmarks);"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); await window.deck.invoke('nb:save', { kind: 'cmd', title: '带参数', text: 'echo {{名称}} {{轮数=10}}', machine: 'local', hostId: 'fake' }); window.__go('notebook'); await sl(800); return 'NBPARAMS badge=' + !!document.querySelector('.nb-params');",
+  "shot": "v4-22-notebook"
+ },
+ {
+  "js": "const sl = (ms) => new Promise((r) => setTimeout(r, ms)); const r = [...document.querySelectorAll('.nb-item')].find((x) => x.textContent.includes('带参数')); const b = [...r.querySelectorAll('button')].find((x) => x.textContent.includes('发送')); if (!b) return 'NBSEND no button'; b.click(); await sl(600); return 'NBASK inputs=' + document.querySelectorAll('.modal input').length;",
+  "shot": "v4-23-params"
+ },
+ {
+  "js": "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));",
+  "wait": 300
+ },
+ {
+  "quit": true
+ }
+]

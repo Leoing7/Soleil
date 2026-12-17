@@ -1,0 +1,189 @@
+[
+  { "requiresExecReal": true },
+  {
+    "js": "const value = (await window.deck.invoke('cfg:get')).settings.ui.theme;\nconst expected = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';\nif (value !== 'system' || document.documentElement.dataset.theme !== expected) console.error('REGRESSION THEME default');\nwindow.__themeDocument = true;\nreturn 'THEME system ' + expected;"
+  },
+  {
+    "js": "window.__go('terminal', { hostId: 'fake' });\nconst { activeTerminal } = await import('./js/pages/terminal.js');\nfor (let i=0; !activeTerminal() && i<50; i++) await new Promise((r)=>setTimeout(r, 40));\nconst term = activeTerminal();\nif (!term) { console.error('REGRESSION THEME terminal fixture'); return; }\nwindow.__themePane = document.querySelector('.term-view');\nawait window.deck.core('term.write', { sid: term.sid, data: 'echo ui-polish-theme-marker ERROR warning\\r' });\nconst W = window.deck.platform === 'win32';\nawait window.deck.core('jobs.start', { hostId:'fake', name:'主题测试记录', cmd: W ? '(echo INFO ready& echo ERROR theme& echo WARNING theme& echo nan)> ui-theme.log' : \"printf 'INFO ready\\nERROR theme\\nWARNING theme\\nnan\\n' > ui-theme.log\" });",
+    "wait": 950
+  },
+  {
+    "auxWin": {
+      "kind": "files",
+      "target": "local",
+      "hostId": "fake",
+      "path": "/home/tester"
+    },
+    "in": "files",
+    "auxWait": 1200,
+    "js": "window.__themeDocument = true;"
+  },
+  {
+    "auxWin": {
+      "kind": "monitor",
+      "target": "local",
+      "hostId": "fake",
+      "tab": "overview"
+    },
+    "in": "monitor",
+    "auxWait": 1200,
+    "js": "window.__themeDocument = true;"
+  },
+  {
+    "auxWin": {
+      "kind": "logview",
+      "target": "local",
+      "hostId": "fake",
+      "path": "__FAKEHOME__/ui-theme.log"
+    },
+    "in": "logview",
+    "auxWait": 1200,
+    "js": "window.__themeDocument = true;"
+  },
+  {
+    "nav": "settings",
+    "js": "const group = document.querySelector('[role=\"group\"][aria-label=\"外观\"]'); [...group.querySelectorAll('button')].find((button) => button.textContent.trim() === \"浅色\").click(); const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); return 'THEME selected ' + (await window.deck.invoke('cfg:get')).settings.ui.theme;",
+    "wait": 150
+  },
+  {
+    "js": "await window.deck.invoke('cfg:export', {sections:['settings']});\nawait window.deck.invoke('cfg:setSettings', {ui:{theme:'dark'}});\nawait window.deck.invoke('cfg:importOpen');\nawait window.deck.invoke('cfg:importApply', {sections:['settings'],mode:'merge'});\nconst target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst cfg = await window.deck.invoke('cfg:get');\nif (cfg.settings.ui.theme !== 'light') console.error('REGRESSION THEME export/import');\nreturn 'THEME export/import ' + cfg.settings.ui.theme;"
+  },
+  {
+    "nav": "tunnels",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "light-tunnels",
+    "wait": 180
+  },
+  {
+    "nav": "hosts",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "light-hosts",
+    "wait": 180
+  },
+  {
+    "nav": "terminal",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded'); const pane=document.querySelector('.term-view'); const ok = pane === window.__themePane && pane?.textContent.includes('ui-polish-theme-marker'); if (!ok) console.error('REGRESSION THEME terminal content/identity'); return 'THEME terminal light ' + ok;",
+    "shot": "light-terminal",
+    "wait": 180
+  },
+  {
+    "nav": "files",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded'); window.__go('files', { hostId:'fake', path:'/home/tester' });",
+    "shot": "light-files",
+    "wait": 550
+  },
+  {
+    "nav": "notebook",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "light-notebook",
+    "wait": 180
+  },
+  {
+    "nav": "activity",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "light-activity",
+    "wait": 180
+  },
+  {
+    "nav": "keys",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "light-keys",
+    "wait": 180
+  },
+  {
+    "nav": "settings",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded'); document.querySelector('.page-settings .page-scroll').scrollTop=0;",
+    "shot": "light-settings",
+    "wait": 180
+  },
+  {
+    "in": "files",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst color = getComputedStyle(document.body).backgroundColor;\nif (!window.__themeDocument || color !== \"rgb(250, 249, 245)\") console.error('REGRESSION THEME files reloaded or wrong background ' + color); return 'THEME aux light files ' + color;",
+    "shot": "light-window-files"
+  },
+  {
+    "in": "monitor",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst color = getComputedStyle(document.body).backgroundColor;\nif (!window.__themeDocument || color !== \"rgb(250, 249, 245)\") console.error('REGRESSION THEME monitor reloaded or wrong background ' + color); return 'THEME aux light monitor ' + color;",
+    "shot": "light-window-monitor"
+  },
+  {
+    "in": "logview",
+    "js": "const target = \"light\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst color = getComputedStyle(document.body).backgroundColor;\nif (!window.__themeDocument || color !== \"rgb(250, 249, 245)\") console.error('REGRESSION THEME logview reloaded or wrong background ' + color);const keyword = [...document.querySelectorAll('.lv-line span')].find((el) => el.textContent === 'ERROR'); const colorToken = getComputedStyle(document.documentElement).getPropertyValue('--red').trim(); if (!keyword || keyword.style.color !== 'rgb(' + [1,3,5].map((i) => parseInt(colorToken.slice(i,i+2),16)).join(', ') + ')') console.error('REGRESSION THEME log highlight'); return 'THEME aux light logview ' + color;",
+    "shot": "light-window-logview"
+  },
+  {
+    "nav": "settings",
+    "js": "const group = document.querySelector('[role=\"group\"][aria-label=\"外观\"]'); [...group.querySelectorAll('button')].find((button) => button.textContent.trim() === \"深色\").click(); const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); return 'THEME selected ' + (await window.deck.invoke('cfg:get')).settings.ui.theme;",
+    "wait": 150
+  },
+  {
+    "nav": "tunnels",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "dark-tunnels",
+    "wait": 180
+  },
+  {
+    "nav": "hosts",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "dark-hosts",
+    "wait": 180
+  },
+  {
+    "nav": "terminal",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded'); const pane=document.querySelector('.term-view'); const ok = pane === window.__themePane && pane?.textContent.includes('ui-polish-theme-marker'); if (!ok) console.error('REGRESSION THEME terminal content/identity'); return 'THEME terminal dark ' + ok;",
+    "shot": "dark-terminal",
+    "wait": 180
+  },
+  {
+    "nav": "files",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded'); window.__go('files', { hostId:'fake', path:'/home/tester' });",
+    "shot": "dark-files",
+    "wait": 550
+  },
+  {
+    "nav": "notebook",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "dark-notebook",
+    "wait": 180
+  },
+  {
+    "nav": "activity",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "dark-activity",
+    "wait": 180
+  },
+  {
+    "nav": "keys",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded');",
+    "shot": "dark-keys",
+    "wait": 180
+  },
+  {
+    "nav": "settings",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target); if (!window.__themeDocument) console.error('REGRESSION THEME main reloaded'); document.querySelector('.page-settings .page-scroll').scrollTop=0;",
+    "shot": "dark-settings",
+    "wait": 180
+  },
+  {
+    "in": "files",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst color = getComputedStyle(document.body).backgroundColor;\nif (!window.__themeDocument || color !== \"rgb(38, 38, 36)\") console.error('REGRESSION THEME files reloaded or wrong background ' + color); return 'THEME aux dark files ' + color;",
+    "shot": "dark-window-files"
+  },
+  {
+    "in": "monitor",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst color = getComputedStyle(document.body).backgroundColor;\nif (!window.__themeDocument || color !== \"rgb(38, 38, 36)\") console.error('REGRESSION THEME monitor reloaded or wrong background ' + color); return 'THEME aux dark monitor ' + color;",
+    "shot": "dark-window-monitor"
+  },
+  {
+    "in": "logview",
+    "js": "const target = \"dark\"; for (let i=0; document.documentElement.dataset.theme !== target && i<50; i++) await new Promise((r)=>setTimeout(r, 40)); if (document.documentElement.dataset.theme !== target) console.error('REGRESSION THEME expected ' + target);\nconst color = getComputedStyle(document.body).backgroundColor;\nif (!window.__themeDocument || color !== \"rgb(38, 38, 36)\") console.error('REGRESSION THEME logview reloaded or wrong background ' + color);const keyword = [...document.querySelectorAll('.lv-line span')].find((el) => el.textContent === 'ERROR'); const colorToken = getComputedStyle(document.documentElement).getPropertyValue('--red').trim(); if (!keyword || keyword.style.color !== 'rgb(' + [1,3,5].map((i) => parseInt(colorToken.slice(i,i+2),16)).join(', ') + ')') console.error('REGRESSION THEME log highlight'); return 'THEME aux dark logview ' + color;",
+    "shot": "dark-window-logview"
+  },
+  {
+    "nav": "settings",
+    "js": "const group = document.querySelector('[role=\"group\"][aria-label=\"外观\"]');\n[...group.querySelectorAll('button')].find((button) => button.textContent.trim() === '跟随系统').click();\nfor (let i=0; i<20 && (await window.deck.invoke('cfg:get')).settings.ui.theme !== 'system'; i++) await new Promise((r)=>setTimeout(r,50));\nif ((await window.deck.invoke('cfg:get')).settings.ui.theme !== 'system' || document.documentElement.dataset.theme !== (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) console.error('REGRESSION THEME system restore');\nreturn 'THEME system restored';"
+  },
+  {
+    "quit": true
+  }
+]
